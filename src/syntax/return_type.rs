@@ -220,6 +220,7 @@ mod tests {
             ("-> Result<!, E>", result(OkType::Unit)),
             ("-> anyhow::Result<()>", result(OkType::Unit)),
             ("-> io::Result<usize>", result(OkType::Value)),
+            ("-> Result<'a, (), E>", result(OkType::Unit)),
             ("-> DbResult", result(OkType::Unknown)),
             ("-> <T as Trait>::Result", result(OkType::Unknown)),
             (
@@ -233,6 +234,7 @@ mod tests {
             ("-> impl Future<Output = ()>", Shape::Unit),
             ("-> impl Future<Output = u8>", Shape::Value),
             ("-> impl Future", Shape::Value),
+            ("-> impl Add<Output = Result<u8, E>>", Shape::Value),
             (
                 "-> impl Future<Output = impl Future<Output = Result<u8, E>>>",
                 Shape::Value,

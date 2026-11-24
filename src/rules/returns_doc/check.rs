@@ -156,16 +156,7 @@ mod tests {
 
     #[test]
     fn fns_that_return_a_value_need_a_section() {
-        let return_types = [
-            "-> Self",
-            "-> Option<T>",
-            "-> impl Iterator<Item = u8>",
-            "-> Result<T>",
-            "-> Result<u8, E>",
-            "-> io::Result<usize>",
-            "-> impl Future<Output = Result<u8, E>>",
-            "-> impl Future<Output = u8>",
-        ];
+        let return_types = ["-> Self", "-> Result<u8, E>"];
         for return_type in return_types {
             assert_eq!(
                 checked(&documented_fn(return_type, false), false),
@@ -185,17 +176,7 @@ mod tests {
 
     #[test]
     fn fns_that_return_unit_or_a_result_of_unit_need_no_section_but_may_have_one() {
-        let return_types = [
-            "",
-            "-> ()",
-            "-> !",
-            "-> Result<()>",
-            "-> Result<(), E>",
-            "-> anyhow::Result<()>",
-            "-> DbResult",
-            "-> impl Future<Output = ()>",
-            "-> impl Future<Output = Result<(), E>>",
-        ];
+        let return_types = ["-> ()", "-> Result<(), E>", "-> DbResult"];
         for return_type in return_types {
             for has_section in [false, true] {
                 assert_eq!(
@@ -286,8 +267,12 @@ mod tests {
             "    /// A.\n",
             "    fn helper() -> u8 { 1 }\n",
             "}\n",
+            "/// A.\n",
+            "fn load() -> u8 { 1 }\n",
         );
-        assert_eq!(checked(source_text, true), NO_FINDINGS);
+        let load_finding =
+            "9:1: fn `load` returns a value but its docstring has no `# Returns` section; add one";
+        assert_eq!(checked(source_text, true), [load_finding]);
         assert_eq!(
             checked(source_text, false),
             [
@@ -295,6 +280,7 @@ mod tests {
                  section; add one",
                 "6:5: fn `helper` returns a value but its docstring has no `# Returns` section; \
                  add one",
+                load_finding,
             ]
         );
     }

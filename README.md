@@ -35,6 +35,10 @@ policy.
 > `errors-doc` now requires an `# Errors` section on a documented fn that returns a `Result`.
 > Before, it checked only the fns that had one, so code that passed before may get new `DOC002`
 > findings.
+>
+> The new `returns-doc` rule runs by default and is part of the `DOC` set, so a run without
+> `--rule`, or with `--rule DOC`, may also get new `DOC005` findings. Pick the rules to run with
+> `--rule`, or silence a finding with a suppression comment.
 
 A rule can be silenced for a line, a comment block, an item, a region or a file with a suppression
 comment that gives a reason. See [Suppression comments](docs/suppression.md).

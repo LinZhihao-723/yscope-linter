@@ -70,9 +70,9 @@ impl Checker {
     /// # Returns
     ///
     /// An `errors-doc` diagnostic for every missing `# Errors` section, and for every mismatch
-    /// between a fn's `# Errors` section and its body. Each one's anchor span is the whole fn, and
-    /// its fn header is the lines from the fn's first attribute or doc line through its `fn`
-    /// keyword.
+    /// between a fn's `# Errors` section and its body. Each one's anchor span is the whole fn. A
+    /// mismatch's fn header is the lines from the fn's first attribute or doc line through its `fn`
+    /// keyword, and a missing section's fn header runs through the fn's own first line instead.
     pub fn check(&self, context: &FileContext<'_>) -> Vec<Diagnostic> {
         let Some(syntax_tree) = context.syntax_tree(RuleId::ErrorsDoc) else {
             return Vec::new();
@@ -1393,11 +1393,7 @@ mod tests {
             "/// A.\n",
             "fn unit() -> Result<(), E> { Ok(()) }\n",
             "/// A.\n",
-            "fn alias() -> DbResult { Ok(()) }\n",
-            "/// A.\n",
             "async fn load() -> io::Result<usize> { Ok(1) }\n",
-            "/// A.\n",
-            "fn future() -> impl Future<Output = Result<u8, E>> { async { Ok(1) } }\n",
             "trait Tr {\n",
             "    /// A.\n",
             "    fn declared(&self) -> anyhow::Result<()>;\n",
@@ -1422,14 +1418,12 @@ mod tests {
             checked(source_text),
             [
                 format!("1:1: fn `unit` {message}"),
-                format!("3:1: fn `alias` {message}"),
-                format!("5:1: fn `load` {message}"),
-                format!("7:1: fn `future` {message}"),
-                format!("10:5: trait method `declared` {message}"),
-                format!("12:5: trait method `provided` {message}"),
-                format!("17:5: method `inherent` {message}"),
-                format!("19:9: fn `nested` {message}"),
-                format!("24:1: fn `unit_test` {message}"),
+                format!("3:1: fn `load` {message}"),
+                format!("6:5: trait method `declared` {message}"),
+                format!("8:5: trait method `provided` {message}"),
+                format!("13:5: method `inherent` {message}"),
+                format!("15:9: fn `nested` {message}"),
+                format!("20:1: fn `unit_test` {message}"),
             ]
         );
     }
@@ -1447,9 +1441,7 @@ mod tests {
             "/// A.\n",
             "fn optional() -> Option<u8> { None }\n",
             "/// A.\n",
-            "fn boxed() -> Pin<Box<dyn Future<Output = Result<(), E>>>> { todo!() }\n",
-            "/// A.\n",
-            "fn future() -> impl Future<Output = ()> { async {} }\n",
+            "fn nothing() {}\n",
         );
         assert_eq!(checked(source_text), Vec::<String>::new());
     }
@@ -1476,6 +1468,34 @@ mod tests {
                 LineSpan::new(1, 3)
             )]
         );
+    }
+
+    #[test]
+    fn missing_section_findings_skip_only_test_code_if_tests_are_skipped() {
+        let source_text = concat!(
+            "/// A.\n",
+            "#[test]\n",
+            "fn unit_test() -> anyhow::Result<()> { Ok(()) }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    /// A.\n",
+            "    fn helper() -> Result<(), E> { Ok(()) }\n",
+            "}\n",
+            "/// A.\n",
+            "fn load() -> Result<(), E> { Ok(()) }\n",
+        );
+        let test_module_cache = TestModuleCache::default();
+        let context = FileContext::new(
+            Path::new("nonexistent-fixture-directory/subject.rs"),
+            source_text,
+            &test_module_cache,
+        );
+        let positions: Vec<_> = Checker::new(true)
+            .check(&context)
+            .iter()
+            .map(Diagnostic::position)
+            .collect();
+        assert_eq!(positions, [Position { line: 9, column: 1 }]);
     }
 
     #[test]

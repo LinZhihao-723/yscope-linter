@@ -182,6 +182,8 @@ fn syntax_tree_rules_skip_out_of_line_test_modules_only_if_tests_are_skipped() {
             "}\n",
             "fn a() {}\n",
             "pub fn b() {}\n",
+            "/// Counts.\n",
+            "fn count() -> u8 { 1 }\n",
         ),
     );
     let output = run(&directory, &["--skip-tests", "src"], "");
@@ -198,6 +200,8 @@ fn syntax_tree_rules_skip_out_of_line_test_modules_only_if_tests_are_skipped() {
              `# Parameters` section; add one with a bullet for each of `key`",
             "src/tests.rs:8:1: ORG001 symbol-order: pub fn `b` should come after pub trait \
              `Store`: pub items come before private items",
+            "src/tests.rs:9:1: DOC005 returns-doc: fn `count` returns a value but its docstring \
+             has no `# Returns` section; add one",
         ]
     );
 }
