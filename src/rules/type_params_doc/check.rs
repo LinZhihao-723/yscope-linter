@@ -119,6 +119,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::syntax::declared_types::PackageTypeCache;
     use crate::syntax::test_code::TestModuleCache;
 
     const NO_FINDINGS: [String; 0] = [];
@@ -150,10 +151,12 @@ mod tests {
     fn diagnostics(source_text: &str, skip_tests: bool) -> Vec<Diagnostic> {
         syn::parse_file(source_text).expect("valid file");
         let test_module_cache = TestModuleCache::default();
+        let package_type_cache = PackageTypeCache::default();
         let context = FileContext::new(
             Path::new("nonexistent-fixture-directory/subject.rs"),
             source_text,
             &test_module_cache,
+            &package_type_cache,
         );
         let mut diagnostics = Checker::new(skip_tests).check(&context);
         diagnostics.sort_by_key(Diagnostic::position);

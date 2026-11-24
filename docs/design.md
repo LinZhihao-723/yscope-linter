@@ -151,10 +151,11 @@ Rule-agnostic helpers:
 
 * `src/syntax/`: helpers over `syn` trees. `span.rs` converts span locations to positions,
   `item_lines.rs` finds the lines of every item or of one item, `symbol_path.rs` normalizes paths,
-  `types.rs` looks through parenthesized types, `return_type.rs` classifies what a fn signature
-  returns, `test_code.rs` recognizes test attributes and out-of-line test modules, `visibility.rs`
-  classifies visibilities into the ordering groups, `crate_names.rs` tells crate-local paths from
-  foreign ones, and `doc_items.rs` walks the items whose docstrings document their signatures.
+  `types.rs` looks through parenthesized types, `declared_types.rs` collects the types that a file
+  or a package declares, `return_type.rs` classifies what a fn signature returns, `test_code.rs`
+  recognizes test attributes and out-of-line test modules, `visibility.rs` classifies visibilities
+  into the ordering groups, `crate_names.rs` tells crate-local paths from foreign ones, and
+  `doc_items.rs` walks the items whose docstrings document their signatures.
 * `src/doc/`: helpers over docstrings. `doc_lines.rs` turns `#[doc]` attributes into positioned
   lines, `links.rs` finds code spans, links and link reference definitions, `section.rs` selects a
   `# Title` section and groups its lines, and `param_section.rs` parses and compares the sections
@@ -362,6 +363,8 @@ enabled rule:
   nothing, so it never adds a `parse-error`.
 * `is_test_module(rule_id)`: whether the file is an [out-of-line test
   module](#out-of-line-test-modules), decided on the first call with the run's `TestModuleCache`.
+* `return_classifier(syntax_tree)`: the [`ReturnClassifier`](#returns-doc) of the file, which looks
+  up the types of the file's package in the run's `PackageTypeCache`.
 
 `syntax_tree` returns `None` in two cases, and the rule then checks nothing:
 
@@ -403,9 +406,10 @@ Every rule is reached through `src/rules/registry.rs`:
   `FileContext` to it.
 
 The checkers keep no state across files. The cache of [out-of-line test
-module](#out-of-line-test-modules) verdicts is shared by every rule, so `FileChecker` owns it and
-lends it to each file's `FileContext`. `TestModuleCache` keeps its interior mutability private. The
-`comment-greedy-wrap` checker holds the width, and the other checkers hold `skip_tests`.
+module](#out-of-line-test-modules) verdicts and the `PackageTypeCache` of the types that each
+package declares are shared by every rule, so `FileChecker` owns them and lends them to each file's
+`FileContext`. Both caches keep their interior mutability private. The `comment-greedy-wrap` checker
+holds the width, and the other checkers hold `skip_tests`.
 
 ### Codes and selectors
 
@@ -1846,19 +1850,33 @@ Checked fns, from `doc_items::collect`, documented, and not test code with `--sk
 Trait impl methods are skipped, as in [type-params-doc](#type-params-doc).
 
 `ReturnClassifier::classify` (`syntax/return_type.rs`) classifies a signature's return, without type
-information. `ReturnClassifier::new` first collects the names of the structs, enums and unions that
-the file declares, at any depth:
+information. `FileContext::return_classifier` builds the classifier, and `ReturnClassifier::new`
+first collects the names of the structs, enums and unions that the file declares, at any depth
+(`TypeDeclarations`, `syntax/declared_types.rs`), and the file's `CrateNames`:
 
 * `Unit`: no return type, `()` or `!`.
 * `Result`: a path whose last segment ends with `Result`, as `errors-doc` collects it, unless the
-  path is an associated type (`Self::ReadyResult`, `<T as Trait>::Result`) or the file declares its
-  last segment as a struct, enum or union (`struct WorkloadResult`). Its `ResultReturn` records the
-  path, whether it is the `Output` of an `impl Future`, and its `OkType`: `Unit` if the first
-  generic type argument is `()` or `!`, `Unknown` if the last segment has no generic type argument
-  (an alias such as `DbResult`), and `Value` otherwise.
+  path is an associated type (`Self::ReadyResult`, `<T as Trait>::Result`), the file declares its
+  last segment as a struct, enum or union (`struct WorkloadResult`), or the path is crate-local and
+  the file's package declares its last segment as one. Its `ResultReturn` records the path, whether
+  it is the `Output` of an `impl Future`, and its `OkType`: `Unit` if the first generic type
+  argument is `()` or `!`, `Unknown` if the last segment has no generic type argument (an alias such
+  as `DbResult`), and `Value` otherwise.
 * `Value`: any other type.
 * An `impl` type with a `Future<Output = R>` bound is classified by `R`. An `impl` type inside `R` is
   a `Value`, so the classification never recurses.
+
+A path is crate-local when `CrateNames::is_crate_path` holds for it, as for a `WorkloadResult`
+imported by `use super::scheduling_infra::WorkloadResult`, or when it has one segment and the file
+has a crate-local glob import (`use super::*`). For such a path, the classifier asks the run's
+`PackageTypeCache`, which `FileChecker` owns and lends to each `FileContext`, like
+`TestModuleCache`. The cache finds the file's package, the nearest directory above the file with a
+`Cargo.toml`, and reads it once per run from disk: every `.rs` file under it, other than the files
+in `target` and hidden directories and in nested packages. A file is parsed only if a `struct`,
+`enum`, `union` or `type` word is directly followed by a word ending with `Result`. The package's
+names are those it declares as a struct, enum or union and never as a type alias. Since the package
+is read from disk, the classification doesn't depend on which files the run checks: a pre-commit run
+on one file classifies it as a run on the whole package does.
 
 The rule requires the section for a `Value`, and for a `Result` whose `OkType` is `Value`. An
 `Unknown` `Ok` type needs none, since the alias may stand for a `Result` of unit. A section on a fn
@@ -2025,8 +2043,8 @@ fn or comment it belonged to, and the anchor spans cover the rest.
   and the lazy parse for `allow-item`.
 * Every `symbol-order`, `type-params-doc`, `trait-params-doc` and `returns-doc` check and exemption
   has a fixture that produces it or is clean, in the rule's own unit tests. `doc/section.rs`,
-  `doc/param_section.rs`, `syntax/visibility.rs`, `syntax/crate_names.rs`, `syntax/doc_items.rs`
-  and `syntax/return_type.rs` have their own unit tests.
+  `doc/param_section.rs`, `syntax/visibility.rs`, `syntax/crate_names.rs`, `syntax/doc_items.rs`,
+  `syntax/declared_types.rs` and `syntax/return_type.rs` have their own unit tests.
 * `diagnostic.rs` freezes the code table: `codes_are_frozen` lists every `(code, name)` pair, so
   renumbering or reusing a code fails a test. Other tests check that the codes and names are unique,
   that each code is well-formed, and that each set is numbered from 1 without gaps.
@@ -2146,6 +2164,9 @@ What `returns-doc` checks:
 
 * Return types are recognized by name only. An alias of a `Result` of unit that doesn't end with
   `Result` (`Fallible<()>`) is a value, and so is `Pin<Box<dyn Future<Output = ()>>>`.
+* A struct, enum or union whose name ends with `Result` is a value only if the file declares it or
+  it is crate-local and its package declares it. One imported from another package, or renamed by a
+  `use .. as`, is a `Result`.
 * An empty `# Returns` section isn't reported.
 
 What `type-params-doc` and `trait-params-doc` check:

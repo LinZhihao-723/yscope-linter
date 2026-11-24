@@ -53,7 +53,7 @@ impl Checker {
         if self.skip_tests && context.is_test_module(RuleId::ReturnsDoc) {
             return Vec::new();
         }
-        let return_classifier = ReturnClassifier::new(syntax_tree);
+        let return_classifier = context.return_classifier(syntax_tree);
         doc_items::collect(syntax_tree, self.skip_tests)
             .iter()
             .filter_map(|doc_item| {
@@ -79,7 +79,7 @@ impl Checker {
 /// section, or [`None`] otherwise.
 fn missing_section_position(
     doc_item: &DocItem<'_>,
-    return_classifier: &ReturnClassifier,
+    return_classifier: &ReturnClassifier<'_>,
 ) -> Option<Position> {
     let (DocItemKind::FreeFn(sig)
     | DocItemKind::InherentMethod(sig)
@@ -106,6 +106,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::syntax::declared_types::PackageTypeCache;
     use crate::syntax::test_code::TestModuleCache;
 
     const NO_FINDINGS: [String; 0] = [];
@@ -137,10 +138,12 @@ mod tests {
     fn diagnostics(source_text: &str, skip_tests: bool) -> Vec<Diagnostic> {
         syn::parse_file(source_text).expect("valid file");
         let test_module_cache = TestModuleCache::default();
+        let package_type_cache = PackageTypeCache::default();
         let context = FileContext::new(
             Path::new("nonexistent-fixture-directory/subject.rs"),
             source_text,
             &test_module_cache,
+            &package_type_cache,
         );
         let mut diagnostics = Checker::new(skip_tests).check(&context);
         diagnostics.sort_by_key(Diagnostic::position);

@@ -71,7 +71,7 @@ pub struct FnItem<'ast> {
 /// The collected fns, in source order.
 pub fn collect<'ast>(
     syntax_tree: &'ast syn::File,
-    return_classifier: &ReturnClassifier,
+    return_classifier: &ReturnClassifier<'_>,
     skip_tests: bool,
 ) -> Vec<FnItem<'ast>> {
     let mut item_walker = ItemWalker {
@@ -99,7 +99,7 @@ struct ItemContext {
 /// * `'ast` - The lifetime of the syntax tree being walked.
 /// * `'classifier` - The lifetime of the classifier of the fns' returns.
 struct ItemWalker<'ast, 'classifier> {
-    return_classifier: &'classifier ReturnClassifier,
+    return_classifier: &'classifier ReturnClassifier<'classifier>,
     skip_tests: bool,
     context_stack: Vec<ItemContext>,
     fn_items: Vec<FnItem<'ast>>,
@@ -418,13 +418,20 @@ fn type_param_names(generics: &syn::Generics) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+    use crate::syntax::declared_types::PackageTypeCache;
 
     fn fn_names(source_text: &str, skip_tests: bool) -> Vec<String> {
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
         collect(
             &syntax_tree,
-            &ReturnClassifier::new(&syntax_tree),
+            &ReturnClassifier::new(
+                &syntax_tree,
+                Path::new("a.rs"),
+                &PackageTypeCache::default(),
+            ),
             skip_tests,
         )
         .into_iter()
@@ -452,12 +459,19 @@ mod tests {
             ]
         );
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        let bodiless: Vec<String> =
-            collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false)
-                .into_iter()
-                .filter(|fn_item| fn_item.block.is_none())
-                .map(|fn_item| fn_item.name)
-                .collect();
+        let bodiless: Vec<String> = collect(
+            &syntax_tree,
+            &ReturnClassifier::new(
+                &syntax_tree,
+                Path::new("a.rs"),
+                &PackageTypeCache::default(),
+            ),
+            false,
+        )
+        .into_iter()
+        .filter(|fn_item| fn_item.block.is_none())
+        .map(|fn_item| fn_item.name)
+        .collect();
         assert_eq!(bodiless, ["required"]);
     }
 
@@ -480,7 +494,15 @@ mod tests {
                            #[inline]\n    fn run<Item>(&self)\n        -> Result<(), CacheError> \
                            {\n        Ok(())\n    }\n}\nfn any() -> anyhow::Result<()> { Ok(()) }";
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        let fn_items = collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false);
+        let fn_items = collect(
+            &syntax_tree,
+            &ReturnClassifier::new(
+                &syntax_tree,
+                Path::new("a.rs"),
+                &PackageTypeCache::default(),
+            ),
+            false,
+        );
         let run = &fn_items[0];
         assert_eq!(run.own_error_type, SymbolPath::parse("CacheError"));
         assert_eq!(run.anchor, LineSpan::new(2, 7).expect("valid span"));
@@ -509,7 +531,15 @@ mod tests {
                            Result<(), E>> { ready(Ok(())) }\nfn other() -> impl Future<Output = \
                            u8> { async { 1 } }";
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        let fn_items = collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false);
+        let fn_items = collect(
+            &syntax_tree,
+            &ReturnClassifier::new(
+                &syntax_tree,
+                Path::new("a.rs"),
+                &PackageTypeCache::default(),
+            ),
+            false,
+        );
         let blocks: Vec<(String, usize)> = fn_items
             .iter()
             .map(|fn_item| {
@@ -527,7 +557,15 @@ mod tests {
                            c: &dyn Fn(), d: Box<dyn Future<Output = ()>>, e: Call, f: Bounded, g: \
                            Plain, h: u8) -> Result<(), E> where Bounded: AsyncFnOnce() { Ok(()) }";
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        let fn_items = collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false);
+        let fn_items = collect(
+            &syntax_tree,
+            &ReturnClassifier::new(
+                &syntax_tree,
+                Path::new("a.rs"),
+                &PackageTypeCache::default(),
+            ),
+            false,
+        );
         assert_eq!(fn_items[0].callable_params, ["a", "b", "c", "d", "e", "f"]);
         assert_eq!(
             fn_items[0].param_names,

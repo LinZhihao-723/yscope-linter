@@ -15,8 +15,10 @@ use crate::lexer::LexError;
 use crate::rules::RuleId;
 use crate::suppression;
 use crate::suppression::ParsedComments;
+use crate::syntax::declared_types::PackageTypeCache;
 use crate::syntax::item_lines;
 use crate::syntax::item_lines::ItemLines;
+use crate::syntax::return_type::ReturnClassifier;
 use crate::syntax::span;
 use crate::syntax::test_code::TestModuleCache;
 use crate::syntax::test_code::TestModuleVerdict;
@@ -25,7 +27,8 @@ use crate::syntax::test_code::TestModuleVerdict;
 ///
 /// # Type Parameters
 ///
-/// * `'source` - The lifetime of the file's path and text, and of the run's test-module cache.
+/// * `'source` - The lifetime of the file's path and text, and of the run's test-module and package
+///   type caches.
 pub struct FileContext<'source> {
     path: &'source Path,
     source_text: &'source str,
@@ -34,6 +37,7 @@ pub struct FileContext<'source> {
     syntax_tree: OnceCell<syn::Result<syn::File>>,
     test_module_cache: &'source TestModuleCache,
     test_module_verdict: OnceCell<TestModuleVerdict>,
+    package_type_cache: &'source PackageTypeCache,
 
     /// The rules that asked for the syntax tree of a file that `syn` fails to parse.
     rules_skipped_by_parse_error: RefCell<Vec<RuleId>>,
@@ -51,11 +55,13 @@ impl<'source> FileContext<'source> {
     /// # Returns
     ///
     /// The context of the file at `path` whose text is `source_text`, which decides whether the
-    /// file is an out-of-line test module with the run's `test_module_cache`.
+    /// file is an out-of-line test module with the run's `test_module_cache`, and looks up the
+    /// types of the file's package in the run's `package_type_cache`.
     pub fn new(
         path: &'source Path,
         source_text: &'source str,
         test_module_cache: &'source TestModuleCache,
+        package_type_cache: &'source PackageTypeCache,
     ) -> Self {
         let lexed = lexer::lex(source_text);
         Self {
@@ -66,6 +72,7 @@ impl<'source> FileContext<'source> {
             syntax_tree: OnceCell::new(),
             test_module_cache,
             test_module_verdict: OnceCell::new(),
+            package_type_cache,
             rules_skipped_by_parse_error: RefCell::new(Vec::new()),
             rules_unsure_of_test_module: RefCell::new(Vec::new()),
         }
@@ -105,6 +112,14 @@ impl<'source> FileContext<'source> {
     /// The syntax tree, or [`None`] if the file failed to lex or to parse.
     pub fn optional_syntax_tree(&self) -> Option<&syn::File> {
         self.parse()?.as_ref().ok()
+    }
+
+    /// # Returns
+    ///
+    /// A classifier of the fn returns in `syntax_tree`, the file's syntax tree, that looks up the
+    /// types of the file's package in the run's package type cache.
+    pub fn return_classifier(&self, syntax_tree: &syn::File) -> ReturnClassifier<'source> {
+        ReturnClassifier::new(syntax_tree, self.path, self.package_type_cache)
     }
 
     /// Decides for the rule `rule_id` whether the file is an out-of-line test module, as
@@ -308,17 +323,23 @@ mod tests {
 
     fn finished(source_text: &str) -> Vec<(DiagnosticKind, usize, String)> {
         let test_module_cache = TestModuleCache::default();
-        FileContext::new(Path::new("a.rs"), source_text, &test_module_cache)
-            .finish(Vec::new(), &RuleSet::all())
-            .iter()
-            .map(|diagnostic| {
-                (
-                    diagnostic.kind(),
-                    diagnostic.position().line,
-                    diagnostic.message().to_owned(),
-                )
-            })
-            .collect()
+        let package_type_cache = PackageTypeCache::default();
+        FileContext::new(
+            Path::new("a.rs"),
+            source_text,
+            &test_module_cache,
+            &package_type_cache,
+        )
+        .finish(Vec::new(), &RuleSet::all())
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.kind(),
+                diagnostic.position().line,
+                diagnostic.message().to_owned(),
+            )
+        })
+        .collect()
     }
 
     #[test]
@@ -350,7 +371,13 @@ mod tests {
     #[test]
     fn syn_failure_is_one_parse_error_that_names_every_skipped_rule() {
         let test_module_cache = TestModuleCache::default();
-        let context = FileContext::new(Path::new("a.rs"), "fn f( {}\n", &test_module_cache);
+        let package_type_cache = PackageTypeCache::default();
+        let context = FileContext::new(
+            Path::new("a.rs"),
+            "fn f( {}\n",
+            &test_module_cache,
+            &package_type_cache,
+        );
         for rule_id in [
             RuleId::TypeParamsDoc,
             RuleId::ErrorsDoc,
@@ -371,7 +398,12 @@ mod tests {
             ]
         );
 
-        let context = FileContext::new(Path::new("a.rs"), "fn f( {}\n", &test_module_cache);
+        let context = FileContext::new(
+            Path::new("a.rs"),
+            "fn f( {}\n",
+            &test_module_cache,
+            &package_type_cache,
+        );
         assert!(context.syntax_tree(RuleId::SymbolOrder).is_none());
         assert_eq!(
             context.finish(Vec::new(), &RuleSet::all())[0].message(),
@@ -385,7 +417,13 @@ mod tests {
     fn allow_item_locates_its_item_in_the_lazily_parsed_tree() {
         let source_text = "// yscope-linter: allow-item(errors-doc): reason\nfn f() {}\n";
         let test_module_cache = TestModuleCache::default();
-        let context = FileContext::new(Path::new("a.rs"), source_text, &test_module_cache);
+        let package_type_cache = PackageTypeCache::default();
+        let context = FileContext::new(
+            Path::new("a.rs"),
+            source_text,
+            &test_module_cache,
+            &package_type_cache,
+        );
         let finding = Diagnostic::new(
             RuleId::ErrorsDoc.into(),
             Position { line: 2, column: 1 },

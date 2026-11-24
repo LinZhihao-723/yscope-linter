@@ -1,30 +1,44 @@
 //! Classifying what a fn signature returns: nothing, a `Result`, or another value.
 
 use std::collections::HashSet;
+use std::path::Path;
 
-use syn::visit::Visit;
-
+use crate::syntax::crate_names::CrateNames;
+use crate::syntax::declared_types::PackageTypeCache;
+use crate::syntax::declared_types::TypeDeclarations;
 use crate::syntax::types::peel_type_parens;
 
 /// Classifies the returns of the fns in one file.
-pub struct ReturnClassifier {
+///
+/// # Type Parameters
+///
+/// * `'context` - The lifetime of the file's path and of the run's package type cache.
+pub struct ReturnClassifier<'context> {
     /// The names of the structs, enums and unions the file declares, at any depth.
     declared_type_names: HashSet<String>,
+
+    crate_names: CrateNames,
+    path: &'context Path,
+    package_type_cache: &'context PackageTypeCache,
 }
 
-impl ReturnClassifier {
+impl<'context> ReturnClassifier<'context> {
     /// Factory function.
     ///
     /// # Returns
     ///
-    /// A classifier of the fn returns in `syntax_tree`.
-    pub fn new(syntax_tree: &syn::File) -> Self {
-        let mut type_declaration_walker = TypeDeclarationWalker {
-            declared_type_names: HashSet::new(),
-        };
-        type_declaration_walker.visit_file(syntax_tree);
+    /// A classifier of the fn returns in `syntax_tree`, the tree of the file at `path`, which looks
+    /// up the types of the file's package in `package_type_cache`.
+    pub fn new(
+        syntax_tree: &syn::File,
+        path: &'context Path,
+        package_type_cache: &'context PackageTypeCache,
+    ) -> Self {
         Self {
-            declared_type_names: type_declaration_walker.declared_type_names,
+            declared_type_names: TypeDeclarations::collect(syntax_tree).value_type_names,
+            crate_names: CrateNames::collect(syntax_tree),
+            path,
+            package_type_cache,
         }
     }
 
@@ -33,6 +47,10 @@ impl ReturnClassifier {
     /// * An omitted return type, `()` and `!` are unit.
     /// * An associated type, such as `Self::ReadyResult` or `<T as Trait>::Result`, is a value.
     /// * A path whose last segment the file declares as a struct, enum or union is a value.
+    /// * A path that names an item of the crate, as [`CrateNames::is_crate_path`] decides, or a
+    ///   one-segment path in a file with a crate-local glob import, is a value if its last segment
+    ///   is a struct, enum or union of the file's package, as
+    ///   [`PackageTypeCache::declares_value_type`] decides.
     /// * Any other path whose last segment ends with `Result`, such as `Result`, `anyhow::Result`
     ///   or `DbResult`, is a `Result`.
     /// * An `impl` type with a `Future<Output = R>` bound is classified by `R`, where an `impl`
@@ -87,7 +105,8 @@ impl ReturnClassifier {
     /// # Returns
     ///
     /// Whether `type_path` names a `Result`: its last segment ends with `Result`, it isn't an
-    /// associated type, and the file doesn't declare its last segment as a struct, enum or union.
+    /// associated type, and neither the file nor, for a crate-local path, the file's package
+    /// declares its last segment as a struct, enum or union.
     fn is_result_path(&self, type_path: &syn::TypePath) -> bool {
         let segments = &type_path.path.segments;
         let is_associated_type = type_path.qself.is_some()
@@ -98,10 +117,19 @@ impl ReturnClassifier {
         if is_associated_type {
             return false;
         }
-        segments.last().is_some_and(|segment| {
-            let name = segment.ident.to_string();
-            name.ends_with("Result") && !self.declared_type_names.contains(&name)
-        })
+        let Some(last_segment) = segments.last() else {
+            return false;
+        };
+        let name = last_segment.ident.to_string();
+        if !name.ends_with("Result") || self.declared_type_names.contains(&name) {
+            return false;
+        }
+        let is_crate_path = self.crate_names.is_crate_path(&type_path.path)
+            || (segments.len() == 1 && self.crate_names.has_crate_glob_import());
+        !(is_crate_path
+            && self
+                .package_type_cache
+                .declares_value_type(self.path, &name))
     }
 }
 
@@ -172,30 +200,6 @@ impl OkType {
     }
 }
 
-/// The `syn` visitor that collects the names of the structs, enums and unions a file declares.
-struct TypeDeclarationWalker {
-    declared_type_names: HashSet<String>,
-}
-
-impl<'ast> Visit<'ast> for TypeDeclarationWalker {
-    fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
-        self.declared_type_names
-            .insert(item_struct.ident.to_string());
-        syn::visit::visit_item_struct(self, item_struct);
-    }
-
-    fn visit_item_enum(&mut self, item_enum: &'ast syn::ItemEnum) {
-        self.declared_type_names.insert(item_enum.ident.to_string());
-        syn::visit::visit_item_enum(self, item_enum);
-    }
-
-    fn visit_item_union(&mut self, item_union: &'ast syn::ItemUnion) {
-        self.declared_type_names
-            .insert(item_union.ident.to_string());
-        syn::visit::visit_item_union(self, item_union);
-    }
-}
-
 /// # Returns
 ///
 /// Whether `ty` is `()` or `!`.
@@ -231,6 +235,9 @@ fn future_output(bound: &syn::TypeParamBound) -> Option<&syn::Type> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
     use super::*;
 
     /// [`ReturnKind`] without its borrowed path.
@@ -246,18 +253,42 @@ mod tests {
 
     /// # Returns
     ///
-    /// The shape of `return_type` in a file that has `declarations` before the fn.
+    /// The shape of `return_type` in a file that has `declarations` before the fn and that no
+    /// package holds.
     ///
     /// # Panics
     ///
     /// Panics if the file doesn't parse.
     fn shape(declarations: &str, return_type: &str) -> Shape {
+        shape_at(
+            Path::new("nonexistent-fixture-directory/subject.rs"),
+            &PackageTypeCache::default(),
+            declarations,
+            return_type,
+        )
+    }
+
+    /// # Returns
+    ///
+    /// The shape of `return_type` in the file at `path` if the file has `declarations` before the
+    /// fn, with the package types of `package_type_cache`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file doesn't parse.
+    fn shape_at(
+        path: &Path,
+        package_type_cache: &PackageTypeCache,
+        declarations: &str,
+        return_type: &str,
+    ) -> Shape {
         let syntax_tree = syn::parse_file(&format!("{declarations}\nfn f() {return_type} {{}}"))
             .expect("valid file");
         let Some(syn::Item::Fn(item_fn)) = syntax_tree.items.last() else {
             panic!("the file should end with the fn");
         };
-        match ReturnClassifier::new(&syntax_tree).classify(&item_fn.sig.output) {
+        let return_classifier = ReturnClassifier::new(&syntax_tree, path, package_type_cache);
+        match return_classifier.classify(&item_fn.sig.output) {
             ReturnKind::Unit => Shape::Unit,
             ReturnKind::Result(result_return) => Shape::Result {
                 ok_type: result_return.ok_type,
@@ -363,6 +394,77 @@ mod tests {
                 shape(declarations, return_type),
                 expected,
                 "{return_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crate_local_result_names_that_the_package_declares_as_values_are_values() {
+        let package = std::env::temp_dir()
+            .join(format!("yscope-linter-return-type-{}", std::process::id()))
+            .join("package");
+        if package.exists() {
+            fs::remove_dir_all(&package).expect("failed to clear the test directory");
+        }
+        let write_file = |relative_path: &str, contents: &str| {
+            let path: PathBuf = package.join(relative_path);
+            fs::create_dir_all(path.parent().expect("a file path has a parent"))
+                .expect("failed to create the parent directory");
+            fs::write(&path, contents).expect("failed to write the test file");
+            path
+        };
+        write_file("Cargo.toml", "");
+        write_file(
+            "tests/infra.rs",
+            "pub struct WorkloadResult;\npub struct ExternalResult;\npub type DbResult<T> = \
+             Result<T, DbError>;\n",
+        );
+        let subject = write_file("tests/subject.rs", "");
+        let package_type_cache = PackageTypeCache::default();
+        let unknown_result = || Shape::Result {
+            ok_type: OkType::Unknown,
+            is_future_output: false,
+        };
+        let cases = [
+            (
+                "use super::infra::WorkloadResult;",
+                "-> WorkloadResult",
+                Shape::Value,
+            ),
+            (
+                "use super::infra::WorkloadResult;",
+                "-> impl Future<Output = WorkloadResult>",
+                Shape::Value,
+            ),
+            ("", "-> crate::infra::WorkloadResult", Shape::Value),
+            ("mod infra;", "-> infra::WorkloadResult", Shape::Value),
+            ("use super::*;", "-> WorkloadResult", Shape::Value),
+            ("", "-> WorkloadResult", unknown_result()),
+            ("", "-> other::WorkloadResult", unknown_result()),
+            (
+                "use other::ExternalResult;",
+                "-> ExternalResult",
+                unknown_result(),
+            ),
+            (
+                "use super::infra::UndeclaredResult;",
+                "-> UndeclaredResult",
+                unknown_result(),
+            ),
+            (
+                "use super::infra::DbResult;",
+                "-> DbResult<u8>",
+                Shape::Result {
+                    ok_type: OkType::Value,
+                    is_future_output: false,
+                },
+            ),
+        ];
+        for (declarations, return_type, expected) in cases {
+            assert_eq!(
+                shape_at(&subject, &package_type_cache, declarations, return_type),
+                expected,
+                "{declarations:?} {return_type:?}"
             );
         }
     }

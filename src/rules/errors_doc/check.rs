@@ -84,7 +84,7 @@ impl Checker {
         let mut diagnostics = Vec::new();
         let file_index = FileIndex::build(syntax_tree);
         let qualifier_links = file_index.qualifier_links();
-        let return_classifier = ReturnClassifier::new(syntax_tree);
+        let return_classifier = context.return_classifier(syntax_tree);
         for fn_item in items::collect(syntax_tree, &return_classifier, self.skip_tests) {
             let Some(section) = errors_section::parse(&doc_lines::collect(fn_item.attrs)) else {
                 continue;
@@ -896,7 +896,7 @@ fn format_message(kind: &FormatFindingKind, param_names: &[String]) -> String {
 /// fn's own first line.
 fn missing_section_diagnostic(
     doc_item: &DocItem<'_>,
-    return_classifier: &ReturnClassifier,
+    return_classifier: &ReturnClassifier<'_>,
 ) -> Option<Diagnostic> {
     let (DocItemKind::FreeFn(sig)
     | DocItemKind::InherentMethod(sig)
@@ -931,6 +931,7 @@ mod tests {
 
     use super::*;
     use crate::line_ranges::LineSpan;
+    use crate::syntax::declared_types::PackageTypeCache;
     use crate::syntax::test_code::TestModuleCache;
 
     const INTRO_MESSAGE: &str = "start the `# Errors` section with";
@@ -965,10 +966,12 @@ mod tests {
     fn all_findings(source_text: &str) -> Vec<String> {
         syn::parse_file(source_text).expect("valid file");
         let test_module_cache = TestModuleCache::default();
+        let package_type_cache = PackageTypeCache::default();
         let context = FileContext::new(
             Path::new("nonexistent-fixture-directory/subject.rs"),
             source_text,
             &test_module_cache,
+            &package_type_cache,
         );
         let mut diagnostics = Checker::new(false).check(&context);
         diagnostics.sort_by_key(Diagnostic::position);
@@ -1291,10 +1294,12 @@ mod tests {
     fn findings_are_anchored_to_the_whole_fn_and_its_header() {
         let source_text = subject(&[], "    load()?;\n    Ok(())");
         let test_module_cache = TestModuleCache::default();
+        let package_type_cache = PackageTypeCache::default();
         let context = FileContext::new(
             Path::new("nonexistent-fixture-directory/subject.rs"),
             &source_text,
             &test_module_cache,
+            &package_type_cache,
         );
         let diagnostics = Checker::new(false).check(&context);
         let spans: Vec<_> = diagnostics
@@ -1487,10 +1492,12 @@ mod tests {
         let source_text =
             "/// A.\n#[inline]\npub fn load()\n    -> Result<(), E> {\n    Ok(())\n}\n";
         let test_module_cache = TestModuleCache::default();
+        let package_type_cache = PackageTypeCache::default();
         let context = FileContext::new(
             Path::new("nonexistent-fixture-directory/subject.rs"),
             source_text,
             &test_module_cache,
+            &package_type_cache,
         );
         let spans: Vec<_> = Checker::new(false)
             .check(&context)
@@ -1521,10 +1528,12 @@ mod tests {
             "fn load() -> Result<(), E> { Ok(()) }\n",
         );
         let test_module_cache = TestModuleCache::default();
+        let package_type_cache = PackageTypeCache::default();
         let context = FileContext::new(
             Path::new("nonexistent-fixture-directory/subject.rs"),
             source_text,
             &test_module_cache,
+            &package_type_cache,
         );
         let positions: Vec<_> = Checker::new(true)
             .check(&context)

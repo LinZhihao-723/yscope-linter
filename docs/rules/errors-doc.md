@@ -84,8 +84,10 @@ A fn is checked when both of these hold:
 
 * It returns a `Result`: its return type is a path whose last segment ends with `Result`, such as
   `Result<T, E>`, `io::Result<T>`, `anyhow::Result<T>` or `DbResult<T>`. An `async fn` that returns
-  such a path counts too. An associated type, such as `Self::ReadyResult`, and a name that the file
-  declares as a struct, enum or union, such as `struct WorkloadResult`, aren't `Result`s.
+  such a path counts too. An associated type, such as `Self::ReadyResult`, isn't a `Result`. Neither
+  is a struct, enum or union, such as `struct WorkloadResult`, that the file declares, or that the
+  file's package declares and the file imports from its own crate, such as `use
+  super::infra::WorkloadResult`.
 * Its docstring has an `# Errors` section. See [Section selection](#section-selection).
 
 A fn that returns `impl Future<Output = R>`, where `R` is such a path, is checked too. Its body must
@@ -1301,9 +1303,9 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * A callable argument named by an unqualified path that the file doesn't declare, such as
   `execute(cfg, imported_fn)`, isn't a spelling of the call. Forward `execute`.
 * Return types are recognized by name only. An alias that doesn't end with `Result` isn't checked. A
-  struct or enum whose name ends with `Result` and that another file declares, such as an imported
-  `WorkloadResult`, is read as a `Result`, so a documented fn that returns it gets the
-  missing-section finding.
+  struct or enum whose name ends with `Result` and that another package declares, or that a `use ..
+  as` renames, is read as a `Result`, so a documented fn that returns it gets the missing-section
+  finding.
 * With `--skip-tests`, out-of-line `#[cfg(test)]` modules declared with `#[path]`, or inside an
   inline module of the parent, are checked as non-test code.
 

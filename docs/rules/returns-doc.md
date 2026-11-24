@@ -110,8 +110,9 @@ The rule reads the return type as the signature spells it, without type informat
 
 * A `Result` path is a path whose last segment ends with `Result`, as in
   [`errors-doc`](errors-doc.md#which-fns-are-checked). Its `Ok` type is its first generic type
-  argument. An associated type, such as `Self::ReadyResult`, and a name that the file declares as a
-  struct, enum or union, such as `struct WorkloadResult`, are values.
+  argument. An associated type, such as `Self::ReadyResult`, is a value. So is a struct, enum or
+  union, such as `struct WorkloadResult`, that the file declares, or that the file's package
+  declares and the file imports from its own crate, such as `use super::infra::WorkloadResult`.
 * A return type of `impl Future<Output = R>`, with any further bounds, is classified by `R`. So
   `impl Future<Output = ()>` needs no section, and `impl Future<Output = Result<u8, E>>` needs one.
 * An `async fn` is classified by its declared return type: `async fn load() -> u8` needs a section.
@@ -175,8 +176,8 @@ reports the missing section.
 * Return types are recognized by name only. An alias of a `Result` of unit that doesn't end with
   `Result`, such as `Fallible<()>`, is a value. An alias that ends with `Result` and takes the `Ok`
   type as its first argument is read as a `Result`. A struct or enum whose name ends with `Result`
-  and that another file declares, such as an imported `WorkloadResult`, is read as a `Result` whose
-  `Ok` type isn't spelled, so it needs no section.
+  and that another package declares, or that a `use .. as` renames, is read as a `Result` whose `Ok`
+  type isn't spelled, so it needs no section.
 * `Pin<Box<dyn Future<Output = ()>>>` and other futures that aren't an `impl Future` return type are
   values.
 * An empty `# Returns` section isn't reported.

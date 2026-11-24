@@ -20,6 +20,7 @@ use crate::rules::RuleId;
 use crate::source;
 use crate::source::LineFilter;
 use crate::source::SourceFile;
+use crate::syntax::declared_types::PackageTypeCache;
 use crate::syntax::test_code::TestModuleCache;
 
 /// The outcome of a lint run.
@@ -124,6 +125,9 @@ struct FileChecker {
     /// The out-of-line test module verdicts, shared by the rules through each file's
     /// [`FileContext`].
     test_module_cache: TestModuleCache,
+
+    /// The types each package declares, shared by the rules through each file's [`FileContext`].
+    package_type_cache: PackageTypeCache,
 }
 
 impl FileChecker {
@@ -141,6 +145,7 @@ impl FileChecker {
                 .collect(),
             rule_set: check_config.rule_set,
             test_module_cache: TestModuleCache::default(),
+            package_type_cache: PackageTypeCache::default(),
         }
     }
 
@@ -165,7 +170,12 @@ impl FileChecker {
         source_text: &str,
         line_filter: &LineFilter,
     ) -> Vec<Diagnostic> {
-        let context = FileContext::new(path, source_text, &self.test_module_cache);
+        let context = FileContext::new(
+            path,
+            source_text,
+            &self.test_module_cache,
+            &self.package_type_cache,
+        );
         let rule_diagnostics = self
             .rules
             .iter_mut()

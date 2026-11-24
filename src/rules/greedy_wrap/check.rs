@@ -400,16 +400,19 @@ mod tests {
 
     use super::*;
     use crate::lexer;
+    use crate::syntax::declared_types::PackageTypeCache;
     use crate::syntax::test_code::TestModuleCache;
 
     fn diagnostics(source_text: &str, columns: usize) -> Vec<Diagnostic> {
         assert_eq!(lexer::lex(source_text).error, None, "{source_text:?}");
         let width = Width::new(NonZeroUsize::new(columns).expect("test widths are non-zero"));
         let test_module_cache = TestModuleCache::default();
+        let package_type_cache = PackageTypeCache::default();
         Checker::new(width).check(&FileContext::new(
             Path::new("a.rs"),
             source_text,
             &test_module_cache,
+            &package_type_cache,
         ))
     }
 

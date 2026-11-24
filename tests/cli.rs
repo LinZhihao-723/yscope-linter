@@ -556,6 +556,54 @@ fn documented_fn_returning_a_result_needs_returns_and_errors_sections() {
 }
 
 #[test]
+fn imported_struct_named_like_a_result_is_a_value_whatever_files_are_checked() {
+    let directory =
+        test_directory("imported_struct_named_like_a_result_is_a_value_whatever_files_are_checked");
+    write_file(&directory, "Cargo.toml", "");
+    write_file(
+        &directory,
+        "tests/infra.rs",
+        "pub struct WorkloadResult;\npub type DbResult<T> = Result<T, DbError>;\n",
+    );
+    write_file(
+        &directory,
+        "tests/workload.rs",
+        concat!(
+            "use super::infra::DbResult;\n",
+            "use super::infra::WorkloadResult;\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Returns\n",
+            "///\n",
+            "/// The workload's result.\n",
+            "fn run() -> WorkloadResult {\n",
+            "    WorkloadResult\n",
+            "}\n",
+            "\n",
+            "/// Loads.\n",
+            "///\n",
+            "/// # Returns\n",
+            "///\n",
+            "/// The loaded value on success.\n",
+            "fn load() -> DbResult<u8> {\n",
+            "    Ok(1)\n",
+            "}\n",
+        ),
+    );
+    for target in ["tests", "tests/workload.rs"] {
+        assert_eq!(
+            stdout_lines(&run(&directory, &[target], "")),
+            [
+                "tests/workload.rs:13:1: DOC002 errors-doc: fn `load` returns a `Result` but its \
+                 docstring has no `# Errors` section; add one"
+            ],
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn missing_section_findings_honor_rule_selection_and_suppressions() {
     let directory =
         test_directory("missing_section_findings_honor_rule_selection_and_suppressions");

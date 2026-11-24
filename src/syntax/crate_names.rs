@@ -9,6 +9,7 @@ use syn::visit::Visit;
 #[derive(Debug)]
 pub struct CrateNames {
     names: HashSet<String>,
+    has_crate_glob_import: bool,
 }
 
 impl CrateNames {
@@ -30,11 +31,16 @@ impl CrateNames {
         let mut use_collector = UseCollector {
             defined_names: &definition_collector.names,
             names: HashSet::new(),
+            has_crate_glob_import: false,
         };
         use_collector.visit_file(syntax_tree);
+        let has_crate_glob_import = use_collector.has_crate_glob_import;
         let mut names = use_collector.names;
         names.extend(definition_collector.names);
-        Self { names }
+        Self {
+            names,
+            has_crate_glob_import,
+        }
     }
 
     /// Decides whether `path` names an item of the crate: its first segment is `crate`, `self` or
@@ -52,6 +58,14 @@ impl CrateNames {
             let first = segment.ident.to_string();
             is_crate_root(&first) || self.names.contains(&first)
         })
+    }
+
+    /// # Returns
+    ///
+    /// Whether the file has a glob import from a crate-local path, such as `use super::*;`, in any
+    /// module of the file.
+    pub const fn has_crate_glob_import(&self) -> bool {
+        self.has_crate_glob_import
     }
 }
 
@@ -88,6 +102,7 @@ struct UseCollector<'names> {
     defined_names: &'names HashSet<String>,
 
     names: HashSet<String>,
+    has_crate_glob_import: bool,
 }
 
 impl UseCollector<'_> {
@@ -136,7 +151,11 @@ impl UseCollector<'_> {
                     self.add(item, locality, parent);
                 }
             }
-            syn::UseTree::Glob(_) => {}
+            syn::UseTree::Glob(_) => {
+                if locality == PathLocality::CrateLocal {
+                    self.has_crate_glob_import = true;
+                }
+            }
         }
     }
 }
@@ -218,6 +237,26 @@ mod tests {
             ),
             [true, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn glob_imports_from_the_crate_are_recorded() {
+        let cases = [
+            ("use super::*;", true),
+            ("mod tests { use crate::infra::{self, *}; }", true),
+            ("mod local;\nuse local::*;", true),
+            ("use std::collections::*;", false),
+            ("use ::crate_name::*;", false),
+            ("use super::Workload;", false),
+        ];
+        for (source_text, expected) in cases {
+            let syntax_tree = syn::parse_file(source_text).expect("valid file");
+            assert_eq!(
+                CrateNames::collect(&syntax_tree).has_crate_glob_import(),
+                expected,
+                "{source_text:?}"
+            );
+        }
     }
 
     #[test]
