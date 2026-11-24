@@ -7,6 +7,7 @@ use syn::visit::Visit;
 use crate::line_ranges::LineSpan;
 use crate::rules::errors_doc::known_apis;
 use crate::rules::errors_doc::symbol::SymbolScope;
+use crate::syntax::return_type::ReturnClassifier;
 use crate::syntax::return_type::ReturnKind;
 use crate::syntax::span;
 use crate::syntax::symbol_path::SymbolPath;
@@ -52,20 +53,29 @@ pub struct FnItem<'ast> {
     pub header: LineSpan,
 }
 
-/// Collects every fn of `syntax_tree` that returns a `Result` or an `impl Future` of a `Result`:
-/// free fns, inherent and trait impl methods, and trait methods with or without a default body,
-/// including fns nested in other fns.
+/// Collects every fn of `syntax_tree` that returns a `Result` or an `impl Future` of a `Result`, as
+/// `return_classifier` classifies it: free fns, inherent and trait impl methods, and trait methods
+/// with or without a default body, including fns nested in other fns.
 ///
 /// If `skip_tests` is set, these are skipped:
 ///
 /// * Fns with an attribute whose last path segment is `test`, such as `#[tokio::test]`.
 /// * Items with `#[cfg(test)]`, including whole modules and impl blocks.
 ///
+/// # Type Parameters
+///
+/// * `'ast` - The lifetime of `syntax_tree`.
+///
 /// # Returns
 ///
 /// The collected fns, in source order.
-pub fn collect(syntax_tree: &syn::File, skip_tests: bool) -> Vec<FnItem<'_>> {
+pub fn collect<'ast>(
+    syntax_tree: &'ast syn::File,
+    return_classifier: &ReturnClassifier,
+    skip_tests: bool,
+) -> Vec<FnItem<'ast>> {
     let mut item_walker = ItemWalker {
+        return_classifier,
         skip_tests,
         context_stack: Vec::new(),
         fn_items: Vec::new(),
@@ -87,13 +97,15 @@ struct ItemContext {
 /// # Type Parameters
 ///
 /// * `'ast` - The lifetime of the syntax tree being walked.
-struct ItemWalker<'ast> {
+/// * `'classifier` - The lifetime of the classifier of the fns' returns.
+struct ItemWalker<'ast, 'classifier> {
+    return_classifier: &'classifier ReturnClassifier,
     skip_tests: bool,
     context_stack: Vec<ItemContext>,
     fn_items: Vec<FnItem<'ast>>,
 }
 
-impl<'ast> ItemWalker<'ast> {
+impl<'ast> ItemWalker<'ast, '_> {
     /// # Returns
     ///
     /// Whether an item with `attrs` is `#[cfg(test)]` code that the walk skips.
@@ -123,7 +135,7 @@ impl<'ast> ItemWalker<'ast> {
         if self.skip_tests && attrs.iter().any(test_code::is_test_attribute) {
             return;
         }
-        let ReturnKind::Result(result_return) = ReturnKind::of(&sig.output) else {
+        let ReturnKind::Result(result_return) = self.return_classifier.classify(&sig.output) else {
             return;
         };
         let scanned_block = if result_return.is_future_output {
@@ -192,7 +204,7 @@ impl<'ast> ItemWalker<'ast> {
     }
 }
 
-impl<'ast> Visit<'ast> for ItemWalker<'ast> {
+impl<'ast> Visit<'ast> for ItemWalker<'ast, '_> {
     fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
         if !self.is_skipped_test_code(&item_mod.attrs) {
             syn::visit::visit_item_mod(self, item_mod);
@@ -410,10 +422,14 @@ mod tests {
 
     fn fn_names(source_text: &str, skip_tests: bool) -> Vec<String> {
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        collect(&syntax_tree, skip_tests)
-            .into_iter()
-            .map(|fn_item| fn_item.name)
-            .collect()
+        collect(
+            &syntax_tree,
+            &ReturnClassifier::new(&syntax_tree),
+            skip_tests,
+        )
+        .into_iter()
+        .map(|fn_item| fn_item.name)
+        .collect()
     }
 
     #[test]
@@ -436,11 +452,12 @@ mod tests {
             ]
         );
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        let bodiless: Vec<String> = collect(&syntax_tree, false)
-            .into_iter()
-            .filter(|fn_item| fn_item.block.is_none())
-            .map(|fn_item| fn_item.name)
-            .collect();
+        let bodiless: Vec<String> =
+            collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false)
+                .into_iter()
+                .filter(|fn_item| fn_item.block.is_none())
+                .map(|fn_item| fn_item.name)
+                .collect();
         assert_eq!(bodiless, ["required"]);
     }
 
@@ -463,7 +480,7 @@ mod tests {
                            #[inline]\n    fn run<Item>(&self)\n        -> Result<(), CacheError> \
                            {\n        Ok(())\n    }\n}\nfn any() -> anyhow::Result<()> { Ok(()) }";
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        let fn_items = collect(&syntax_tree, false);
+        let fn_items = collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false);
         let run = &fn_items[0];
         assert_eq!(run.own_error_type, SymbolPath::parse("CacheError"));
         assert_eq!(run.anchor, LineSpan::new(2, 7).expect("valid span"));
@@ -492,7 +509,7 @@ mod tests {
                            Result<(), E>> { ready(Ok(())) }\nfn other() -> impl Future<Output = \
                            u8> { async { 1 } }";
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        let fn_items = collect(&syntax_tree, false);
+        let fn_items = collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false);
         let blocks: Vec<(String, usize)> = fn_items
             .iter()
             .map(|fn_item| {
@@ -510,7 +527,7 @@ mod tests {
                            c: &dyn Fn(), d: Box<dyn Future<Output = ()>>, e: Call, f: Bounded, g: \
                            Plain, h: u8) -> Result<(), E> where Bounded: AsyncFnOnce() { Ok(()) }";
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
-        let fn_items = collect(&syntax_tree, false);
+        let fn_items = collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false);
         assert_eq!(fn_items[0].callable_params, ["a", "b", "c", "d", "e", "f"]);
         assert_eq!(
             fn_items[0].param_names,

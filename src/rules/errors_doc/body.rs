@@ -2639,6 +2639,7 @@ fn is_anyhow_macro_of(mac: &syn::Macro, name: &str, binding: &str) -> bool {
 mod tests {
     use super::*;
     use crate::rules::errors_doc::items;
+    use crate::syntax::return_type::ReturnClassifier;
 
     /// Scans the `Result` fn named `subject` in `source_text`.
     ///
@@ -2652,7 +2653,7 @@ mod tests {
     fn facts_of(source_text: &str) -> BodyFacts {
         let syntax_tree = syn::parse_file(source_text).expect("valid file");
         let file_index = FileIndex::build(&syntax_tree);
-        let fn_item = items::collect(&syntax_tree, false)
+        let fn_item = items::collect(&syntax_tree, &ReturnClassifier::new(&syntax_tree), false)
             .into_iter()
             .find(|fn_item| fn_item.name == "subject")
             .expect("a `Result` fn named `subject`");

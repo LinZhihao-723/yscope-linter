@@ -31,6 +31,7 @@ use crate::rules::errors_doc::symbol::QualifierLinks;
 use crate::syntax::doc_items;
 use crate::syntax::doc_items::DocItem;
 use crate::syntax::doc_items::DocItemKind;
+use crate::syntax::return_type::ReturnClassifier;
 use crate::syntax::return_type::ReturnKind;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
@@ -83,7 +84,8 @@ impl Checker {
         let mut diagnostics = Vec::new();
         let file_index = FileIndex::build(syntax_tree);
         let qualifier_links = file_index.qualifier_links();
-        for fn_item in items::collect(syntax_tree, self.skip_tests) {
+        let return_classifier = ReturnClassifier::new(syntax_tree);
+        for fn_item in items::collect(syntax_tree, &return_classifier, self.skip_tests) {
             let Some(section) = errors_section::parse(&doc_lines::collect(fn_item.attrs)) else {
                 continue;
             };
@@ -119,7 +121,7 @@ impl Checker {
         diagnostics.extend(
             doc_items::collect(syntax_tree, self.skip_tests)
                 .iter()
-                .filter_map(missing_section_diagnostic),
+                .filter_map(|doc_item| missing_section_diagnostic(doc_item, &return_classifier)),
         );
         diagnostics
     }
@@ -888,17 +890,24 @@ fn format_message(kind: &FormatFindingKind, param_names: &[String]) -> String {
 /// # Returns
 ///
 /// A diagnostic at the first doc line of `doc_item` if it is a documented fn, other than a trait
-/// impl method, that returns a `Result` path or an `impl Future` of one and has no `# Errors`
-/// section, or [`None`] otherwise. Its anchor span is the whole fn, and its fn header is the lines
-/// from the fn's first attribute or doc line through the fn's own first line.
-fn missing_section_diagnostic(doc_item: &DocItem<'_>) -> Option<Diagnostic> {
+/// impl method, that returns a `Result` path or an `impl Future` of one, as `return_classifier`
+/// classifies it, and has no `# Errors` section, or [`None`] otherwise. Its anchor span is the
+/// whole fn, and its fn header is the lines from the fn's first attribute or doc line through the
+/// fn's own first line.
+fn missing_section_diagnostic(
+    doc_item: &DocItem<'_>,
+    return_classifier: &ReturnClassifier,
+) -> Option<Diagnostic> {
     let (DocItemKind::FreeFn(sig)
     | DocItemKind::InherentMethod(sig)
     | DocItemKind::TraitMethod(sig)) = doc_item.kind
     else {
         return None;
     };
-    if !matches!(ReturnKind::of(&sig.output), ReturnKind::Result(_)) {
+    if !matches!(
+        return_classifier.classify(&sig.output),
+        ReturnKind::Result(_)
+    ) {
         return None;
     }
     let doc_lines = doc_lines::collect_documented(doc_item.attrs)?;
@@ -1444,6 +1453,33 @@ mod tests {
             "fn nothing() {}\n",
         );
         assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn associated_types_and_declared_types_named_like_a_result_need_no_section() {
+        let source_text = concat!(
+            "trait Formatter {\n",
+            "    type ReadyResult: Default;\n",
+            "    /// A.\n",
+            "    fn format_ready(&self) -> Self::ReadyResult;\n",
+            "    /// A.\n",
+            "    fn format_qualified(&self) -> <Self as Formatter>::ReadyResult;\n",
+            "}\n",
+            "pub struct WorkloadResult { count: usize }\n",
+            "/// A.\n",
+            "fn run_workload() -> WorkloadResult { WorkloadResult { count: 0 } }\n",
+            "/// A.\n",
+            "async fn run_async() -> WorkloadResult { WorkloadResult { count: 0 } }\n",
+            "/// A.\n",
+            "fn connect() -> DbResult { todo!() }\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "13:1: fn `connect` returns a `Result` but its docstring has no `# Errors` \
+                 section; add one"
+            ]
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::syntax::doc_items;
 use crate::syntax::doc_items::DocItem;
 use crate::syntax::doc_items::DocItemKind;
 use crate::syntax::return_type::OkType;
+use crate::syntax::return_type::ReturnClassifier;
 use crate::syntax::return_type::ReturnKind;
 
 /// Checks that the fns in each file of a run that return a value have a `# Returns` section.
@@ -52,10 +53,11 @@ impl Checker {
         if self.skip_tests && context.is_test_module(RuleId::ReturnsDoc) {
             return Vec::new();
         }
+        let return_classifier = ReturnClassifier::new(syntax_tree);
         doc_items::collect(syntax_tree, self.skip_tests)
             .iter()
             .filter_map(|doc_item| {
-                let position = missing_section_position(doc_item)?;
+                let position = missing_section_position(doc_item, &return_classifier)?;
                 let message = format!(
                     "{} returns a value but its docstring has no `# Returns` section; add one",
                     doc_item.description()
@@ -73,15 +75,19 @@ impl Checker {
 /// # Returns
 ///
 /// The position of the first doc line of `doc_item` if it is a documented fn, other than a trait
-/// impl method, that returns a value and has no `# Returns` section, or [`None`] otherwise.
-fn missing_section_position(doc_item: &DocItem<'_>) -> Option<Position> {
+/// impl method, that returns a value as `return_classifier` classifies it and has no `# Returns`
+/// section, or [`None`] otherwise.
+fn missing_section_position(
+    doc_item: &DocItem<'_>,
+    return_classifier: &ReturnClassifier,
+) -> Option<Position> {
     let (DocItemKind::FreeFn(sig)
     | DocItemKind::InherentMethod(sig)
     | DocItemKind::TraitMethod(sig)) = doc_item.kind
     else {
         return None;
     };
-    let returns_value = match ReturnKind::of(&sig.output) {
+    let returns_value = match return_classifier.classify(&sig.output) {
         ReturnKind::Unit => false,
         ReturnKind::Result(result_return) => result_return.ok_type == OkType::Value,
         ReturnKind::Value => true,
@@ -186,6 +192,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn associated_types_and_declared_types_named_like_a_result_are_values() {
+        let source_text = concat!(
+            "trait Formatter {\n",
+            "    type ReadyResult: Default;\n",
+            "    /// A.\n",
+            "    fn format_ready(&self) -> Self::ReadyResult;\n",
+            "}\n",
+            "pub struct WorkloadResult { count: usize }\n",
+            "/// A.\n",
+            "fn run_workload() -> WorkloadResult { WorkloadResult { count: 0 } }\n",
+        );
+        assert_eq!(
+            checked(source_text, false),
+            [
+                "3:5: trait method `format_ready` returns a value but its docstring has no `# \
+                 Returns` section; add one",
+                "7:1: fn `run_workload` returns a value but its docstring has no `# Returns` \
+                 section; add one",
+            ]
+        );
     }
 
     #[test]

@@ -891,11 +891,11 @@ holding the self names, the generic type parameters, and whether its fns are ass
   skipped without recursion, and so is a fn with an attribute whose last segment is `test`
   (`#[test]`, `#[tokio::test]`).
 
-A fn is collected when `ReturnKind::of` (`syntax/return_type.rs`) classifies its return type as a
-`Result`: a `Type::Path` whose last segment ends with `Result` (`Result`, `io::Result`, `DbResult`),
-which covers `async fn`. A return type of `impl Future<Output = R>`, with any further bounds, also
-counts when `R` is such a path. The scanned block is then the `async` block that the fn's block ends
-with, and without such a tail the fn has no scanned block.
+A fn is collected when `ReturnClassifier::classify` (`syntax/return_type.rs`) classifies its return
+type as a `Result`: a `Type::Path` whose last segment ends with `Result` (`Result`, `io::Result`,
+`DbResult`), which covers `async fn`. A return type of `impl Future<Output = R>`, with any further
+bounds, also counts when `R` is such a path. The scanned block is then the `async` block that the
+fn's block ends with, and without such a tail the fn has no scanned block.
 
 Each `FnItem` records:
 
@@ -1845,14 +1845,17 @@ Checked fns, from `doc_items::collect`, documented, and not test code with `--sk
 (nested ones too), inherent methods, and trait method declarations (with or without a default body).
 Trait impl methods are skipped, as in [type-params-doc](#type-params-doc).
 
-`ReturnKind::of` (`syntax/return_type.rs`) classifies a signature's return, without type
-information:
+`ReturnClassifier::classify` (`syntax/return_type.rs`) classifies a signature's return, without type
+information. `ReturnClassifier::new` first collects the names of the structs, enums and unions that
+the file declares, at any depth:
 
 * `Unit`: no return type, `()` or `!`.
-* `Result`: a path whose last segment ends with `Result`, as `errors-doc` collects it. Its
-  `ResultReturn` records the path, whether it is the `Output` of an `impl Future`, and its `OkType`:
-  `Unit` if the first generic type argument is `()` or `!`, `Unknown` if the last segment has no
-  generic type argument (an alias such as `DbResult`), and `Value` otherwise.
+* `Result`: a path whose last segment ends with `Result`, as `errors-doc` collects it, unless the
+  path is an associated type (`Self::ReadyResult`, `<T as Trait>::Result`) or the file declares its
+  last segment as a struct, enum or union (`struct WorkloadResult`). Its `ResultReturn` records the
+  path, whether it is the `Output` of an `impl Future`, and its `OkType`: `Unit` if the first
+  generic type argument is `()` or `!`, `Unknown` if the last segment has no generic type argument
+  (an alias such as `DbResult`), and `Value` otherwise.
 * `Value`: any other type.
 * An `impl` type with a `Future<Output = R>` bound is classified by `R`. An `impl` type inside `R` is
   a `Value`, so the classification never recurses.

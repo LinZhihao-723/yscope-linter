@@ -1,6 +1,109 @@
 //! Classifying what a fn signature returns: nothing, a `Result`, or another value.
 
+use std::collections::HashSet;
+
+use syn::visit::Visit;
+
 use crate::syntax::types::peel_type_parens;
+
+/// Classifies the returns of the fns in one file.
+pub struct ReturnClassifier {
+    /// The names of the structs, enums and unions the file declares, at any depth.
+    declared_type_names: HashSet<String>,
+}
+
+impl ReturnClassifier {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A classifier of the fn returns in `syntax_tree`.
+    pub fn new(syntax_tree: &syn::File) -> Self {
+        let mut type_declaration_walker = TypeDeclarationWalker {
+            declared_type_names: HashSet::new(),
+        };
+        type_declaration_walker.visit_file(syntax_tree);
+        Self {
+            declared_type_names: type_declaration_walker.declared_type_names,
+        }
+    }
+
+    /// Classifies `output`:
+    ///
+    /// * An omitted return type, `()` and `!` are unit.
+    /// * An associated type, such as `Self::ReadyResult` or `<T as Trait>::Result`, is a value.
+    /// * A path whose last segment the file declares as a struct, enum or union is a value.
+    /// * Any other path whose last segment ends with `Result`, such as `Result`, `anyhow::Result`
+    ///   or `DbResult`, is a `Result`.
+    /// * An `impl` type with a `Future<Output = R>` bound is classified by `R`, where an `impl`
+    ///   type in `R` is a value.
+    /// * Any other type is a value.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'ast` - The lifetime of the syntax tree `output` is in.
+    ///
+    /// # Returns
+    ///
+    /// The classified return.
+    pub fn classify<'ast>(&self, output: &'ast syn::ReturnType) -> ReturnKind<'ast> {
+        let syn::ReturnType::Type(_, return_type) = output else {
+            return ReturnKind::Unit;
+        };
+        if let syn::Type::ImplTrait(type_impl_trait) = peel_type_parens(return_type)
+            && let Some(output_type) = type_impl_trait.bounds.iter().find_map(future_output)
+        {
+            return self.classify_type(output_type, true);
+        }
+        self.classify_type(return_type, false)
+    }
+
+    /// Classifies `ty` as [`Self::classify`] does, but without looking into an `impl Future`.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'ast` - The lifetime of the syntax tree `ty` is in.
+    ///
+    /// # Returns
+    ///
+    /// The classified type, where `is_future_output` tells whether it is the `Output` of an
+    /// `impl Future`.
+    fn classify_type<'ast>(&self, ty: &'ast syn::Type, is_future_output: bool) -> ReturnKind<'ast> {
+        if is_unit_type(ty) {
+            return ReturnKind::Unit;
+        }
+        match peel_type_parens(ty) {
+            syn::Type::Path(type_path) if self.is_result_path(type_path) => {
+                ReturnKind::Result(ResultReturn {
+                    path: &type_path.path,
+                    is_future_output,
+                    ok_type: OkType::of(&type_path.path),
+                })
+            }
+            _ => ReturnKind::Value,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// Whether `type_path` names a `Result`: its last segment ends with `Result`, it isn't an
+    /// associated type, and the file doesn't declare its last segment as a struct, enum or union.
+    fn is_result_path(&self, type_path: &syn::TypePath) -> bool {
+        let segments = &type_path.path.segments;
+        let is_associated_type = type_path.qself.is_some()
+            || (segments.len() > 1
+                && segments
+                    .first()
+                    .is_some_and(|segment| segment.ident == "Self"));
+        if is_associated_type {
+            return false;
+        }
+        segments.last().is_some_and(|segment| {
+            let name = segment.ident.to_string();
+            name.ends_with("Result") && !self.declared_type_names.contains(&name)
+        })
+    }
+}
 
 /// What a fn returns, as its signature spells it.
 ///
@@ -16,54 +119,6 @@ pub enum ReturnKind<'ast> {
 
     /// Any other type.
     Value,
-}
-
-impl<'ast> ReturnKind<'ast> {
-    /// Classifies `output`:
-    ///
-    /// * An omitted return type, `()` and `!` are unit.
-    /// * A path whose last segment ends with `Result`, such as `Result`, `anyhow::Result` or
-    ///   `DbResult`, is a `Result`.
-    /// * An `impl` type with a `Future<Output = R>` bound is classified by `R`, where an `impl`
-    ///   type in `R` is a value.
-    /// * Any other type is a value.
-    ///
-    /// # Returns
-    ///
-    /// The classified return.
-    pub fn of(output: &'ast syn::ReturnType) -> Self {
-        let syn::ReturnType::Type(_, return_type) = output else {
-            return Self::Unit;
-        };
-        if let syn::Type::ImplTrait(type_impl_trait) = peel_type_parens(return_type)
-            && let Some(output_type) = type_impl_trait.bounds.iter().find_map(future_output)
-        {
-            return Self::of_type(output_type, true);
-        }
-        Self::of_type(return_type, false)
-    }
-
-    /// Classifies `ty` as [`Self::of`] does, but without looking into an `impl Future`.
-    ///
-    /// # Returns
-    ///
-    /// The classified type, where `is_future_output` tells whether it is the `Output` of an
-    /// `impl Future`.
-    fn of_type(ty: &'ast syn::Type, is_future_output: bool) -> Self {
-        if is_unit_type(ty) {
-            return Self::Unit;
-        }
-        match peel_type_parens(ty) {
-            syn::Type::Path(type_path) if is_result_path(&type_path.path) => {
-                Self::Result(ResultReturn {
-                    path: &type_path.path,
-                    is_future_output,
-                    ok_type: OkType::of(&type_path.path),
-                })
-            }
-            _ => Self::Value,
-        }
-    }
 }
 
 /// A returned `Result` path.
@@ -117,6 +172,30 @@ impl OkType {
     }
 }
 
+/// The `syn` visitor that collects the names of the structs, enums and unions a file declares.
+struct TypeDeclarationWalker {
+    declared_type_names: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for TypeDeclarationWalker {
+    fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
+        self.declared_type_names
+            .insert(item_struct.ident.to_string());
+        syn::visit::visit_item_struct(self, item_struct);
+    }
+
+    fn visit_item_enum(&mut self, item_enum: &'ast syn::ItemEnum) {
+        self.declared_type_names.insert(item_enum.ident.to_string());
+        syn::visit::visit_item_enum(self, item_enum);
+    }
+
+    fn visit_item_union(&mut self, item_union: &'ast syn::ItemUnion) {
+        self.declared_type_names
+            .insert(item_union.ident.to_string());
+        syn::visit::visit_item_union(self, item_union);
+    }
+}
+
 /// # Returns
 ///
 /// Whether `ty` is `()` or `!`.
@@ -126,15 +205,6 @@ fn is_unit_type(ty: &syn::Type) -> bool {
         syn::Type::Never(_) => true,
         _ => false,
     }
-}
-
-/// # Returns
-///
-/// Whether `path`'s last segment ends with `Result`.
-fn is_result_path(path: &syn::Path) -> bool {
-    path.segments
-        .last()
-        .is_some_and(|segment| segment.ident.to_string().ends_with("Result"))
 }
 
 /// # Returns
@@ -174,10 +244,20 @@ mod tests {
         Value,
     }
 
-    fn shape(return_type: &str) -> Shape {
-        let item_fn: syn::ItemFn =
-            syn::parse_str(&format!("fn f() {return_type} {{}}")).expect("valid fn");
-        match ReturnKind::of(&item_fn.sig.output) {
+    /// # Returns
+    ///
+    /// The shape of `return_type` in a file that has `declarations` before the fn.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file doesn't parse.
+    fn shape(declarations: &str, return_type: &str) -> Shape {
+        let syntax_tree = syn::parse_file(&format!("{declarations}\nfn f() {return_type} {{}}"))
+            .expect("valid file");
+        let Some(syn::Item::Fn(item_fn)) = syntax_tree.items.last() else {
+            panic!("the file should end with the fn");
+        };
+        match ReturnClassifier::new(&syntax_tree).classify(&item_fn.sig.output) {
             ReturnKind::Unit => Shape::Unit,
             ReturnKind::Result(result_return) => Shape::Result {
                 ok_type: result_return.ok_type,
@@ -222,7 +302,10 @@ mod tests {
             ("-> io::Result<usize>", result(OkType::Value)),
             ("-> Result<'a, (), E>", result(OkType::Unit)),
             ("-> DbResult", result(OkType::Unknown)),
-            ("-> <T as Trait>::Result", result(OkType::Unknown)),
+            ("-> self::DbResult<u8>", result(OkType::Value)),
+            ("-> Self::ReadyResult", Shape::Value),
+            ("-> <T as Trait>::Result", Shape::Value),
+            ("-> <Self as Trait>::Result<u8>", Shape::Value),
             (
                 "-> impl Future<Output = Result<u8, E>> + Send",
                 future_result(OkType::Value),
@@ -239,9 +322,48 @@ mod tests {
                 "-> impl Future<Output = impl Future<Output = Result<u8, E>>>",
                 Shape::Value,
             ),
+            (
+                "-> impl Future<Output = Self::FinalizationResult>",
+                Shape::Value,
+            ),
         ];
         for (return_type, expected) in cases {
-            assert_eq!(shape(return_type), expected, "{return_type:?}");
+            assert_eq!(shape("", return_type), expected, "{return_type:?}");
+        }
+    }
+
+    #[test]
+    fn result_names_declared_as_structs_enums_or_unions_are_values() {
+        let declarations = "struct WorkloadResult { count: usize }\nenum ProbeResult { Up, Down \
+                            }\nmod inner { pub union RawResult { bits: u8 } }\nfn helper() { \
+                            struct LocalResult; }\ntype DbResult = Result<(), DbError>;";
+        let cases = [
+            ("-> WorkloadResult", Shape::Value),
+            ("-> crate::ProbeResult", Shape::Value),
+            ("-> inner::RawResult", Shape::Value),
+            ("-> LocalResult", Shape::Value),
+            ("-> impl Future<Output = WorkloadResult>", Shape::Value),
+            (
+                "-> DbResult",
+                Shape::Result {
+                    ok_type: OkType::Unknown,
+                    is_future_output: false,
+                },
+            ),
+            (
+                "-> Result<WorkloadResult, E>",
+                Shape::Result {
+                    ok_type: OkType::Value,
+                    is_future_output: false,
+                },
+            ),
+        ];
+        for (return_type, expected) in cases {
+            assert_eq!(
+                shape(declarations, return_type),
+                expected,
+                "{return_type:?}"
+            );
         }
     }
 }
