@@ -214,8 +214,8 @@ fn undecidable_test_module_is_one_parse_error_that_names_the_asking_rules() {
     assert_eq!(
         stdout_lines(&run(&directory, &["--skip-tests", "dir/child.rs"], "")),
         [format!(
-            "{problem} errors-doc, symbol-order, trait-params-doc, type-params-doc check it as \
-             non-test code"
+            "{problem} errors-doc, returns-doc, symbol-order, trait-params-doc, type-params-doc \
+             check it as non-test code"
         )]
     );
     assert_eq!(
@@ -407,8 +407,8 @@ fn github_format_renders_workflow_commands() {
         [
             "::error file=a.rs,line=1,col=1,title=LNT002 invalid-suppression::unknown rule \
              `nope`; expected a rule name or code, one of comment-greedy-wrap (DOC001), \
-             errors-doc (DOC002), symbol-order (ORG001), trait-params-doc (DOC004), \
-             type-params-doc (DOC003), or a set, one of DOC, ORG"
+             errors-doc (DOC002), returns-doc (DOC005), symbol-order (ORG001), trait-params-doc \
+             (DOC004), type-params-doc (DOC003), or a set, one of DOC, ORG"
         ]
     );
 }
@@ -525,6 +525,82 @@ fn diff_that_adds_a_generic_parameter_reports_the_missing_bullet() {
             "src/lib.rs:3:1: DOC003 type-params-doc: `# Type Parameters` doesn't document \
              `Codec`; add \"* `Codec` - ...\""
         ]
+    );
+}
+
+#[test]
+fn documented_fn_returning_a_result_needs_returns_and_errors_sections() {
+    let directory =
+        test_directory("documented_fn_returning_a_result_needs_returns_and_errors_sections");
+    let source_text = concat!(
+        "/// Decodes output payloads from a successful result with no child submissions.\n",
+        "fn decode_output_payloads(bytes: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {\n",
+        "    let outcome = ExecutionSuccessOutcome::from_wire(bytes)?;\n",
+        "    Ok(TaskOutputsSerializer::deserialize(&outcome.outputs)?)\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [
+            "a.rs:1:1: DOC002 errors-doc: fn `decode_output_payloads` returns a `Result` but its \
+             docstring has no `# Errors` section; add one",
+            "a.rs:1:1: DOC005 returns-doc: fn `decode_output_payloads` returns a value but its \
+             docstring has no `# Returns` section; add one",
+        ]
+    );
+}
+
+#[test]
+fn missing_section_findings_honor_rule_selection_and_suppressions() {
+    let directory =
+        test_directory("missing_section_findings_honor_rule_selection_and_suppressions");
+    write_file(
+        &directory,
+        "a.rs",
+        concat!(
+            "// yscope-linter: allow-item(DOC005): reason\n",
+            "/// Loads.\n",
+            "fn load() -> u8 {\n",
+            "    1\n",
+            "}\n",
+            "\n",
+            "// yscope-linter: allow(returns-doc): reason\n",
+            "/// Saves.\n",
+            "fn save() -> u8 {\n",
+            "    1\n",
+            "}\n",
+            "\n",
+            "// yscope-linter: allow-item(errors-doc): reason\n",
+            "/// Opens.\n",
+            "fn open() -> Result<(), E> {\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Counts.\n",
+            "fn count() -> Result<usize, E> {\n",
+            "    Ok(1)\n",
+            "}\n",
+        ),
+    );
+    let errors_doc_finding = "a.rs:19:1: DOC002 errors-doc: fn `count` returns a `Result` but its \
+                              docstring has no `# Errors` section; add one";
+    let returns_doc_finding = "a.rs:19:1: DOC005 returns-doc: fn `count` returns a value but its \
+                               docstring has no `# Returns` section; add one";
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [errors_doc_finding, returns_doc_finding]
+    );
+    for rule in ["returns-doc", "DOC005"] {
+        assert_eq!(
+            stdout_lines(&run(&directory, &["--rule", rule, "a.rs"], "")),
+            [returns_doc_finding],
+            "{rule}"
+        );
+    }
+    assert_eq!(
+        stdout_lines(&run(&directory, &["--rule", "errors-doc", "a.rs"], "")),
+        [errors_doc_finding]
     );
 }
 

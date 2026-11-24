@@ -3,6 +3,7 @@
 mod errors_doc;
 mod greedy_wrap;
 mod registry;
+mod returns_doc;
 mod symbol_order;
 mod trait_params_doc;
 mod type_params_doc;

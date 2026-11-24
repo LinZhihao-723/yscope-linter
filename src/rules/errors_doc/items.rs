@@ -7,6 +7,7 @@ use syn::visit::Visit;
 use crate::line_ranges::LineSpan;
 use crate::rules::errors_doc::known_apis;
 use crate::rules::errors_doc::symbol::SymbolScope;
+use crate::syntax::return_type::ReturnKind;
 use crate::syntax::span;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::test_code;
@@ -122,10 +123,10 @@ impl<'ast> ItemWalker<'ast> {
         if self.skip_tests && attrs.iter().any(test_code::is_test_attribute) {
             return;
         }
-        let Some((result_path, is_future)) = result_return_path(&sig.output) else {
+        let ReturnKind::Result(result_return) = ReturnKind::of(&sig.output) else {
             return;
         };
-        let scanned_block = if is_future {
+        let scanned_block = if result_return.is_future_output {
             block.and_then(async_tail_block)
         } else {
             block
@@ -177,7 +178,7 @@ impl<'ast> ItemWalker<'ast> {
             callable_params,
             scope: SymbolScope::new(context.self_names, generic_params),
             is_associated: context.is_associated,
-            own_error_type: own_error_type(result_path),
+            own_error_type: own_error_type(result_return.path),
             anchor: LineSpan::new(first_line, last_line).expect("a fn ends after it starts"),
             header: LineSpan::new(first_line, fn_line).expect("a fn's attributes precede it"),
         });
@@ -357,69 +358,6 @@ fn is_callable_type(ty: &syn::Type, callable_type_params: &[String]) -> bool {
         }
         _ => false,
     }
-}
-
-/// Finds the `Result` path a fn returns:
-///
-/// * Its return type, if that is a path whose last segment ends with `Result`, such as `Result`,
-///   `anyhow::Result` or `DbResult`.
-/// * The `Output` of an `impl Future<Output = ..>` return type that is such a path.
-///
-/// # Returns
-///
-/// The path, and whether it is the `Output` of an `impl Future`, or [`None`] if the fn returns
-/// neither.
-fn result_return_path(output: &syn::ReturnType) -> Option<(&syn::Path, bool)> {
-    let syn::ReturnType::Type(_, return_type) = output else {
-        return None;
-    };
-    match peel_type_parens(return_type) {
-        syn::Type::Path(type_path) => {
-            is_result_path(&type_path.path).then_some((&type_path.path, false))
-        }
-        syn::Type::ImplTrait(type_impl_trait) => type_impl_trait
-            .bounds
-            .iter()
-            .find_map(|bound| match bound {
-                syn::TypeParamBound::Trait(trait_bound) => future_output(&trait_bound.path),
-                _ => None,
-            })
-            .map(|path| (path, true)),
-        _ => None,
-    }
-}
-
-/// # Returns
-///
-/// Whether `path`'s last segment ends with `Result`.
-fn is_result_path(path: &syn::Path) -> bool {
-    path.segments
-        .last()
-        .is_some_and(|segment| segment.ident.to_string().ends_with("Result"))
-}
-
-/// # Returns
-///
-/// The `Output` of a `Future<Output = ..>` bound if it is a `Result` path, or [`None`] otherwise.
-fn future_output(bound_path: &syn::Path) -> Option<&syn::Path> {
-    let last_segment = bound_path.segments.last()?;
-    if last_segment.ident != "Future" {
-        return None;
-    }
-    let syn::PathArguments::AngleBracketed(arguments) = &last_segment.arguments else {
-        return None;
-    };
-    arguments.args.iter().find_map(|argument| match argument {
-        syn::GenericArgument::AssocType(assoc_type) if assoc_type.ident == "Output" => {
-            match peel_type_parens(&assoc_type.ty) {
-                syn::Type::Path(type_path) if is_result_path(&type_path.path) => {
-                    Some(&type_path.path)
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    })
 }
 
 /// # Returns

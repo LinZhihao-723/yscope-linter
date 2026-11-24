@@ -12,8 +12,12 @@ The rule only reports under-filled lines, and code spans and links that are spli
 although they fit on one. It never rewrites a comment, and it never flags a line for being too long.
 
 ```rust
-/// Returns the number of tasks that are
+/// Counts the tasks that are
 /// still running.
+///
+/// # Returns
+///
+/// The number of running tasks.
 fn running_tasks() -> usize {
     0
 }
@@ -21,13 +25,17 @@ fn running_tasks() -> usize {
 
 ```console
 $ yscope-linter example.rs
-example.rs:1:1: DOC001 comment-greedy-wrap: line is 40 columns wide and the next line's first word `still` (5 columns) fits within 100; move it up
+example.rs:1:1: DOC001 comment-greedy-wrap: line is 29 columns wide and the next line's first word `still` (5 columns) fits within 100; move it up
 ```
 
 The fix fills the paragraph:
 
 ```rust
-/// Returns the number of tasks that are still running.
+/// Counts the tasks that are still running.
+///
+/// # Returns
+///
+/// The number of running tasks.
 fn running_tasks() -> usize {
     0
 }

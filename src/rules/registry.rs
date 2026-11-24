@@ -10,6 +10,7 @@ use crate::diagnostic::DiagnosticKind;
 use crate::file_context::FileContext;
 use crate::rules::errors_doc;
 use crate::rules::greedy_wrap;
+use crate::rules::returns_doc;
 use crate::rules::symbol_order;
 use crate::rules::trait_params_doc;
 use crate::rules::type_params_doc;
@@ -19,15 +20,17 @@ use crate::rules::type_params_doc;
 pub enum RuleId {
     CommentGreedyWrap,
     ErrorsDoc,
+    ReturnsDoc,
     SymbolOrder,
     TraitParamsDoc,
     TypeParamsDoc,
 }
 
 impl RuleId {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::CommentGreedyWrap,
         Self::ErrorsDoc,
+        Self::ReturnsDoc,
         Self::SymbolOrder,
         Self::TraitParamsDoc,
         Self::TypeParamsDoc,
@@ -40,6 +43,7 @@ impl RuleId {
         match self {
             Self::CommentGreedyWrap => "comment-greedy-wrap",
             Self::ErrorsDoc => "errors-doc",
+            Self::ReturnsDoc => "returns-doc",
             Self::SymbolOrder => "symbol-order",
             Self::TraitParamsDoc => "trait-params-doc",
             Self::TypeParamsDoc => "type-params-doc",
@@ -55,6 +59,7 @@ impl RuleId {
             Self::ErrorsDoc => Code::new(CodeSet::Doc, 2),
             Self::TypeParamsDoc => Code::new(CodeSet::Doc, 3),
             Self::TraitParamsDoc => Code::new(CodeSet::Doc, 4),
+            Self::ReturnsDoc => Code::new(CodeSet::Doc, 5),
             Self::SymbolOrder => Code::new(CodeSet::Org, 1),
         }
     }
@@ -69,6 +74,7 @@ impl RuleId {
         match self {
             Self::CommentGreedyWrap
             | Self::ErrorsDoc
+            | Self::ReturnsDoc
             | Self::SymbolOrder
             | Self::TraitParamsDoc
             | Self::TypeParamsDoc => false,
@@ -262,6 +268,7 @@ impl std::error::Error for InvalidRuleSelector {}
 pub enum Rule {
     CommentGreedyWrap(greedy_wrap::Checker),
     ErrorsDoc(errors_doc::Checker),
+    ReturnsDoc(returns_doc::Checker),
     SymbolOrder(symbol_order::Checker),
     TraitParamsDoc(trait_params_doc::Checker),
     TypeParamsDoc(type_params_doc::Checker),
@@ -279,6 +286,9 @@ impl Rule {
                 Self::CommentGreedyWrap(greedy_wrap::Checker::new(check_config.width))
             }
             RuleId::ErrorsDoc => Self::ErrorsDoc(errors_doc::Checker::new(check_config.skip_tests)),
+            RuleId::ReturnsDoc => {
+                Self::ReturnsDoc(returns_doc::Checker::new(check_config.skip_tests))
+            }
             RuleId::SymbolOrder => {
                 Self::SymbolOrder(symbol_order::Checker::new(check_config.skip_tests))
             }
@@ -300,6 +310,7 @@ impl Rule {
         match self {
             Self::CommentGreedyWrap(checker) => checker.check(context),
             Self::ErrorsDoc(checker) => checker.check(context),
+            Self::ReturnsDoc(checker) => checker.check(context),
             Self::SymbolOrder(checker) => checker.check(context),
             Self::TraitParamsDoc(checker) => checker.check(context),
             Self::TypeParamsDoc(checker) => checker.check(context),
@@ -334,6 +345,7 @@ mod tests {
             Ok(vec![
                 RuleId::CommentGreedyWrap,
                 RuleId::ErrorsDoc,
+                RuleId::ReturnsDoc,
                 RuleId::TraitParamsDoc,
                 RuleId::TypeParamsDoc,
             ])
@@ -368,7 +380,7 @@ mod tests {
             "org",
             "ERRORS-DOC",
             "errors_doc",
-            "DOC005",
+            "DOC006",
             "DOC02",
         ] {
             assert_eq!(
@@ -396,8 +408,8 @@ mod tests {
         assert_eq!(
             unknown("lnt001"),
             "unknown rule `lnt001`; expected a rule name or code, one of comment-greedy-wrap \
-             (DOC001), errors-doc (DOC002), symbol-order (ORG001), trait-params-doc (DOC004), \
-             type-params-doc (DOC003), or a set, one of DOC, ORG"
+             (DOC001), errors-doc (DOC002), returns-doc (DOC005), symbol-order (ORG001), \
+             trait-params-doc (DOC004), type-params-doc (DOC003), or a set, one of DOC, ORG"
         );
     }
 }

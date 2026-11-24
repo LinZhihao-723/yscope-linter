@@ -368,6 +368,7 @@ mod tests {
                 ("DOC002".to_owned(), "errors-doc"),
                 ("DOC003".to_owned(), "type-params-doc"),
                 ("DOC004".to_owned(), "trait-params-doc"),
+                ("DOC005".to_owned(), "returns-doc"),
                 ("LNT001".to_owned(), "parse-error"),
                 ("LNT002".to_owned(), "invalid-suppression"),
                 ("LNT003".to_owned(), "unused-suppression"),

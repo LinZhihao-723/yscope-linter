@@ -2,9 +2,13 @@
 
 Code: `DOC002`, in the `DOC` set. See the [rule index](README.md) for the codes of all rules.
 
-The `# Errors` section of a fn's docstring must document every error the fn returns directly and
-every function whose errors it forwards. It must not document errors the fn never returns, or
-functions it never forwards.
+A documented fn that returns a `Result` must have an `# Errors` section. The section must document
+every error the fn returns directly and every function whose errors it forwards. It must not
+document errors the fn never returns, or functions it never forwards.
+
+> [!IMPORTANT]
+> The missing-section check is new. Before, a fn without an `# Errors` section wasn't checked at
+> all. See [A missing section](#a-missing-section).
 
 The rule reads the fn's body with `syn`. It has no type information, so it decides what an error is
 and where it comes from by the shape of the code and the names in it. This page describes those
@@ -12,6 +16,10 @@ decisions, so you can tell why a fn is flagged and what the fix is.
 
 ```rust
 /// Loads the config.
+///
+/// # Returns
+///
+/// The loaded config on success.
 ///
 /// # Errors
 ///
@@ -30,13 +38,17 @@ fn load(path: &str) -> Result<Config, Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:14:5: DOC002 errors-doc: `load` forwards errors from `parse`, but `# Errors` does not list it; add "* Forwards [`parse`]'s return values on failure."
+example.rs:18:5: DOC002 errors-doc: `load` forwards errors from `parse`, but `# Errors` does not list it; add "* Forwards [`parse`]'s return values on failure."
 ```
 
 The tail call `parse(&text)` returns `parse`'s errors, so the section needs a bullet for it:
 
 ```rust
 /// Loads the config.
+///
+/// # Returns
+///
+/// The loaded config on success.
 ///
 /// # Errors
 ///
@@ -57,6 +69,7 @@ fn load(path: &str) -> Result<Config, Error> {
 ## Contents
 
 * [Which fns are checked](#which-fns-are-checked)
+  * [A missing section](#a-missing-section)
 * [The section format](#the-section-format)
 * [Directly returned errors](#directly-returned-errors)
 * [Forwarded errors](#forwarded-errors)
@@ -91,6 +104,10 @@ checked, and its section doesn't need the `Returns an error if:` intro:
 trait Store {
     /// Loads a value.
     ///
+    /// # Returns
+    ///
+    /// The loaded value on success.
+    ///
     /// # Errors
     ///
     /// Implementations document their errors.
@@ -109,12 +126,12 @@ trait Store {
 
 ```console
 $ yscope-linter example.rs
-example.rs:15:5: DOC002 errors-doc: this Forwards bullet names no function; write "* Forwards [`path::to::func`]'s return values on failure."
+example.rs:19:5: DOC002 errors-doc: this Forwards bullet names no function; write "* Forwards [`path::to::func`]'s return values on failure."
 ```
 
 These fns are not checked:
 
-* A fn without an `# Errors` section.
+* A fn without an `# Errors` section, except for the [missing-section finding](#a-missing-section).
 * A fn whose return type isn't a `Result` path, such as `Option<T>`, an alias that doesn't end with
   `Result` (`Fallible<T>`), `Pin<Box<dyn Future<..>>>` or `Poll<Result<..>>`.
 * Test code, if you pass `--skip-tests` or set `skip-tests = true` in the [`Cargo.toml`
@@ -156,8 +173,55 @@ whether a file is a test module can't be read or parsed, the file is checked as 
 names every enabled rule it affects:
 
 ```text
-src/store/tests.rs:1:1: LNT001 parse-error: can't tell whether this file is a `#[cfg(test)]` module: syn failed to parse `src/store/mod.rs` (cannot parse string into token stream); errors-doc, symbol-order, trait-params-doc, type-params-doc check it as non-test code
+src/store/tests.rs:1:1: LNT001 parse-error: can't tell whether this file is a `#[cfg(test)]` module: syn failed to parse `src/store/mod.rs` (cannot parse string into token stream); errors-doc, returns-doc, symbol-order, trait-params-doc, type-params-doc check it as non-test code
 ```
+
+### A missing section
+
+A documented fn that returns a `Result` and has no `# Errors` section is reported at the first line
+of its docstring. These fns need the section:
+
+* Free fns, including fns nested in other fns.
+* Inherent methods, in an `impl Type` block.
+* Trait method declarations, with or without a default body.
+
+A fn returns a `Result` when its return type is a `Result` path, or an `impl Future<Output = R>`
+where `R` is one, as in [Which fns are checked](#which-fns-are-checked). A `Result` of unit, such as
+`Result<(), E>`, needs the section too.
+
+These fns need no section:
+
+* A fn without a docstring, or with only blank doc lines. The rule checks the docstrings that exist;
+  it doesn't require one.
+* Trait impl methods, in an `impl Trait for Type` block. The trait's declaration documents the
+  method.
+* Test code, with `--skip-tests`, as above.
+
+```rust
+/// Saves the config.
+fn save(config: &Config) -> io::Result<()> {
+    fs::write(PATH, config.to_string())
+}
+
+impl Store for FileStore {
+    /// Loads the config from the file.
+    fn load(&self) -> Result<Config, Error> {
+        todo!()
+    }
+}
+
+fn parse(text: &str) -> Result<Config, Error> {
+    todo!()
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:1:1: DOC002 errors-doc: fn `save` returns a `Result` but its docstring has no `# Errors` section; add one
+```
+
+A fn that returns a value needs a `# Returns` section too, which [`returns-doc`](returns-doc.md)
+checks.
 
 ## The section format
 
@@ -223,6 +287,10 @@ follow it. Otherwise, the section gets an intro finding at its first line. These
 ```rust
 /// Compresses a buffer.
 ///
+/// # Returns
+///
+/// The compressed buffer on success.
+///
 /// # Errors
 ///
 /// Returns [`Error::Zstd`] if zstd compression fails.
@@ -236,7 +304,7 @@ fn compress(buffer: &[u8]) -> Result<Vec<u8>, Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:5:1: DOC002 errors-doc: start the `# Errors` section with "Returns an error if:" followed by one bullet per error
+example.rs:9:1: DOC002 errors-doc: start the `# Errors` section with "Returns an error if:" followed by one bullet per error
 ```
 
 There is one exception. A section without bullets is accepted in a fn whose body has no error source
@@ -410,6 +478,10 @@ These build a directly returned error:
 ```rust
 /// Looks up a user.
 ///
+/// # Returns
+///
+/// The user on success.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -431,9 +503,9 @@ fn find(&self, name: &str, id: u64) -> Result<User, Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:12:35: DOC002 errors-doc: `find` returns [`Error::NotCached`] directly, but `# Errors` has no bullet for it; add "* [`Error::NotCached`] if ..."
-example.rs:13:34: DOC002 errors-doc: `find` returns [`Error::UnknownUser`] directly, but `# Errors` has no bullet for it; add "* [`Error::UnknownUser`] if ..."
-example.rs:15:9: DOC002 errors-doc: `find` returns [`Error::Banned`] directly, but `# Errors` has no bullet for it; add "* [`Error::Banned`] if ..."
+example.rs:16:35: DOC002 errors-doc: `find` returns [`Error::NotCached`] directly, but `# Errors` has no bullet for it; add "* [`Error::NotCached`] if ..."
+example.rs:17:34: DOC002 errors-doc: `find` returns [`Error::UnknownUser`] directly, but `# Errors` has no bullet for it; add "* [`Error::UnknownUser`] if ..."
+example.rs:19:9: DOC002 errors-doc: `find` returns [`Error::Banned`] directly, but `# Errors` has no bullet for it; add "* [`Error::Banned`] if ..."
 ```
 
 ```rust
@@ -462,6 +534,10 @@ can't see `From` impls in other files, so it asks for the error as written:
 ```rust
 /// Loads the state.
 ///
+/// # Returns
+///
+/// The loaded state on success.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -477,14 +553,18 @@ fn load_state(db: &Db) -> Result<State, Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:7:1: DOC002 errors-doc: [`Error::Corrupted`] is documented, but `load_state` never returns it directly; if a callee returns it, write "* Forwards [`callee`]'s return values on failure." instead, or remove the bullet
-example.rs:10:16: DOC002 errors-doc: `load_state` returns [`DbError::Corrupted`] directly, but `# Errors` has no bullet for it; add "* [`DbError::Corrupted`] if ..."
+example.rs:11:1: DOC002 errors-doc: [`Error::Corrupted`] is documented, but `load_state` never returns it directly; if a callee returns it, write "* Forwards [`callee`]'s return values on failure." instead, or remove the bullet
+example.rs:14:16: DOC002 errors-doc: `load_state` returns [`DbError::Corrupted`] directly, but `# Errors` has no bullet for it; add "* [`DbError::Corrupted`] if ..."
 ```
 
 A head that names both types documents it:
 
 ```rust
 /// Loads the state.
+///
+/// # Returns
+///
+/// The loaded state on success.
 ///
 /// # Errors
 ///
@@ -508,6 +588,10 @@ enum Error {
 }
 
 /// Loads the state.
+///
+/// # Returns
+///
+/// The loaded state on success.
 ///
 /// # Errors
 ///
@@ -882,6 +966,10 @@ use spider_utils::config::YamlConfig;
 
 /// Loads the server config.
 ///
+/// # Returns
+///
+/// The loaded server config on success.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -899,6 +987,10 @@ and `query_with` (`Query`), `query_as` and `query_as_with` (`QueryAs`), and `que
 ```rust
 /// Counts the jobs.
 ///
+/// # Returns
+///
+/// The number of jobs on success.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -912,8 +1004,8 @@ fn count(&self, id: u64) -> Result<i64, Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:7:1: DOC002 errors-doc: "Forwards [`sqlx::query::Query::fetch_one`]" names a function whose errors `count` never forwards
-example.rs:9:77: DOC002 errors-doc: `count` forwards errors from `QueryScalar::fetch_one`, but `# Errors` does not list it; add "* Forwards [`QueryScalar::fetch_one`]'s return values on failure."
+example.rs:11:1: DOC002 errors-doc: "Forwards [`sqlx::query::Query::fetch_one`]" names a function whose errors `count` never forwards
+example.rs:13:77: DOC002 errors-doc: `count` forwards errors from `QueryScalar::fetch_one`, but `# Errors` does not list it; add "* Forwards [`QueryScalar::fetch_one`]'s return values on failure."
 ```
 
 The fix is ``Forwards [`sqlx::query::QueryScalar::fetch_one`]'s return values on failure.``
@@ -1034,6 +1126,7 @@ first site:
 * Missing errors point at the site: the `?`, the `Err`, the `ok_or` method, or the callee's name.
 * Stale and format findings point at the bullet.
 * Delegation and duplicate-section findings point at the header.
+* A missing section points at the docstring's first line.
 
 With `--diff` or `FILE:RANGES`, a diagnostic is kept when any line of its fn is selected, from its
 first attribute or doc line to its closing brace. So deleting a bullet reports the forward it
@@ -1043,6 +1136,7 @@ documented.
 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
+| `` I returns a `Result` but its docstring has no `# Errors` section; add one `` | The documented fn returns a `Result`, and its docstring has no section. See [A missing section](#a-missing-section). Reported at the docstring's first line. | Add the section. |
 | `` `f` returns [`E::V`] directly, but `# Errors` has no bullet for it; add "* [`E::V`] if ..." `` | The body returns `E::V`, and no variant bullet or prose link names it. | Add a variant bullet. |
 | `` `f` forwards errors from `g`, but `# Errors` does not list it; add "* Forwards [`g`]'s return values on failure." `` | The body forwards `g`'s errors, and no Forwards bullet names `g`. | Add a Forwards bullet with `g`'s full path. |
 | `` `f` maps errors from `g` into [`E::V`], but `# Errors` documents neither; add "* Forwards [`g`]'s return values on failure." or "* [`E::V`] if ..." `` | The body maps `g`'s error into `E::V`, such as with `.map_err(..)`. | Forward `g`, use the mapped form, or add a variant bullet. |
@@ -1051,6 +1145,8 @@ documented.
 | `` `f` forwards errors from `g`, whose closures return [`E::V`], but `# Errors` documents neither; add "* Forwards [`g`]'s return values on failure." or a variant bullet for each closure error `` | A closure passed to `g` builds `E::V`, and `g` returns the closure's result. | Forward `g`, or add a variant bullet for each closure error. |
 | `` `f` returns the [`E`] that `h` builds, but `# Errors` has no bullet for it; add a bullet for the variant `h` builds, or "* [`E`] if ..." `` | `Err(h(..))` returns an error that the helper `h` builds, and the scan can't resolve which. `E` is `h`'s return type. | Add a variant bullet for the error `h` builds. |
 | `` `f` returns an error that `h` builds, but `# Errors` has no bullet for it; add a bullet for the variant `h` builds `` | The same, when `h`'s return type isn't known, such as for a helper in another file. | Add a variant bullet for the error `h` builds. |
+
+`I` is the fn, such as ``fn `load` ``, ``method `get` `` or ``trait method `load` ``.
 
 ```rust
 fn classify(error: DbError) -> Error {
@@ -1146,6 +1242,10 @@ example.rs:7:1: DOC002 errors-doc: this Forwards bullet names no function; write
 ```rust
 /// Loads the config.
 ///
+/// # Returns
+///
+/// The text of the config on success.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -1166,8 +1266,8 @@ fn load(path: &str) -> Result<String, Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:9:1: DOC002 errors-doc: the docstring has a second `# Errors` section at the same level; merge them
-example.rs:15:16: DOC002 errors-doc: `load` returns [`Error::Empty`] directly, but `# Errors` has no bullet for it; add "* [`Error::Empty`] if ..."
+example.rs:13:1: DOC002 errors-doc: the docstring has a second `# Errors` section at the same level; merge them
+example.rs:19:16: DOC002 errors-doc: `load` returns [`Error::Empty`] directly, but `# Errors` has no bullet for it; add "* [`Error::Empty`] if ..."
 ```
 
 ### Other diagnostics

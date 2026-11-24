@@ -7,6 +7,7 @@ use crate::diagnostic::Diagnostic;
 use crate::diagnostic::Position;
 use crate::diagnostic::counted;
 use crate::doc::doc_lines;
+use crate::doc::section;
 use crate::file_context::FileContext;
 use crate::rules::RuleId;
 use crate::rules::errors_doc::body;
@@ -27,6 +28,10 @@ use crate::rules::errors_doc::items::FnItem;
 use crate::rules::errors_doc::symbol::KeyedPath;
 use crate::rules::errors_doc::symbol::Pairing;
 use crate::rules::errors_doc::symbol::QualifierLinks;
+use crate::syntax::doc_items;
+use crate::syntax::doc_items::DocItem;
+use crate::syntax::doc_items::DocItemKind;
+use crate::syntax::return_type::ReturnKind;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
 
@@ -46,9 +51,13 @@ impl Checker {
         Self { skip_tests }
     }
 
-    /// Checks every checkable fn of one file. A trait fn without a default body only gets the
-    /// format findings of its section's bullets, since its section documents a contract rather than
-    /// a body, and its intro isn't checked.
+    /// Checks every checkable fn of one file:
+    ///
+    /// * A documented fn that returns a `Result` must have an `# Errors` section. Trait impl
+    ///   methods are exempt, since their trait method declarations document them.
+    /// * A fn's `# Errors` section must match its body. A trait fn without a default body only gets
+    ///   the format findings of its section's bullets, since its section documents a contract
+    ///   rather than a body, and its intro isn't checked.
     ///
     /// The file is skipped in these cases:
     ///
@@ -60,9 +69,10 @@ impl Checker {
     ///
     /// # Returns
     ///
-    /// An `errors-doc` diagnostic for every mismatch between a fn's `# Errors` section and its
-    /// body. Each one's anchor span is the whole fn, and its fn header is the lines from the fn's
-    /// first attribute or doc line through its `fn` keyword.
+    /// An `errors-doc` diagnostic for every missing `# Errors` section, and for every mismatch
+    /// between a fn's `# Errors` section and its body. Each one's anchor span is the whole fn, and
+    /// its fn header is the lines from the fn's first attribute or doc line through its `fn`
+    /// keyword.
     pub fn check(&self, context: &FileContext<'_>) -> Vec<Diagnostic> {
         let Some(syntax_tree) = context.syntax_tree(RuleId::ErrorsDoc) else {
             return Vec::new();
@@ -106,6 +116,11 @@ impl Checker {
                     .with_fn_header(fn_item.header)
             }));
         }
+        diagnostics.extend(
+            doc_items::collect(syntax_tree, self.skip_tests)
+                .iter()
+                .filter_map(missing_section_diagnostic),
+        );
         diagnostics
     }
 }
@@ -870,6 +885,37 @@ fn format_message(kind: &FormatFindingKind, param_names: &[String]) -> String {
     }
 }
 
+/// # Returns
+///
+/// A diagnostic at the first doc line of `doc_item` if it is a documented fn, other than a trait
+/// impl method, that returns a `Result` path or an `impl Future` of one and has no `# Errors`
+/// section, or [`None`] otherwise. Its anchor span is the whole fn, and its fn header is the lines
+/// from the fn's first attribute or doc line through the fn's own first line.
+fn missing_section_diagnostic(doc_item: &DocItem<'_>) -> Option<Diagnostic> {
+    let (DocItemKind::FreeFn(sig)
+    | DocItemKind::InherentMethod(sig)
+    | DocItemKind::TraitMethod(sig)) = doc_item.kind
+    else {
+        return None;
+    };
+    if !matches!(ReturnKind::of(&sig.output), ReturnKind::Result(_)) {
+        return None;
+    }
+    let doc_lines = doc_lines::collect_documented(doc_item.attrs)?;
+    if section::find(&doc_lines, "Errors").is_some() {
+        return None;
+    }
+    let message = format!(
+        "{} returns a `Result` but its docstring has no `# Errors` section; add one",
+        doc_item.description()
+    );
+    Some(
+        Diagnostic::new(RuleId::ErrorsDoc.into(), doc_lines[0].position, message)
+            .with_anchor(doc_item.lines.span)
+            .with_fn_header(doc_item.lines.header),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1329,10 +1375,107 @@ mod tests {
     }
 
     #[test]
-    fn fns_without_an_errors_section_or_result_are_not_checked() {
+    fn fns_without_an_errors_section_get_only_the_missing_section_finding() {
         let source_text = "/// No section.\nfn a() -> Result<(), E> { load()?; Ok(()) }\n/// # \
                            Errors\n///\n/// * [`E::X`] if x.\nfn b() -> Option<()> { None }\n";
+        assert_eq!(
+            checked(source_text),
+            [
+                "1:1: fn `a` returns a `Result` but its docstring has no `# Errors` section; add \
+                 one"
+            ]
+        );
+    }
+
+    #[test]
+    fn documented_fns_returning_a_result_without_a_section_are_reported_at_the_first_doc_line() {
+        let source_text = concat!(
+            "/// A.\n",
+            "fn unit() -> Result<(), E> { Ok(()) }\n",
+            "/// A.\n",
+            "fn alias() -> DbResult { Ok(()) }\n",
+            "/// A.\n",
+            "async fn load() -> io::Result<usize> { Ok(1) }\n",
+            "/// A.\n",
+            "fn future() -> impl Future<Output = Result<u8, E>> { async { Ok(1) } }\n",
+            "trait Tr {\n",
+            "    /// A.\n",
+            "    fn declared(&self) -> anyhow::Result<()>;\n",
+            "    /// A.\n",
+            "    fn provided(&self) -> Result<u8, E> { Ok(1) }\n",
+            "}\n",
+            "impl S {\n",
+            "    #[inline]\n",
+            "    /// A.\n",
+            "    fn inherent(&self) -> Result<u8, E> {\n",
+            "        /// A.\n",
+            "        fn nested() -> Result<u8, E> { Ok(1) }\n",
+            "        nested()\n",
+            "    }\n",
+            "}\n",
+            "/// A.\n",
+            "#[test]\n",
+            "fn unit_test() -> anyhow::Result<()> { Ok(()) }\n",
+        );
+        let message = "returns a `Result` but its docstring has no `# Errors` section; add one";
+        assert_eq!(
+            checked(source_text),
+            [
+                format!("1:1: fn `unit` {message}"),
+                format!("3:1: fn `alias` {message}"),
+                format!("5:1: fn `load` {message}"),
+                format!("7:1: fn `future` {message}"),
+                format!("10:5: trait method `declared` {message}"),
+                format!("12:5: trait method `provided` {message}"),
+                format!("17:5: method `inherent` {message}"),
+                format!("19:9: fn `nested` {message}"),
+                format!("24:1: fn `unit_test` {message}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn undocumented_fns_trait_impl_methods_and_other_returns_need_no_section() {
+        let source_text = concat!(
+            "fn undocumented() -> Result<(), E> { Ok(()) }\n",
+            "///\n",
+            "fn blank() -> Result<(), E> { Ok(()) }\n",
+            "impl Tr for S {\n",
+            "    /// A.\n",
+            "    fn declared(&self) -> anyhow::Result<()> { Ok(()) }\n",
+            "}\n",
+            "/// A.\n",
+            "fn optional() -> Option<u8> { None }\n",
+            "/// A.\n",
+            "fn boxed() -> Pin<Box<dyn Future<Output = Result<(), E>>>> { todo!() }\n",
+            "/// A.\n",
+            "fn future() -> impl Future<Output = ()> { async {} }\n",
+        );
         assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn missing_section_findings_are_anchored_to_the_whole_fn_and_its_header() {
+        let source_text =
+            "/// A.\n#[inline]\npub fn load()\n    -> Result<(), E> {\n    Ok(())\n}\n";
+        let test_module_cache = TestModuleCache::default();
+        let context = FileContext::new(
+            Path::new("nonexistent-fixture-directory/subject.rs"),
+            source_text,
+            &test_module_cache,
+        );
+        let spans: Vec<_> = Checker::new(false)
+            .check(&context)
+            .iter()
+            .map(|diagnostic| (diagnostic.anchor(), diagnostic.fn_header()))
+            .collect();
+        assert_eq!(
+            spans,
+            [(
+                LineSpan::new(1, 6).expect("valid span"),
+                LineSpan::new(1, 3)
+            )]
+        );
     }
 
     #[test]

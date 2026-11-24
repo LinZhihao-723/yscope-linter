@@ -15,6 +15,7 @@ users elsewhere:
 * [`docs/rules/symbol-order.md`](rules/symbol-order.md): the item ordering rule.
 * [`docs/rules/type-params-doc.md`](rules/type-params-doc.md): the `# Type Parameters` rule.
 * [`docs/rules/trait-params-doc.md`](rules/trait-params-doc.md): the `# Parameters` rule.
+* [`docs/rules/returns-doc.md`](rules/returns-doc.md): the `# Returns` rule.
 * [`docs/suppression.md`](suppression.md): the suppression comments.
 
 This document doesn't repeat those. It links to them where the user-facing behavior is the
@@ -65,6 +66,7 @@ specification.
   * [symbol-order diagnostics](#symbol-order-diagnostics)
 * [type-params-doc](#type-params-doc)
 * [trait-params-doc](#trait-params-doc)
+* [returns-doc](#returns-doc)
 * [Suppression internals](#suppression-internals)
 * [Diagnostics and output](#diagnostics-and-output)
 * [Line ranges and the diff filter](#line-ranges-and-the-diff-filter)
@@ -90,11 +92,10 @@ Goals:
 
 Non-goals:
 
-* Requiring a `# Errors` section. Only existing sections are checked; `clippy::missing_errors_doc`
-  covers their presence.
 * Requiring docstrings. Every docstring rule skips an item without one: `missing_docs` and review
-  cover their presence. `type-params-doc` and `trait-params-doc` do require their section in a
-  docstring that exists.
+  cover their presence. In a docstring that exists, `type-params-doc`, `trait-params-doc` and
+  `returns-doc` require their section, and `errors-doc` requires an `# Errors` section on a fn that
+  returns a `Result`.
 * Type resolution. The tool works on syntax only and never runs rustc or rust-analyzer.
 * Cross-file resolution, except the parent-file lookup for [out-of-line test
   modules](#out-of-line-test-modules).
@@ -150,10 +151,10 @@ Rule-agnostic helpers:
 
 * `src/syntax/`: helpers over `syn` trees. `span.rs` converts span locations to positions,
   `item_lines.rs` finds the lines of every item or of one item, `symbol_path.rs` normalizes paths,
-  `types.rs` looks through parenthesized types, `test_code.rs` recognizes test attributes and
-  out-of-line test modules, `visibility.rs` classifies visibilities into the ordering groups,
-  `crate_names.rs` tells crate-local paths from foreign ones, and `doc_items.rs` walks the items
-  whose docstrings document their signatures.
+  `types.rs` looks through parenthesized types, `return_type.rs` classifies what a fn signature
+  returns, `test_code.rs` recognizes test attributes and out-of-line test modules, `visibility.rs`
+  classifies visibilities into the ordering groups, `crate_names.rs` tells crate-local paths from
+  foreign ones, and `doc_items.rs` walks the items whose docstrings document their signatures.
 * `src/doc/`: helpers over docstrings. `doc_lines.rs` turns `#[doc]` attributes into positioned
   lines, `links.rs` finds code spans, links and link reference definitions, `section.rs` selects a
   `# Title` section and groups its lines, and `param_section.rs` parses and compares the sections
@@ -174,8 +175,8 @@ Rules:
 * `src/rules/symbol_order/`: `scope.rs` (the counted items of a scope and their keys), `keys.rs`
   (sort keys and reasons), `moves.rs` (the kept subsequence and placements) and `check.rs` (the
   `Checker`, the scope walk and the diagnostics).
-* `src/rules/type_params_doc/` and `src/rules/trait_params_doc/`: each a `check.rs` with the rule's
-  `Checker`, plus whatever modules the rule needs.
+* `src/rules/type_params_doc/`, `src/rules/trait_params_doc/` and `src/rules/returns_doc/`: each a
+  `check.rs` with the rule's `Checker`, plus whatever modules the rule needs.
 
 Tests:
 
@@ -859,16 +860,21 @@ The model has three parts:
 3. It builds the [`FileIndex`](#file-index) and its qualifier links.
 4. `items::collect` walks the file for checkable fns.
 5. For each fn, `doc_lines::collect` and `errors_section::parse` find its section. A fn without one
-   is skipped.
+   is skipped here; step 8 reports it if it is documented.
 6. A trait fn without a default body gets only its section's bullet format findings, without the
    intro finding. Its section documents a contract, not a body, and a contract such as
    "Implementations must document their error conditions." has no bullets to introduce.
 7. Any other fn's block is scanned by `body::scan`, and `FnCheck::findings` compares the section
    with the body's facts.
+8. `missing_section_diagnostic` walks `doc_items::collect` for the documented free fns, inherent
+   methods and trait method declarations whose `ReturnKind` is a `Result`, and reports each one
+   without an `# Errors` section at its first doc line. Trait impl methods are left to their trait's
+   declaration, as in [type-params-doc](#type-params-doc).
 
 Every `errors-doc` diagnostic has the whole fn as its anchor span, from its first attribute or doc
 line to its closing brace, and the fn's header as its fn header, from its first attribute or doc
-line through its `fn` keyword.
+line through its `fn` keyword. A missing-section diagnostic takes both from the fn's `ItemLines`
+instead, as `returns-doc` does: the whole item, and the lines through the item's own first line.
 
 ### Item walk
 
@@ -885,10 +891,11 @@ holding the self names, the generic type parameters, and whether its fns are ass
   skipped without recursion, and so is a fn with an attribute whose last segment is `test`
   (`#[test]`, `#[tokio::test]`).
 
-A fn is collected when its return type is a `Type::Path` whose last segment ends with `Result`
-(`Result`, `io::Result`, `DbResult`), which covers `async fn`. A return type of `impl Future<Output
-= R>`, with any further bounds, also counts when `R` is such a path. The scanned block is then the
-`async` block that the fn's block ends with, and without such a tail the fn has no scanned block.
+A fn is collected when `ReturnKind::of` (`syntax/return_type.rs`) classifies its return type as a
+`Result`: a `Type::Path` whose last segment ends with `Result` (`Result`, `io::Result`, `DbResult`),
+which covers `async fn`. A return type of `impl Future<Output = R>`, with any further bounds, also
+counts when `R` is such a path. The scanned block is then the `async` block that the fn's block ends
+with, and without such a tail the fn has no scanned block.
 
 Each `FnItem` records:
 
@@ -1607,15 +1614,16 @@ example ``fn `load` ``):
 
 The order of the bullets isn't checked against the order of the parameters.
 
-`syntax/doc_items.rs` walks the items both rules look at. `doc_items::collect(syntax_tree,
-skip_tests)` returns a `DocItem` (kind, name, attributes and `ItemLines`) for every fn, struct,
-enum, union, trait and type alias, including the ones nested in modules and fn bodies. Its
-`DocItemKind` tells free fns, inherent methods, trait impl methods and trait method declarations
-apart, and each kind carries the item's signature if it is a fn, or its generics otherwise.
-`DocItem::generics` gives the item's own generics either way. With `skip_tests`, it skips
-`#[cfg(test)]` items with everything in them and fns with a `test` attribute, as the `errors-doc`
-item walk does. Both rules check only documented items: `doc_lines::collect_documented` gives an
-item's doc lines only when at least one of them is non-blank.
+`syntax/doc_items.rs` walks the items both rules look at, and the fns that `returns-doc` and the
+`errors-doc` missing-section check look at. `doc_items::collect(syntax_tree, skip_tests)` returns a
+`DocItem` (kind, name, attributes and `ItemLines`) for every fn, struct, enum, union, trait and type
+alias, including the ones nested in modules and fn bodies. Its `DocItemKind` tells free fns,
+inherent methods, trait impl methods and trait method declarations apart, and each kind carries the
+item's signature if it is a fn, or its generics otherwise. `DocItem::generics` gives the item's own
+generics either way. With `skip_tests`, it skips `#[cfg(test)]` items with everything in them and
+fns with a `test` attribute, as the `errors-doc` item walk does. Both rules check only documented
+items: `doc_lines::collect_documented` gives an item's doc lines only when at least one of them is
+non-blank.
 
 ## symbol-order
 
@@ -1766,8 +1774,8 @@ aliases. Not checked:
 
 * Trait impl methods: their docstring is optional, and the trait declaration documents the
   parameters.
-* An item without a docstring. Like `errors-doc`, which skips a fn without an `# Errors` section,
-  the rule only checks docstrings that exist.
+* An item without a docstring. Like every docstring rule, the rule only checks docstrings that
+  exist.
 * Test code, with `--skip-tests`, as `doc_items::collect` and `FileContext::is_test_module` decide.
 
 An item's generic parameters are its own `Generics::params`, in declaration order:
@@ -1825,6 +1833,37 @@ Checks, with the [shared messages](#parameter-sections) of `PARAMETERS`:
   only in trait method declarations; remove it from <item> ``. Its bullets aren't checked.
 
 Every diagnostic has the item's span as its anchor and the item's header as its fn header.
+
+## returns-doc
+
+The rule checks the `# Returns` section that the y-scope Rust `coding-style.md` requires unless a fn
+"doesn't return anything, or if it returns `()`". The guide's first example omits it for a
+`Result<(), Error>` too. The section's content isn't checked; the guide's "on success" suffix for a
+`Result` is left to review.
+
+Checked fns, from `doc_items::collect`, documented, and not test code with `--skip-tests`: free fns
+(nested ones too), inherent methods, and trait method declarations (with or without a default body).
+Trait impl methods are skipped, as in [type-params-doc](#type-params-doc).
+
+`ReturnKind::of` (`syntax/return_type.rs`) classifies a signature's return, without type
+information:
+
+* `Unit`: no return type, `()` or `!`.
+* `Result`: a path whose last segment ends with `Result`, as `errors-doc` collects it. Its
+  `ResultReturn` records the path, whether it is the `Output` of an `impl Future`, and its `OkType`:
+  `Unit` if the first generic type argument is `()` or `!`, `Unknown` if the last segment has no
+  generic type argument (an alias such as `DbResult`), and `Value` otherwise.
+* `Value`: any other type.
+* An `impl` type with a `Future<Output = R>` bound is classified by `R`. An `impl` type inside `R` is
+  a `Value`, so the classification never recurses.
+
+The rule requires the section for a `Value`, and for a `Result` whose `OkType` is `Value`. An
+`Unknown` `Ok` type needs none, since the alias may stand for a `Result` of unit. A section on a fn
+that needs none isn't reported: the guide says the section "can be omitted", not that it must be.
+
+A missing section is reported at the docstring's first line, with the fn's span as its anchor and
+its header as its fn header. The message names the fn with `DocItem::description`, as the parameter
+rules do.
 
 ## Suppression internals
 
@@ -1910,7 +1949,8 @@ The anchor span is used only by the line filter, and is never printed:
 * `errors-doc`: the whole fn, from its first attribute or doc line to its closing brace. A CI run
   then reports every `errors-doc` finding of any fn it touches, including a body change that makes
   the docstring stale.
-* `type-params-doc` and `trait-params-doc`: the whole item, as `item_lines::of` finds it.
+* `type-params-doc`, `trait-params-doc` and `returns-doc`: the whole item, as `item_lines::of` finds
+  it. So does the `errors-doc` missing-section finding.
 * `symbol-order`: the lines from the misplaced item through the item it should be placed next to,
   so a change anywhere between them reports it.
 * Meta codes: their own line.
@@ -1980,10 +2020,10 @@ fn or comment it belonged to, and the anchor spans cover the rest.
 * `driver.rs` tests the interactions of the pipeline: a lex failure, a `syn` failure in a run with
   and without `errors-doc`, the anchor spans against line filters, suppressions ending paragraphs,
   and the lazy parse for `allow-item`.
-* Every `symbol-order`, `type-params-doc` and `trait-params-doc` check and exemption has a fixture
-  that produces it or is clean, in the rule's own unit tests. `doc/section.rs`,
-  `doc/param_section.rs`, `syntax/visibility.rs`, `syntax/crate_names.rs` and `syntax/doc_items.rs`
-  have their own unit tests.
+* Every `symbol-order`, `type-params-doc`, `trait-params-doc` and `returns-doc` check and exemption
+  has a fixture that produces it or is clean, in the rule's own unit tests. `doc/section.rs`,
+  `doc/param_section.rs`, `syntax/visibility.rs`, `syntax/crate_names.rs`, `syntax/doc_items.rs`
+  and `syntax/return_type.rs` have their own unit tests.
 * `diagnostic.rs` freezes the code table: `codes_are_frozen` lists every `(code, name)` pair, so
   renumbering or reusing a code fails a test. Other tests check that the codes and names are unique,
   that each code is well-formed, and that each set is numbered from 1 without gaps.
@@ -2098,6 +2138,12 @@ What `symbol-order` checks:
   inserting a private fn between two `pub` fns flags the later `pub` fn. The anchor span still
   covers the inserted lines.
 * Items generated by macros are invisible, and macro invocations are exempt.
+
+What `returns-doc` checks:
+
+* Return types are recognized by name only. An alias of a `Result` of unit that doesn't end with
+  `Result` (`Fallible<()>`) is a value, and so is `Pin<Box<dyn Future<Output = ()>>>`.
+* An empty `# Returns` section isn't reported.
 
 What `type-params-doc` and `trait-params-doc` check:
 

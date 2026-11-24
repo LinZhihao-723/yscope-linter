@@ -62,8 +62,8 @@ These are not checked:
 * Trait impl methods, in an `impl Trait for Type` block. The trait's declaration documents the
   method.
 * An item without a docstring, or with only blank doc lines. The rule checks the docstrings that
-  exist; it doesn't require one. This is the policy of [`errors-doc`](errors-doc.md), which checks
-  only the fns that have an `# Errors` section.
+  exist; it doesn't require one. This is the policy of every docstring rule, such as
+  [`errors-doc`](errors-doc.md) and [`returns-doc`](returns-doc.md).
 * Test code, if you pass `--skip-tests` or set `skip-tests = true` in the [`Cargo.toml`
   settings](../../README.md#settings): fns with a `test` attribute such as `#[test]` or
   `#[tokio::test]`, items marked `#[cfg(test)]` with everything inside them, and module files whose
@@ -74,6 +74,10 @@ These are not checked:
 /// A store of values.
 trait Store {
     /// Loads a value.
+    ///
+    /// # Returns
+    ///
+    /// The loaded value.
     fn load<Value: Decode>(&self) -> Value;
 }
 
@@ -118,6 +122,10 @@ reported:
 ```rust
 impl<Value> Cache<Value> {
     /// Gets a value.
+    ///
+    /// # Returns
+    ///
+    /// The value of `key`, or [`None`] if it isn't cached.
     fn get(&self, key: &'_ str) -> Option<&Value> {
         todo!()
     }
@@ -128,6 +136,10 @@ impl<Value> Cache<Value> {
     ///
     /// * `Value` - The type of the cached values.
     /// * `Output` - The type of the mapped values.
+    ///
+    /// # Returns
+    ///
+    /// The mapped values.
     fn map<Output>(&self, mapper: impl Fn(&Value) -> Output) -> Vec<Output> {
         todo!()
     }
@@ -136,7 +148,7 @@ impl<Value> Cache<Value> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:11:5: DOC003 type-params-doc: `# Type Parameters` documents `Value`, which isn't a generic parameter of method `map`; remove the bullet
+example.rs:15:5: DOC003 type-params-doc: `# Type Parameters` documents `Value`, which isn't a generic parameter of method `map`; remove the bullet
 ```
 
 `get` has no generic parameters of its own, so it needs no section. `Value` belongs to the impl

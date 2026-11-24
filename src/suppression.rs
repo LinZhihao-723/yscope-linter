@@ -881,6 +881,10 @@ mod tests {
     /// Parses the suppressions of `source_text`, and locates the items of its `allow-item`
     /// suppressions in its syntax tree.
     ///
+    /// # Returns
+    ///
+    /// The parsed comments, with the items of their `allow-item` suppressions located.
+    ///
     /// # Panics
     ///
     /// Panics if `source_text` doesn't lex, or has an `allow-item` suppression and doesn't parse.
@@ -991,6 +995,7 @@ mod tests {
                 RuleId::TypeParamsDoc,
                 RuleId::CommentGreedyWrap,
                 RuleId::ErrorsDoc,
+                RuleId::ReturnsDoc,
                 RuleId::TraitParamsDoc,
             ])
         );

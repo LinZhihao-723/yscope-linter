@@ -20,9 +20,10 @@ src/cache.rs:12:1: DOC003 type-params-doc: struct `Cache` has generic parameters
 | Code | Name | Set | What it checks |
 | ---- | ---- | --- | -------------- |
 | `DOC001` | [`comment-greedy-wrap`](comment-greedy-wrap.md) | `DOC` | Every `//`, `///` and `//!` comment paragraph is filled greedily to the width (100 columns by default). |
-| `DOC002` | [`errors-doc`](errors-doc.md) | `DOC` | The `# Errors` section of a fn's docstring documents every error the fn returns directly and every function whose errors it forwards, and nothing it doesn't. |
+| `DOC002` | [`errors-doc`](errors-doc.md) | `DOC` | A documented fn that returns a `Result` has an `# Errors` section, which documents every error the fn returns directly and every function whose errors it forwards, and nothing it doesn't. |
 | `DOC003` | [`type-params-doc`](type-params-doc.md) | `DOC` | A documented item with generic parameters has a `# Type Parameters` section with one bullet per type, lifetime and const parameter, and nothing else. |
 | `DOC004` | [`trait-params-doc`](trait-params-doc.md) | `DOC` | A documented trait method declaration has a `# Parameters` section with one bullet per parameter, and no other item has a `# Parameters` section. |
+| `DOC005` | [`returns-doc`](returns-doc.md) | `DOC` | A documented fn that returns a value, rather than unit or a `Result` of unit, has a `# Returns` section. |
 | `ORG001` | [`symbol-order`](symbol-order.md) | `ORG` | The items of each module and of each inherent impl block follow the symbol ordering convention. |
 
 ## Meta codes
@@ -50,7 +51,7 @@ kind of rule it is:
 * Codes are numbered from `001` in each set, in the order the rules were added.
 * A code is never renumbered, and never reused by another rule, even after its rule is
   [deprecated](#deprecation-policy).
-* A new rule takes the next free number in its set. So the next `DOC` rule is `DOC005`, and the next
+* A new rule takes the next free number in its set. So the next `DOC` rule is `DOC006`, and the next
   `ORG` rule is `ORG002`.
 
 ## Selecting rules by name, code or set
