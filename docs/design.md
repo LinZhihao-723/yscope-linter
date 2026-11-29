@@ -484,10 +484,9 @@ rule that is deprecated.
    maintainers.
 2. Take the next free number in the set: one more than the highest code in it, deprecated rules and
    reserved numbers included. Never reuse a number. A number may be reserved for a rule in progress,
-   as `DOC005` is for `returns-doc`, the rule of
-   [y-scope/yscope-linter#7](https://github.com/y-scope/yscope-linter/issues/7), whose parked
-   implementation claimed it: add it to `reserved_codes` in the gap test of `src/diagnostic.rs`, and
-   remove it there when the rule lands.
+   as `DOC005` is for `errors-doc-opaque`, the rule of
+   [y-scope/yscope-linter#15](https://github.com/y-scope/yscope-linter/issues/15): add it to
+   `reserved_codes` in the gap test of `src/diagnostic.rs`, and remove it there when the rule lands.
 3. Add a `RuleId` variant, add it to `RuleId::ALL`, and give it its name in `RuleId::name`, its code
    in `RuleId::code`, `false` in `RuleId::is_deprecated`, and its `TestCodeMode` in
    `RuleId::test_code_mode`. `--rule`, `--skip-tests`, suppression parsing, set selectors and the
