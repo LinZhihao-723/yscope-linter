@@ -1,6 +1,7 @@
 //! The lint rules.
 
 mod errors_doc;
+mod errors_doc_opaque;
 pub mod greedy_wrap;
 mod registry;
 mod symbol_order;

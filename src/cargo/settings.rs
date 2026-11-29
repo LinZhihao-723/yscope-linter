@@ -426,6 +426,7 @@ mod tests {
         let doc_rules = [
             RuleId::CommentGreedyWrap,
             RuleId::ErrorsDoc,
+            RuleId::ErrorsDocOpaque,
             RuleId::TraitParamsDoc,
             RuleId::TupleReturnsDoc,
             RuleId::TypeParamsDoc,

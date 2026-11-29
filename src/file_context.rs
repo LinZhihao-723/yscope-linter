@@ -3,6 +3,7 @@
 
 use std::cell::OnceCell;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::config::RuleSet;
@@ -13,13 +14,16 @@ use crate::diagnostic::Position;
 use crate::lexer;
 use crate::lexer::CommentLine;
 use crate::lexer::LexError;
+use crate::line_ranges::LineSpan;
 use crate::rules::RuleId;
 use crate::suppression;
 use crate::suppression::ParsedComments;
+use crate::suppression::StatementRuleRejection;
 use crate::syntax::item_lines;
 use crate::syntax::item_lines::ItemLines;
 use crate::syntax::span;
 use crate::syntax::statement_lines;
+use crate::syntax::test_code;
 use crate::syntax::test_code::TestModuleCache;
 use crate::syntax::test_code::TestModuleVerdict;
 
@@ -143,29 +147,53 @@ impl<'source> FileContext<'source> {
     /// * The items of `allow-item` suppressions are located in the syntax tree, which is parsed
     ///   only if the file has such a suppression. If the file fails to lex or parse, each of them
     ///   is an `invalid-suppression` diagnostic.
+    /// * An `allow` in a fn's header, before own-line `allow`s are extended, can't name a rule
+    ///   confirmed per statement, and is an `invalid-suppression` diagnostic for each one it names.
+    ///   The syntax tree is parsed only if some `allow` names such a rule, by its name or code or
+    ///   only by a set. If the file fails to lex or parse, the rule has no findings and nothing is
+    ///   reported.
     /// * An own-line `allow` above a statement covers it through its end. The syntax tree is parsed
     ///   only if the file has an own-line `allow` above a line that isn't a comment. If the file
     ///   fails to lex or parse, each such `allow` covers one line, with no diagnostic.
     /// * Suppressions drop the diagnostics they cover, and unused suppressions are reported, as
     ///   [`suppression::Suppressions::apply`] decides with `rule_set`.
-    /// * Each malformed or misplaced suppression is an `invalid-suppression` diagnostic.
+    /// * Each malformed or misplaced suppression is an `invalid-suppression` diagnostic, and so is
+    ///   a suppression for each rule confirmed per statement that it can't name, if the rule is in
+    ///   `rule_set` and the suppression isn't in test code that the rule skips, as
+    ///   [`Self::skipped_test_lines`] finds it for a rule in `test_skipping_rules`.
     /// * Each deprecated rule that a suppression names is an `unused-suppression` diagnostic.
     ///
     /// # Returns
     ///
     /// The file's diagnostics, unsorted.
-    pub fn finish(self, rule_diagnostics: Vec<Diagnostic>, rule_set: &RuleSet) -> Vec<Diagnostic> {
+    pub fn finish(
+        self,
+        rule_diagnostics: Vec<Diagnostic>,
+        rule_set: &RuleSet,
+        test_skipping_rules: &RuleSet,
+    ) -> Vec<Diagnostic> {
         let item_lines = self
             .parsed_comments
             .suppressions
             .has_unlocated_items()
             .then(|| self.item_lines());
+        let fn_headers = self
+            .parsed_comments
+            .needs_fn_headers()
+            .then(|| self.optional_syntax_tree().map(item_lines::fn_headers))
+            .flatten();
         let statement_lines = self
             .parsed_comments
             .suppressions
             .has_statement_units()
             .then(|| self.optional_syntax_tree().map(statement_lines::collect))
             .flatten();
+        let skipped_test_lines =
+            if fn_headers.is_some() || !self.parsed_comments.statement_rule_rejections.is_empty() {
+                self.statement_rules_skipped_test_lines(rule_set, test_skipping_rules)
+            } else {
+                HashMap::new()
+            };
         let meta_diagnostics: Vec<Diagnostic> = self
             .parse_error_diagnostic()
             .into_iter()
@@ -178,6 +206,8 @@ impl<'source> FileContext<'source> {
             ..
         } = self;
         let mut invalid_suppressions = parsed_comments.invalid_suppressions;
+        let mut statement_rule_rejections =
+            std::mem::take(&mut parsed_comments.statement_rule_rejections);
         match item_lines {
             Some(Ok(item_lines)) => {
                 invalid_suppressions.extend(parsed_comments.suppressions.locate_items(&item_lines));
@@ -187,6 +217,26 @@ impl<'source> FileContext<'source> {
             }
             None => {}
         }
+        if let Some(fn_headers) = fn_headers {
+            parsed_comments
+                .suppressions
+                .reject_header_statement_rules(&fn_headers, &mut statement_rule_rejections);
+        }
+        invalid_suppressions.extend(
+            statement_rule_rejections
+                .into_iter()
+                .filter(|rejection| {
+                    rule_set.contains(rejection.rule_id)
+                        && !skipped_test_lines
+                            .get(&rejection.rule_id)
+                            .is_some_and(|lines| {
+                                lines
+                                    .iter()
+                                    .any(|span| span.contains(rejection.position().line))
+                            })
+                })
+                .map(StatementRuleRejection::into_diagnostic),
+        );
         if let Some(statement_lines) = statement_lines {
             parsed_comments
                 .suppressions
@@ -216,6 +266,63 @@ impl<'source> FileContext<'source> {
         diagnostics.extend(invalid_suppressions);
         diagnostics.extend(parsed_comments.deprecated_rules);
         diagnostics
+    }
+
+    /// Finds the lines of the test code that each rule confirmed per statement skips, for the rules
+    /// in `rule_set` that are in `test_skipping_rules`, as [`Self::skipped_test_lines`] does.
+    ///
+    /// # Returns
+    ///
+    /// The lines, by rule.
+    fn statement_rules_skipped_test_lines(
+        &self,
+        rule_set: &RuleSet,
+        test_skipping_rules: &RuleSet,
+    ) -> HashMap<RuleId, Vec<LineSpan>> {
+        RuleId::ALL
+            .into_iter()
+            .filter(|rule_id| {
+                rule_id.is_confirmed_per_statement()
+                    && rule_set.contains(*rule_id)
+                    && test_skipping_rules.contains(*rule_id)
+            })
+            .map(|rule_id| (rule_id, self.skipped_test_lines(rule_id)))
+            .collect()
+    }
+
+    /// Finds the lines of the test code that `rule_id` skips: every line if the file is an
+    /// out-of-line test module, as [`Self::is_test_module`] decides, and otherwise the lines of
+    /// each test item that [`test_code::test_item_lines`] finds, with the own-line `//` comments
+    /// directly above it, such as an `allow` in its header.
+    ///
+    /// # Returns
+    ///
+    /// The lines, or none if the file fails to lex or to parse.
+    fn skipped_test_lines(&self, rule_id: RuleId) -> Vec<LineSpan> {
+        let source_lines: Vec<&str> = self.source_text.lines().collect();
+        if self.is_test_module(rule_id) {
+            return LineSpan::new(1, source_lines.len().max(1))
+                .into_iter()
+                .collect();
+        }
+        let Some(syntax_tree) = self.optional_syntax_tree() else {
+            return Vec::new();
+        };
+        test_code::test_item_lines(syntax_tree)
+            .into_iter()
+            .filter_map(|item_lines| {
+                let item_span = item_lines.span;
+                let mut first = item_span.first();
+                while first > 1
+                    && source_lines
+                        .get(first - 2)
+                        .is_some_and(|line| line.trim_start().starts_with("//"))
+                {
+                    first -= 1;
+                }
+                LineSpan::new(first, item_span.last())
+            })
+            .collect()
     }
 
     /// Parses the file with `syn` on the first call.
@@ -334,7 +441,7 @@ mod tests {
             Width::DEFAULT,
             &test_module_cache,
         )
-        .finish(Vec::new(), &RuleSet::all())
+        .finish(Vec::new(), &RuleSet::all(), &RuleSet::all())
         .iter()
         .map(|diagnostic| {
             (
@@ -389,7 +496,7 @@ mod tests {
             assert!(context.syntax_tree(rule_id).is_none());
         }
         let messages: Vec<String> = context
-            .finish(Vec::new(), &RuleSet::all())
+            .finish(Vec::new(), &RuleSet::all(), &RuleSet::all())
             .iter()
             .map(|diagnostic| format!("{}: {}", diagnostic.kind(), diagnostic.message()))
             .collect();
@@ -409,7 +516,7 @@ mod tests {
         );
         assert!(context.syntax_tree(RuleId::SymbolOrder).is_none());
         assert_eq!(
-            context.finish(Vec::new(), &RuleSet::all())[0].message(),
+            context.finish(Vec::new(), &RuleSet::all(), &RuleSet::all())[0].message(),
             "syn failed to parse the file (cannot parse string into token stream); symbol-order \
              is skipped"
         );
@@ -431,7 +538,10 @@ mod tests {
             Position { line: 2, column: 1 },
             "finding".to_owned(),
         );
-        assert_eq!(context.finish(vec![finding], &RuleSet::all()), []);
+        assert_eq!(
+            context.finish(vec![finding], &RuleSet::all(), &RuleSet::all()),
+            []
+        );
     }
 
     #[test]
@@ -453,7 +563,10 @@ mod tests {
             Width::DEFAULT,
             &test_module_cache,
         );
-        assert_eq!(context.finish(vec![finding.clone()], &RuleSet::all()), []);
+        assert_eq!(
+            context.finish(vec![finding.clone()], &RuleSet::all(), &RuleSet::all()),
+            []
+        );
 
         let source_text = format!("{source_text}\"open\n");
         let context = FileContext::new(
@@ -463,7 +576,7 @@ mod tests {
             &test_module_cache,
         );
         let diagnostics: Vec<_> = context
-            .finish(vec![finding], &RuleSet::all())
+            .finish(vec![finding], &RuleSet::all(), &RuleSet::all())
             .iter()
             .map(|diagnostic| {
                 (

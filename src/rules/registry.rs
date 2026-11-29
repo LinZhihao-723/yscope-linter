@@ -9,6 +9,7 @@ use crate::diagnostic::Diagnostic;
 use crate::diagnostic::DiagnosticKind;
 use crate::file_context::FileContext;
 use crate::rules::errors_doc;
+use crate::rules::errors_doc_opaque;
 use crate::rules::greedy_wrap;
 use crate::rules::symbol_order;
 use crate::rules::trait_params_doc;
@@ -20,6 +21,7 @@ use crate::rules::type_params_doc;
 pub enum RuleId {
     CommentGreedyWrap,
     ErrorsDoc,
+    ErrorsDocOpaque,
     SymbolOrder,
     TraitParamsDoc,
     TupleReturnsDoc,
@@ -27,9 +29,10 @@ pub enum RuleId {
 }
 
 impl RuleId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CommentGreedyWrap,
         Self::ErrorsDoc,
+        Self::ErrorsDocOpaque,
         Self::SymbolOrder,
         Self::TraitParamsDoc,
         Self::TupleReturnsDoc,
@@ -43,6 +46,7 @@ impl RuleId {
         match self {
             Self::CommentGreedyWrap => "comment-greedy-wrap",
             Self::ErrorsDoc => "errors-doc",
+            Self::ErrorsDocOpaque => "errors-doc-opaque",
             Self::SymbolOrder => "symbol-order",
             Self::TraitParamsDoc => "trait-params-doc",
             Self::TupleReturnsDoc => "tuple-returns-doc",
@@ -59,6 +63,7 @@ impl RuleId {
             Self::ErrorsDoc => Code::new(CodeSet::Doc, 2),
             Self::TypeParamsDoc => Code::new(CodeSet::Doc, 3),
             Self::TraitParamsDoc => Code::new(CodeSet::Doc, 4),
+            Self::ErrorsDocOpaque => Code::new(CodeSet::Doc, 5),
             Self::TupleReturnsDoc => Code::new(CodeSet::Doc, 6),
             Self::SymbolOrder => Code::new(CodeSet::Org, 1),
         }
@@ -74,6 +79,7 @@ impl RuleId {
         match self {
             Self::CommentGreedyWrap
             | Self::ErrorsDoc
+            | Self::ErrorsDocOpaque
             | Self::SymbolOrder
             | Self::TraitParamsDoc
             | Self::TupleReturnsDoc
@@ -88,10 +94,30 @@ impl RuleId {
         match self {
             Self::CommentGreedyWrap => TestCodeMode::Unsupported,
             Self::ErrorsDoc
+            | Self::ErrorsDocOpaque
             | Self::SymbolOrder
             | Self::TraitParamsDoc
             | Self::TupleReturnsDoc
             | Self::TypeParamsDoc => TestCodeMode::CheckedByDefault,
+        }
+    }
+
+    /// A rule confirmed per statement is silenced only by an `allow` that covers one statement: an
+    /// own-line `allow` above it, or a trailing `allow` on the line of the finding. Every broader
+    /// form, and a set prefix, is an invalid suppression for it.
+    ///
+    /// # Returns
+    ///
+    /// Whether the rule's findings are confirmed one statement at a time.
+    pub const fn is_confirmed_per_statement(self) -> bool {
+        match self {
+            Self::ErrorsDocOpaque => true,
+            Self::CommentGreedyWrap
+            | Self::ErrorsDoc
+            | Self::SymbolOrder
+            | Self::TraitParamsDoc
+            | Self::TupleReturnsDoc
+            | Self::TypeParamsDoc => false,
         }
     }
 }
@@ -321,6 +347,7 @@ impl std::error::Error for InvalidRuleSelector {}
 pub enum Rule {
     CommentGreedyWrap(greedy_wrap::Checker),
     ErrorsDoc(errors_doc::Checker),
+    ErrorsDocOpaque(errors_doc_opaque::Checker),
     SymbolOrder(symbol_order::Checker),
     TraitParamsDoc(trait_params_doc::Checker),
     TupleReturnsDoc(tuple_returns_doc::Checker),
@@ -340,6 +367,9 @@ impl Rule {
                 Self::CommentGreedyWrap(greedy_wrap::Checker::new(check_config.width))
             }
             RuleId::ErrorsDoc => Self::ErrorsDoc(errors_doc::Checker::new(skip_tests)),
+            RuleId::ErrorsDocOpaque => {
+                Self::ErrorsDocOpaque(errors_doc_opaque::Checker::new(skip_tests))
+            }
             RuleId::SymbolOrder => Self::SymbolOrder(symbol_order::Checker::new(skip_tests)),
             RuleId::TraitParamsDoc => {
                 Self::TraitParamsDoc(trait_params_doc::Checker::new(skip_tests))
@@ -360,6 +390,7 @@ impl Rule {
         match self {
             Self::CommentGreedyWrap(checker) => checker.check(context),
             Self::ErrorsDoc(checker) => checker.check(context),
+            Self::ErrorsDocOpaque(checker) => checker.check(context),
             Self::SymbolOrder(checker) => checker.check(context),
             Self::TraitParamsDoc(checker) => checker.check(context),
             Self::TupleReturnsDoc(checker) => checker.check(context),
@@ -395,6 +426,7 @@ mod tests {
             Ok(vec![
                 RuleId::CommentGreedyWrap,
                 RuleId::ErrorsDoc,
+                RuleId::ErrorsDocOpaque,
                 RuleId::TraitParamsDoc,
                 RuleId::TupleReturnsDoc,
                 RuleId::TypeParamsDoc,
@@ -448,7 +480,7 @@ mod tests {
             "org",
             "ERRORS-DOC",
             "errors_doc",
-            "DOC005",
+            "DOC099",
             "DOC02",
         ] {
             assert_eq!(
@@ -476,8 +508,9 @@ mod tests {
         assert_eq!(
             unknown("lnt001"),
             "unknown rule `lnt001`; expected a rule name or code, one of comment-greedy-wrap \
-             (DOC001), errors-doc (DOC002), symbol-order (ORG001), trait-params-doc (DOC004), \
-             tuple-returns-doc (DOC006), type-params-doc (DOC003), or a set, one of DOC, ORG"
+             (DOC001), errors-doc (DOC002), errors-doc-opaque (DOC005), symbol-order (ORG001), \
+             trait-params-doc (DOC004), tuple-returns-doc (DOC006), type-params-doc (DOC003), or \
+             a set, one of DOC, ORG"
         );
     }
 }
