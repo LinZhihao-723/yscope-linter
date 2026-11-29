@@ -72,6 +72,23 @@ pub fn render_or_last_method(expr: &syn::Expr) -> Option<String> {
     Some(format!("{head}{ELISION}{kept_end}"))
 }
 
+/// # Returns
+///
+/// The segments of `path` joined with `::`, without their generic arguments.
+pub fn path_text(path: &syn::Path) -> String {
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_token_stream().to_string())
+        .collect();
+    let leading = if path.leading_colon.is_some() {
+        "::"
+    } else {
+        ""
+    };
+    format!("{leading}{}", segments.join("::"))
+}
+
 /// The longest rendering that [`render`] returns, in characters.
 const MAX_LEN: usize = 60;
 
@@ -129,23 +146,6 @@ fn render_unbounded(expr: &syn::Expr) -> Option<String> {
         _ => return None,
     };
     Some(text)
-}
-
-/// # Returns
-///
-/// The segments of `path` joined with `::`, without their generic arguments.
-fn path_text(path: &syn::Path) -> String {
-    let segments: Vec<String> = path
-        .segments
-        .iter()
-        .map(|segment| segment.ident.to_token_stream().to_string())
-        .collect();
-    let leading = if path.leading_colon.is_some() {
-        "::"
-    } else {
-        ""
-    };
-    format!("{leading}{}", segments.join("::"))
 }
 
 /// # Returns

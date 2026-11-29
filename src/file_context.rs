@@ -229,10 +229,10 @@ impl<'source> FileContext<'source> {
                     rule_set.contains(rejection.rule_id)
                         && !skipped_test_lines
                             .get(&rejection.rule_id)
-                            .is_some_and(|lines| {
-                                lines
+                            .is_some_and(|test_items| {
+                                test_items
                                     .iter()
-                                    .any(|span| span.contains(rejection.position().line))
+                                    .any(|test_item| test_item.covers(rejection))
                             })
                 })
                 .map(StatementRuleRejection::into_diagnostic),
@@ -278,7 +278,7 @@ impl<'source> FileContext<'source> {
         &self,
         rule_set: &RuleSet,
         test_skipping_rules: &RuleSet,
-    ) -> HashMap<RuleId, Vec<LineSpan>> {
+    ) -> HashMap<RuleId, Vec<SkippedTestItem>> {
         RuleId::ALL
             .into_iter()
             .filter(|rule_id| {
@@ -290,18 +290,22 @@ impl<'source> FileContext<'source> {
             .collect()
     }
 
-    /// Finds the lines of the test code that `rule_id` skips: every line if the file is an
-    /// out-of-line test module, as [`Self::is_test_module`] decides, and otherwise the lines of
-    /// each test item that [`test_code::test_item_lines`] finds, with the own-line `//` comments
-    /// directly above it, such as an `allow` in its header.
+    /// Finds the test code that `rule_id` skips: every line if the file is an out-of-line test
+    /// module, as [`Self::is_test_module`] decides, and otherwise each test item that
+    /// [`test_code::test_item_lines`] finds, with the own-line `//` comments directly above it,
+    /// such as an `allow` in its header.
     ///
     /// # Returns
     ///
-    /// The lines, or none if the file fails to lex or to parse.
-    fn skipped_test_lines(&self, rule_id: RuleId) -> Vec<LineSpan> {
+    /// The test items, or none if the file fails to lex or to parse.
+    fn skipped_test_lines(&self, rule_id: RuleId) -> Vec<SkippedTestItem> {
         let source_lines: Vec<&str> = self.source_text.lines().collect();
         if self.is_test_module(rule_id) {
             return LineSpan::new(1, source_lines.len().max(1))
+                .map(|lines| SkippedTestItem {
+                    lines,
+                    first_comment_line: lines.first(),
+                })
                 .into_iter()
                 .collect();
         }
@@ -310,17 +314,20 @@ impl<'source> FileContext<'source> {
         };
         test_code::test_item_lines(syntax_tree)
             .into_iter()
-            .filter_map(|item_lines| {
-                let item_span = item_lines.span;
-                let mut first = item_span.first();
-                while first > 1
+            .map(|item_lines| {
+                let lines = item_lines.span;
+                let mut first_comment_line = lines.first();
+                while first_comment_line > 1
                     && source_lines
-                        .get(first - 2)
+                        .get(first_comment_line - 2)
                         .is_some_and(|line| line.trim_start().starts_with("//"))
                 {
-                    first -= 1;
+                    first_comment_line -= 1;
                 }
-                LineSpan::new(first, item_span.last())
+                SkippedTestItem {
+                    lines,
+                    first_comment_line,
+                }
             })
             .collect()
     }
@@ -406,6 +413,28 @@ impl<'source> FileContext<'source> {
             Some(Err(parse_error)) => Err(format!("syn failed to parse the file ({parse_error})")),
             None => Err("the file failed to lex".to_owned()),
         }
+    }
+}
+
+/// A test item that a rule skips.
+struct SkippedTestItem {
+    lines: LineSpan,
+
+    /// The first line of the own-line `//` comments directly above the item, or the item's first
+    /// line if there are none.
+    first_comment_line: usize,
+}
+
+impl SkippedTestItem {
+    /// # Returns
+    ///
+    /// Whether `rejection` is in the item, or, for an `allow` or `allow-item`, in the comments
+    /// directly above it.
+    fn covers(&self, rejection: &StatementRuleRejection) -> bool {
+        let line = rejection.position().line;
+        self.lines.contains(line)
+            || (rejection.is_item_scoped()
+                && (self.first_comment_line..self.lines.first()).contains(&line))
     }
 }
 

@@ -1090,6 +1090,43 @@ fn errors_doc_opaque_rejects_broad_suppressions() {
 }
 
 #[test]
+fn broad_forms_naming_errors_doc_opaque_above_test_items_are_rejected_with_skip_tests() {
+    let directory = test_directory(
+        "broad_forms_naming_errors_doc_opaque_above_test_items_are_rejected_with_skip_tests",
+    );
+    write_file(
+        &directory,
+        "d.rs",
+        concat!(
+            "// yscope-linter: allow-file(DOC005): generated\n",
+            "#[cfg(test)]\n",
+            "mod tests {}\n",
+            "// yscope-linter: allow-start(DOC005): generated\n",
+            "#[test]\n",
+            "fn checks() {}\n",
+            "// yscope-linter: allow-end(DOC005)\n",
+        ),
+    );
+    for args in [&["d.rs"][..], &["--skip-tests", "d.rs"]] {
+        let rejection_positions: Vec<String> = stdout_lines(&run(&directory, args, ""))
+            .iter()
+            .filter(|line| line.contains("LNT002"))
+            .map(|line| {
+                line.split(": ")
+                    .next()
+                    .expect("a diagnostic has a position")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            rejection_positions,
+            ["d.rs:1:1", "d.rs:4:1", "d.rs:7:1"],
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn errors_doc_opaque_selection_and_test_skipping() {
     let directory = test_directory("errors_doc_opaque_selection_and_test_skipping");
     write_file(&directory, "a.rs", OPAQUE_SITES);

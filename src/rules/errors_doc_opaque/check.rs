@@ -309,7 +309,7 @@ mod tests {
             checked(&subject(&bullets, body)),
             [
                 "12:25: a `?` in the unparsed arguments of `async_stream::try_stream!` forwards \
-                 an error whose source the rule can't name, in a `stream!` or `try_stream!` body, \
+                 an error whose source can't be traced, in a `stream!` or `try_stream!` body, \
                  which `errors-doc` can't attribute; confirm that its errors are documented where \
                  they go with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its \
                  statement, or name its source, such as with `.map_err(..)`"

@@ -361,8 +361,9 @@ pub struct ParsedComments {
     /// since a deprecated rule never reports a finding.
     pub deprecated_rules: Vec<Diagnostic>,
 
-    /// An `invalid-suppression` diagnostic for each rule confirmed per statement that a form can't
-    /// name, which the suppression then leaves out.
+    /// The rejection of each rule confirmed per statement that a form can't name, which the
+    /// suppression then leaves out. [`crate::file_context::FileContext::finish`] reports the ones
+    /// its run checks as `invalid-suppression` diagnostics.
     pub statement_rule_rejections: Vec<StatementRuleRejection>,
 }
 
@@ -403,6 +404,24 @@ impl StatementRuleRejection {
     /// The `invalid-suppression` diagnostic that reports the suppression for the rule.
     pub fn into_diagnostic(self) -> Diagnostic {
         self.invalid.into_diagnostic(self.position)
+    }
+
+    /// # Returns
+    ///
+    /// Whether the suppression is an `allow` or an `allow-item`, which covers at most one item.
+    pub const fn is_item_scoped(&self) -> bool {
+        matches!(
+            self.invalid,
+            InvalidSuppression::StatementRuleInHeader { .. }
+                | InvalidSuppression::StatementRuleNamedBySet {
+                    kind: SuppressionKind::Allow | SuppressionKind::AllowItem,
+                    ..
+                }
+                | InvalidSuppression::StatementRuleInBroadForm {
+                    kind: SuppressionKind::Allow | SuppressionKind::AllowItem,
+                    ..
+                }
+        )
     }
 
     /// # Returns

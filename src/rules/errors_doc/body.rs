@@ -31,13 +31,20 @@ pub struct BodyFacts {
     /// The errors the body must document, in source order.
     pub obligations: Vec<Obligation>,
 
-    /// Whether an error leaves the fn from a source the scan can't name, such as a `?` on a
-    /// variable.
+    /// Whether an error from a source the scan can't name, such as a `?` on a variable, leaves the
+    /// fn outside the scopes that [`BodyScanner::relaxation_nesting`] counts, which relaxes the
+    /// reverse checks.
     pub has_opaque_source: bool,
 
-    /// Whether an error leaves the fn through a mapper, constructor or conversion the scan can't
-    /// resolve.
+    /// Whether an error that a mapper, constructor or conversion the scan can't resolve builds
+    /// leaves the fn outside the scopes that [`BodyScanner::relaxation_nesting`] counts, which
+    /// relaxes the reverse checks.
     pub has_opaque_error: bool,
+
+    /// Whether an error built in place as a literal or a message, such as `Err("closed")`, which
+    /// has no error to document, leaves the fn outside the scopes that
+    /// [`BodyScanner::relaxation_nesting`] counts.
+    pub has_literal_error: bool,
 
     /// The error sites whose source the scan can't name, such as a `?` on a variable, at every
     /// depth of the body, in source order with one site per position.
@@ -58,9 +65,13 @@ pub struct BodyFacts {
 impl BodyFacts {
     /// # Returns
     ///
-    /// Whether no error leaves the fn: the body has no obligation and no opaque source or error.
+    /// Whether the body has no error source: no obligation, no opaque source or error that relaxes
+    /// the reverse checks, and no literal error.
     pub const fn is_infallible(&self) -> bool {
-        self.obligations.is_empty() && !self.has_opaque_source && !self.has_opaque_error
+        self.obligations.is_empty()
+            && !self.has_opaque_source
+            && !self.has_opaque_error
+            && !self.has_literal_error
     }
 }
 
@@ -273,6 +284,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         in_place_return_site: None,
         opaque_sites: BTreeMap::new(),
         try_operand_texts: HashMap::new(),
+        in_place_try_exit_origins: HashMap::new(),
         facts: BodyFacts::default(),
     };
     if let Some(block) = fn_item.block {
@@ -289,7 +301,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
 }
 
 /// The origin that messages give a value whose source the scan can't trace.
-const UNTRACED_ORIGIN: &str = "an error whose source the rule can't name";
+const UNTRACED_ORIGIN: &str = "an error whose source can't be traced";
 
 /// The errors an error expression can evaluate to.
 #[derive(Debug, Clone, Default)]
@@ -301,6 +313,10 @@ struct ErrorSet {
 
     /// Whether some branch is a value the scan can't name as an error, such as a variable.
     has_value: bool,
+
+    /// Whether some branch is a literal or a message built in place, which has no error to
+    /// document.
+    has_literal: bool,
 
     /// The input indices of a resolved helper's parameters that some branch passes on unchanged,
     /// such as the `error` of a helper that returns `error` when it can't classify it.
@@ -316,6 +332,7 @@ impl ErrorSet {
             errors: Vec::new(),
             has_unknown: true,
             has_value: false,
+            has_literal: false,
             passed_params: Vec::new(),
         }
     }
@@ -328,6 +345,20 @@ impl ErrorSet {
             errors: Vec::new(),
             has_unknown: false,
             has_value: true,
+            has_literal: false,
+            passed_params: Vec::new(),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The set of a literal or a message built in place.
+    const fn literal() -> Self {
+        Self {
+            errors: Vec::new(),
+            has_unknown: false,
+            has_value: false,
+            has_literal: true,
             passed_params: Vec::new(),
         }
     }
@@ -340,12 +371,13 @@ impl ErrorSet {
             errors: vec![error],
             has_unknown: false,
             has_value: false,
+            has_literal: false,
             passed_params: Vec::new(),
         }
     }
 
-    /// Adds the errors and passed parameters of `other` that aren't in `self` yet, and its unknown
-    /// and value branches.
+    /// Adds the errors and passed parameters of `other` that aren't in `self` yet, and its unknown,
+    /// value and literal branches.
     fn union(&mut self, other: Self) {
         for error in other.errors {
             if !self.errors.contains(&error) {
@@ -357,6 +389,7 @@ impl ErrorSet {
         }
         self.has_unknown |= other.has_unknown;
         self.has_value |= other.has_value;
+        self.has_literal |= other.has_literal;
     }
 
     /// Adds a branch that passes on the parameter at `param_index`.
@@ -588,6 +621,10 @@ struct BodyScanner<'context, 'ast> {
     /// the `?`.
     try_operand_texts: HashMap<Position, String>,
 
+    /// The origins of the `let` bindings of in-place scopes, such as "`r`, bound from an awaited
+    /// async block", by the position of the `?` where the binding's value leaves its scope.
+    in_place_try_exit_origins: HashMap<Position, String>,
+
     facts: BodyFacts,
 }
 
@@ -738,7 +775,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// `is_error_shaped` is as for [`Self::record_opaque`].
     fn record_opaque_value(&mut self, expr: &syn::Expr, site: Site, is_error_shaped: bool) {
         let position = site.position_or(span::start_position(expr.span()));
-        let description = self.describe(expr, site, &self.origin_of(expr));
+        let description = self.describe(expr, site, &self.site_origin(expr));
         self.record_opaque(position, site, is_error_shaped, description);
     }
 
@@ -746,8 +783,19 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// The description of `expr`, whose value leaves its scope at `site` and comes from `origin`:
     /// "`operand?` forwards <origin>" at a `?`, where `operand` is the `?`'s operand as written, or
-    /// `expr` if it can't be rendered, and "`expr` returns <origin>" otherwise.
+    /// `expr` if it can't be rendered, and "`expr` returns <origin>" otherwise. At the `?` of the
+    /// `let` binding of an in-place scope, the origin is the binding's, "whose value is <origin>".
     fn describe(&self, expr: &syn::Expr, site: Site, origin: &str) -> String {
+        let origin = match site {
+            Site::Try { question_position } => self
+                .in_place_try_exit_origins
+                .get(&question_position)
+                .map_or_else(
+                    || origin.to_owned(),
+                    |binding_origin| format!("{binding_origin}, whose value is {origin}"),
+                ),
+            Site::Tail => origin.to_owned(),
+        };
         let text = match site {
             Site::Try { question_position } => self
                 .try_operand_texts
@@ -770,6 +818,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   into the fn's own error type first, as [`Self::convert`] describes.
     /// * An unknown branch is an opaque error.
     /// * A value branch, such as a variable, is an opaque source.
+    /// * A literal branch is a literal error.
     ///
     /// # Returns
     ///
@@ -787,16 +836,42 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if error_set.has_value {
             self.record_opaque_source();
         }
+        if error_set.has_literal && self.relaxation_nesting == 0 {
+            self.facts.has_literal_error = true;
+        }
         for error in self.convert(error_set.errors, converts) {
             self.record(ObligationKind::Direct { error }, position);
         }
         error_set.has_unknown || error_set.has_value
     }
 
+    /// Traces where the value of `expr` comes from, for a message that names the value inside
+    /// another origin, such as "an item of <origin>", as [`Self::origin`] does. A name that the
+    /// scan can't trace is the name itself.
+    ///
+    /// # Returns
+    ///
+    /// The origin.
+    fn origin_of(&self, expr: &syn::Expr) -> String {
+        self.origin(expr, false)
+    }
+
+    /// Traces where the value of `expr`, which is an error site's value, comes from, as
+    /// [`Self::origin`] does. A name that the scan can't trace is [`UNTRACED_ORIGIN`].
+    ///
+    /// # Returns
+    ///
+    /// The origin.
+    fn site_origin(&self, expr: &syn::Expr) -> String {
+        self.origin(expr, true)
+    }
+
     /// Traces where the value of `expr` comes from, for messages, after peeling `.await`,
     /// parentheses, conversions, error adaptors and `.clone()`:
     ///
-    /// * A name gives the origin that its binding records, or names it as a parameter.
+    /// * A name gives the origin that its binding records, or names it as a parameter. Otherwise,
+    ///   it is [`UNTRACED_ORIGIN`] if `is_site_value` is set, since a message would only repeat the
+    ///   name of the site, and the name itself if not.
     /// * A field is "the field `a.b`".
     /// * A call whose callee can't be named is "the result of an unnamed callee".
     /// * Anything else is "the value of" its rendering.
@@ -804,7 +879,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// # Returns
     ///
     /// The origin, or [`UNTRACED_ORIGIN`] if `expr` can't be rendered.
-    fn origin_of(&self, expr: &syn::Expr) -> String {
+    fn origin(&self, expr: &syn::Expr, is_site_value: bool) -> String {
         let mut expr = peel_error_adaptors(expr);
         loop {
             expr = match expr {
@@ -825,6 +900,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 self.value_origins.get(&name).cloned().unwrap_or_else(|| {
                     if self.fn_item.param_names.contains(&name) {
                         format!("the parameter `{name}`")
+                    } else if is_site_value {
+                        UNTRACED_ORIGIN.to_owned()
                     } else {
                         format!("`{name}`")
                     }
@@ -960,7 +1037,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             syn::Expr::Block(expr_block) => self.classify_block_value(&expr_block.block, site),
             syn::Expr::Unsafe(expr_unsafe) => self.classify_block_value(&expr_unsafe.block, site),
             syn::Expr::If(expr_if) => {
-                let bound_names = if_let_bound_names(expr_if);
+                let bound_names = self.if_let_bound_names(expr_if);
                 let err_bindings = self.if_let_err_bindings(expr_if);
                 self.with_bound_names(bound_names, |body_scanner| {
                     body_scanner.with_err_bindings(err_bindings, |body_scanner| {
@@ -1021,7 +1098,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     fn classify_match_value(&mut self, expr_match: &syn::ExprMatch, site: Site) {
         let scrutinee_callee = self.scrutinee_callee(&expr_match.expr);
         for arm in &expr_match.arms {
-            let bound_names = pattern_bound_names(&arm.pat, &expr_match.expr);
+            let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
             let err_bindings = self
                 .err_binding_callee(&arm.pat, &expr_match.expr)
                 .into_iter()
@@ -1213,7 +1290,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let Some(macro_body) = macro_body else {
             if let Site::Try { question_position } = site {
                 self.record_opaque_source();
-                let name = macro_name(mac);
+                let name = expr_text::path_text(&mac.path);
                 self.record_opaque(
                     question_position,
                     site,
@@ -1374,7 +1451,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 let origin = method_call
                     .args
                     .first()
-                    .map_or_else(|| UNTRACED_ORIGIN.to_owned(), |arg| self.origin_of(arg));
+                    .map_or_else(|| UNTRACED_ORIGIN.to_owned(), |arg| self.site_origin(arg));
                 self.record_opaque(
                     site.position_or(span::start_position(operand.span())),
                     site,
@@ -1388,7 +1465,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             Some(syn::Expr::Closure(closure))
                 if is_literal_or_message(peel_block_tail(&closure.body)) =>
             {
-                ErrorSet::default()
+                ErrorSet::literal()
             }
             Some(arg) => match self.classify_mapper(arg) {
                 Mapper::Errors { errors } => ErrorSet {
@@ -1410,11 +1487,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
             _ => false,
         };
         if self.record_error_set(error_set, method_position, site.is_try()) && !is_attributed {
+            let builder = match method_call.args.first().map(peel_parens) {
+                Some(syn::Expr::Closure(_)) => "its closure".to_owned(),
+                Some(arg) => expr_text::render(arg)
+                    .map_or_else(|| "its argument".to_owned(), |text| format!("`{text}`")),
+                None => "its argument".to_owned(),
+            };
             self.record_opaque(
                 site.position_or(span::start_position(operand.span())),
                 site,
                 true,
-                self.describe(operand, site, "an error that its closure builds"),
+                self.describe(operand, site, &format!("an error that {builder} builds")),
             );
         }
     }
@@ -2047,7 +2130,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A literal or a message built in place, as [`is_literal_or_message`] decides, has no error
     ///   to document.
     /// * Blocks, `if` and `match` are the union of their tail expressions.
-    /// * `x.clone()` is classified through `x`.
+    /// * `x.clone()` is classified through `x` if all of `x`'s branches are errors, and is unknown
+    ///   otherwise.
     /// * Any other method call, such as `self.classify(error)`, or a call to something other than a
     ///   path, is unknown.
     /// * Anything else, such as a variable, is a value.
@@ -2057,7 +2141,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// The errors `expr` can evaluate to.
     fn classify_error(&self, expr: &syn::Expr, allow_helpers: bool) -> ErrorSet {
         if is_literal_or_message(expr) {
-            return ErrorSet::default();
+            return ErrorSet::literal();
         }
         match peel_conversions(expr) {
             syn::Expr::Path(expr_path) => match self.symbol(&expr_path.path) {
@@ -2092,7 +2176,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
             syn::Expr::MethodCall(method_call)
                 if method_call.method == "clone" && method_call.args.is_empty() =>
             {
-                self.classify_error(&method_call.receiver, allow_helpers)
+                let error_set = self.classify_error(&method_call.receiver, allow_helpers);
+                if error_set.has_unknown || error_set.has_value || error_set.errors.is_empty() {
+                    ErrorSet::unknown()
+                } else {
+                    error_set
+                }
             }
             syn::Expr::MethodCall(_) => ErrorSet::unknown(),
             syn::Expr::Struct(expr_struct) => {
@@ -2394,7 +2483,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if is_unattributed {
             let shown = expr_text::render(arg)
                 .map_or_else(|| "`Err(..)`".to_owned(), |text| format!("`Err({text})`"));
-            let description = format!("{shown} returns {}", self.origin_of(arg));
+            let description = format!("{shown} returns {}", self.site_origin(arg));
             self.record_opaque(position, site, true, description);
         }
     }
@@ -2451,8 +2540,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 self.record_forward(callee, self.return_site());
             } else {
                 self.record_opaque_source();
-                let origin =
-                    argument.map_or_else(|| UNTRACED_ORIGIN.to_owned(), |arg| self.origin_of(arg));
+                let origin = argument
+                    .map_or_else(|| UNTRACED_ORIGIN.to_owned(), |arg| self.site_origin(arg));
                 let helper = expr_text::render(helper_call)
                     .map_or_else(|| "a helper".to_owned(), |text| format!("`{text}`"));
                 self.record_opaque(
@@ -2542,9 +2631,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Finds the expression whose `Result` the scrutinee `scrutinee` of a `match`, `if let` or
-    /// `let`-`else` holds: `scrutinee` itself if it is a call, or else a variable bound to a call,
-    /// after peeling references, conversions and `.clone()`, such as `r` in `match &r` after
-    /// `let r = load();`.
+    /// `let`-`else` holds, after peeling references: a call, such as `load()` in `match &load()`,
+    /// or else a variable bound to a call, after peeling `.clone()` too, such as `r` in `match &r`
+    /// after `let r = load();`.
     ///
     /// # Type Parameters
     ///
@@ -2554,10 +2643,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// The expression, or [`None`] if `scrutinee` is neither.
     fn forwarding_scrutinee<'expr>(&self, scrutinee: &'expr syn::Expr) -> Option<&'expr syn::Expr> {
-        if is_call(scrutinee) {
-            return Some(scrutinee);
+        let referenced = peel_references(scrutinee);
+        if is_call(referenced) {
+            return Some(referenced);
         }
-        let peeled = peel_clones(peel_references(scrutinee));
+        let peeled = peel_clones(referenced);
         let syn::Expr::Path(expr_path) = peeled else {
             return None;
         };
@@ -2649,6 +2739,49 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 None => self.err_binding_callees.remove(&binding),
             };
         }
+    }
+
+    /// # Returns
+    ///
+    /// The names that `pat` binds, each bound to a value of a pattern of `scrutinee`. A scrutinee
+    /// that is a name gives the origin of the name's value, and the names are untraced if that has
+    /// none and `pat` binds the name again.
+    fn pattern_bound_names(&self, pat: &syn::Pat, scrutinee: &syn::Expr) -> Vec<BoundName> {
+        let names = pattern_idents(pat);
+        let origin = match peel_references(scrutinee) {
+            syn::Expr::Path(expr_path) if let Some(ident) = expr_path.path.get_ident() => {
+                let name = ident.to_string();
+                match self.site_origin(peel_references(scrutinee)) {
+                    origin if origin != UNTRACED_ORIGIN => {
+                        format!("a value bound by a pattern of {origin}")
+                    }
+                    _ if names.contains(&name) => UNTRACED_ORIGIN.to_owned(),
+                    _ => format!("a value bound by a pattern of `{name}`"),
+                }
+            }
+            _ => expr_text::render(scrutinee).map_or_else(
+                || "a value bound by a pattern".to_owned(),
+                |text| format!("a value bound by a pattern of `{text}`"),
+            ),
+        };
+        names
+            .into_iter()
+            .map(|name| BoundName {
+                name,
+                origin: origin.clone(),
+            })
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The names that the patterns of `expr_if`'s `let` expressions bind, as
+    /// [`Self::pattern_bound_names`] finds them.
+    fn if_let_bound_names(&self, expr_if: &syn::ExprIf) -> Vec<BoundName> {
+        let_chain(&expr_if.cond)
+            .into_iter()
+            .flat_map(|expr_let| self.pattern_bound_names(&expr_let.pat, &expr_let.expr))
+            .collect()
     }
 
     /// Runs `visit` with the earlier bindings of the names of `bound_names` hidden and each name
@@ -2905,21 +3038,26 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Finds where the value of the binding `name` leaves its scope in `stmts`, the statements
     /// after the binding: at the first `name?`, or at the scope's return site for a `return name`
-    /// or a tail `name`, each under error adaptors, outside nested scopes.
+    /// or a tail `name`, each under error adaptors, outside nested scopes. The rendering of the
+    /// operand of a `?` found is recorded in [`Self::try_operand_texts`].
     ///
     /// # Returns
     ///
     /// The site, or [`None`] if the value doesn't leave the scope.
-    fn binding_exit_site(&self, name: &str, stmts: &[syn::Stmt]) -> Option<Site> {
+    fn binding_exit_site(&mut self, name: &str, stmts: &[syn::Stmt]) -> Option<Site> {
         let mut exit_finder = BindingExitFinder {
             name,
             question_position: None,
+            question_operand_text: None,
             is_returned: false,
         };
         for stmt in stmts {
             exit_finder.visit_stmt(stmt);
         }
         if let Some(question_position) = exit_finder.question_position {
+            if let Some(text) = exit_finder.question_operand_text {
+                self.try_operand_texts.insert(question_position, text);
+            }
             return Some(Site::Try { question_position });
         }
         let is_tail = matches!(
@@ -2956,13 +3094,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.nested_scopes.pop();
         self.in_place_return_site = outer_return_site;
     }
-}
 
-impl<'node> Visit<'node> for BodyScanner<'_, '_> {
-    /// Visits the statements, after finding the site where the value of each `let` binding of an
-    /// in-place scope, such as `let x = async { .. }.await;`, leaves the block.
-    fn visit_block(&mut self, block: &'node syn::Block) {
-        for (index, stmt) in block.stmts.iter().enumerate() {
+    /// Visits a sequence of statements, after finding the site where the value of each `let`
+    /// binding of an in-place scope, such as `let x = async { .. }.await;`, leaves the sequence.
+    fn visit_stmts(&mut self, stmts: &[syn::Stmt]) {
+        for (index, stmt) in stmts.iter().enumerate() {
             if let syn::Stmt::Local(local) = stmt
                 && let syn::Pat::Ident(pat_ident) = peel_pat_type(&local.pat)
                 && let Some(local_init) = &local.init
@@ -2970,14 +3106,27 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
                 && is_in_place_scope(&local_init.expr)
                 && let Some(site) = self.binding_exit_site(
                     &pat_ident.ident.to_string(),
-                    block.stmts.get(index + 1..).unwrap_or_default(),
+                    stmts.get(index + 1..).unwrap_or_default(),
                 )
             {
+                if let Site::Try { question_position } = site {
+                    self.in_place_try_exit_origins.insert(
+                        question_position,
+                        bound_from(&pat_ident.ident.to_string(), &local_init.expr),
+                    );
+                }
                 self.in_place_let_sites
                     .insert(span::start_position(local.let_token.span), site);
             }
             self.visit_stmt(stmt);
         }
+    }
+}
+
+impl<'node> Visit<'node> for BodyScanner<'_, '_> {
+    /// Visits the statements, as [`Self::visit_stmts`] describes.
+    fn visit_block(&mut self, block: &'node syn::Block) {
+        self.visit_stmts(&block.stmts);
     }
 
     /// Visits a closure as a nested scope, whose value records nested callees only. Its parameters
@@ -3126,18 +3275,22 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             }
             return;
         }
-        for name in pattern_idents(&local.pat) {
-            let origin = local.init.as_ref().map_or_else(
-                || format!("`{name}`"),
-                |local_init| {
-                    expr_text::render(&local_init.expr).map_or_else(
-                        || "a value bound by a pattern".to_owned(),
-                        |text| format!("a value bound by a pattern of `{text}`"),
-                    )
-                },
-            );
-            self.take_bindings(&name);
-            self.value_origins.insert(name, origin);
+        let bound_names = local.init.as_ref().map_or_else(
+            || {
+                pattern_idents(&local.pat)
+                    .into_iter()
+                    .map(|name| BoundName {
+                        name,
+                        origin: UNTRACED_ORIGIN.to_owned(),
+                    })
+                    .collect()
+            },
+            |local_init| self.pattern_bound_names(&local.pat, &local_init.expr),
+        );
+        for bound_name in bound_names {
+            self.take_bindings(&bound_name.name);
+            self.value_origins
+                .insert(bound_name.name, bound_name.origin);
         }
         if let Some(local_init) = &local.init
             && local_init.diverge.is_some()
@@ -3187,7 +3340,9 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
 
     fn visit_expr_try(&mut self, expr_try: &'node syn::ExprTry) {
         let question_position = span::start_position(expr_try.question_token.span);
-        if let Some(text) = expr_text::render_or_last_method(&expr_try.expr) {
+        if let Some(text) = expr_text::render_or_last_method(&expr_try.expr)
+            .or_else(|| elided_scope_text(&expr_try.expr))
+        {
             self.try_operand_texts.insert(question_position, text);
         }
         self.classify_fallible(&expr_try.expr, Site::Try { question_position });
@@ -3209,7 +3364,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         }
         self.visit_expr(&expr_match.expr);
         for arm in &expr_match.arms {
-            let bound_names = pattern_bound_names(&arm.pat, &expr_match.expr);
+            let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
             let err_bindings = self
                 .err_binding_callee(&arm.pat, &expr_match.expr)
                 .into_iter()
@@ -3230,7 +3385,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             self.visit_attribute(attr);
         }
         self.visit_expr(&expr_if.cond);
-        let bound_names = if_let_bound_names(expr_if);
+        let bound_names = self.if_let_bound_names(expr_if);
         let err_bindings = self.if_let_err_bindings(expr_if);
         self.with_bound_names(bound_names, |body_scanner| {
             body_scanner.with_err_bindings(err_bindings, |body_scanner| {
@@ -3316,7 +3471,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             if macros::has_try_operator(&mac.tokens) {
                 self.record_opaque_source();
             }
-            let name = macro_name(mac);
+            let name = expr_text::path_text(&mac.path);
             let record_unparsed_sites = |body_scanner: &mut Self| {
                 for question_position in macros::try_operator_positions(&mac.tokens) {
                     let site = Site::Try { question_position };
@@ -3337,9 +3492,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             for expr in macro_body.exprs.iter().chain(&macro_body.arm_bodies) {
                 body_scanner.visit_expr(expr);
             }
-            for stmt in &macro_body.stmts {
-                body_scanner.visit_stmt(stmt);
-            }
+            body_scanner.visit_stmts(&macro_body.stmts);
         };
         if macro_kind == MacroKind::Generator {
             self.with_nested_scope(NestedScopeKind::Generator, false, visit_body);
@@ -3376,6 +3529,9 @@ struct BindingExitFinder<'name> {
     /// The position of the first `?` on the binding, under error adaptors.
     question_position: Option<Position>,
 
+    /// The rendering of the operand of that `?`, as written.
+    question_operand_text: Option<String>,
+
     /// Whether a `return` returns the binding, under error adaptors.
     is_returned: bool,
 }
@@ -3394,6 +3550,7 @@ impl<'node> Visit<'node> for BindingExitFinder<'_> {
             && is_ident_path(peel_error_adaptors(&expr_try.expr), self.name)
         {
             self.question_position = Some(span::start_position(expr_try.question_token.span));
+            self.question_operand_text = expr_text::render_or_last_method(&expr_try.expr);
         }
         syn::visit::visit_expr_try(self, expr_try);
     }
@@ -3815,34 +3972,6 @@ fn closure_bound_names(closure: &syn::ExprClosure, param_origin: Option<&str>) -
 
 /// # Returns
 ///
-/// The names that `pat` binds, each bound to a value of a pattern of `scrutinee`.
-fn pattern_bound_names(pat: &syn::Pat, scrutinee: &syn::Expr) -> Vec<BoundName> {
-    let origin = expr_text::render(scrutinee).map_or_else(
-        || "a value bound by a pattern".to_owned(),
-        |text| format!("a value bound by a pattern of `{text}`"),
-    );
-    pattern_idents(pat)
-        .into_iter()
-        .map(|name| BoundName {
-            name,
-            origin: origin.clone(),
-        })
-        .collect()
-}
-
-/// # Returns
-///
-/// The names that the patterns of `expr_if`'s `let` expressions bind, as [`pattern_bound_names`]
-/// finds them.
-fn if_let_bound_names(expr_if: &syn::ExprIf) -> Vec<BoundName> {
-    let_chain(&expr_if.cond)
-        .into_iter()
-        .flat_map(|expr_let| pattern_bound_names(&expr_let.pat, &expr_let.expr))
-        .collect()
-}
-
-/// # Returns
-///
 /// The names that `pat` binds, in order, including inside tuple, struct, slice, reference, `|` and
 /// guarded patterns. A unit variant or a constant, such as `None`, may be among them.
 fn pattern_idents(pat: &syn::Pat) -> Vec<String> {
@@ -3896,7 +4025,8 @@ fn collect_pattern_idents(pat: &syn::Pat, idents: &mut Vec<String>) {
 /// # Returns
 ///
 /// The origin of a value that `name` is bound to with `let name = init;`, such as "`cursor`, bound
-/// from `store.open()`", without the trailing `?` and `.await` of `init`.
+/// from `store.open()`", without the trailing `?` and `.await` of `init`. An `init` that can't be
+/// rendered is named by its kind, such as "`r`, bound from an `if`".
 fn bound_from(name: &str, init: &syn::Expr) -> String {
     let mut init = peel_parens(init);
     let mut is_awaited = false;
@@ -3914,10 +4044,35 @@ fn bound_from(name: &str, init: &syn::Expr) -> String {
         let awaited = if is_awaited { "awaited " } else { "" };
         return format!("`{name}`, bound from an {awaited}async block");
     }
-    expr_text::render(init).map_or_else(
-        || format!("`{name}`"),
-        |text| format!("`{name}`, bound from `{text}`"),
-    )
+    if let Some(text) = expr_text::render(init) {
+        return format!("`{name}`, bound from `{text}`");
+    }
+    let source = match init {
+        syn::Expr::Call(call) if in_place_closure(call).is_some() => "a closure called in place",
+        syn::Expr::Block(_) | syn::Expr::Unsafe(_) => "a block",
+        syn::Expr::If(_) => "an `if`",
+        syn::Expr::Match(_) => "a `match`",
+        syn::Expr::Closure(_) => "a closure",
+        _ => return format!("`{name}`, whose source can't be traced"),
+    };
+    format!("`{name}`, bound from {source}")
+}
+
+/// # Returns
+///
+/// `expr` with the contents of its scopes elided, such as `{ .. }` or `async { .. }.await`, or
+/// [`None`] if `expr` isn't a block, an `if`, a `match` or an async block, or such a scope awaited.
+fn elided_scope_text(expr: &syn::Expr) -> Option<String> {
+    let text = match peel_parens(expr) {
+        syn::Expr::Block(_) => "{ .. }".to_owned(),
+        syn::Expr::Unsafe(_) => "unsafe { .. }".to_owned(),
+        syn::Expr::If(_) => "if .. { .. }".to_owned(),
+        syn::Expr::Match(_) => "match .. { .. }".to_owned(),
+        syn::Expr::Async(_) => "async { .. }".to_owned(),
+        syn::Expr::Await(expr_await) => format!("{}.await", elided_scope_text(&expr_await.base)?),
+        _ => return None,
+    };
+    Some(text)
 }
 
 /// # Returns
@@ -4074,18 +4229,6 @@ fn err_position(call: &syn::ExprCall) -> Option<Position> {
             .map(|segment| span::start_position(segment.ident.span())),
         _ => None,
     }
-}
-
-/// # Returns
-///
-/// The path of `mac`, such as `tracing::info`.
-fn macro_name(mac: &syn::Macro) -> String {
-    mac.path
-        .segments
-        .iter()
-        .map(|segment| segment.ident.to_string())
-        .collect::<Vec<_>>()
-        .join("::")
 }
 
 /// # Returns
@@ -5636,7 +5779,7 @@ mod tests {
     }
 
     #[test]
-    fn newly_recorded_sites_set_no_relaxation_flag() {
+    fn returned_deref_index_and_try_sites_set_no_relaxation_flag() {
         for (body, expected, obligations) in [
             ("*rows", "2:1", vec![]),
             ("rows[0]", "2:1", vec![]),
@@ -5795,6 +5938,8 @@ mod tests {
             "match load() { Err(e) => Err(e).with_context(|| \"x\"), Ok(v) => Ok(v) }",
             "match load() { Err(e @ Error::A(_)) => return Err(e), _ => {} }\nOk(())",
             "if let Err(e) = load() { return Err(e).map_err(Into::into); }\nOk(())",
+            "if let Err(e) = &load() { return Err(e.clone()); }\nOk(())",
+            "match &load() { Err(e) => return Err(e.clone()), _ => {} }\nOk(())",
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), ["forward load"], "`{body}`");
@@ -5978,6 +6123,24 @@ mod tests {
     }
 
     #[test]
+    fn in_place_let_bindings_in_generator_bodies_are_scanned_once() {
+        let body = [
+            "Ok(async_stream::try_stream! {",
+            "    let named = async { load().await }.await;",
+            "    named?;",
+            "    let awaited = async { pending?; Ok::<_, Error>(1) }.await;",
+            "    awaited?;",
+            "    let called = (|| { pending?; Ok::<_, Error>(1) })();",
+            "    called?;",
+            "    yield 1;",
+            "})",
+        ]
+        .join("\n");
+        let facts = facts_of(&subject(&body));
+        assert_eq!(sites(&facts), ["5:34 Generator", "7:31 Generator"]);
+    }
+
+    #[test]
     fn in_place_closures_and_awaited_async_blocks_are_scanned_once_at_the_fn_depth() {
         for (body, expected) in [
             (
@@ -5986,11 +6149,11 @@ mod tests {
             ),
             (
                 "(|| { value?; Ok(()) })()?;\nOk(())",
-                "`value?` forwards `value`",
+                "`value?` forwards an error whose source can't be traced",
             ),
             (
                 "async { value?; Ok(()) }.await?;\nOk(())",
-                "`value?` forwards `value`",
+                "`value?` forwards an error whose source can't be traced",
             ),
         ] {
             let facts = facts_of(&subject(body));
@@ -6107,11 +6270,26 @@ mod tests {
                 "let f = |v: R| { v?; Ok(()) };\nOk(())",
                 "`v?` forwards `v`, a parameter of a closure",
             ),
-            ("Err(e.into())", "`Err(e.into())` returns `e`"),
+            (
+                "Err(e.into())",
+                "`Err(e.into())` returns an error whose source can't be traced",
+            ),
+            (
+                "if let Some(e) = e { return Err(e); }\nOk(())",
+                "`Err(e)` returns an error whose source can't be traced",
+            ),
+            (
+                "let r = if c { a } else { b };\nr?;\nOk(())",
+                "`r?` forwards `r`, bound from an `if`",
+            ),
+            (
+                "x.ok_or_else(mk)?;\nOk(())",
+                "`x.ok_or_else(..)?` forwards an error that `mk` builds",
+            ),
             (
                 "sqlx::query!(SELECT x FROM t WHERE id = load()?);\nOk(())",
                 "a `?` in the unparsed arguments of `sqlx::query!` forwards an error whose source \
-                 the rule can't name",
+                 can't be traced",
             ),
         ] {
             assert_eq!(descriptions_of(&subject(body)), [expected], "`{body}`");
@@ -6120,6 +6298,21 @@ mod tests {
         assert_eq!(
             descriptions_of(source_text),
             ["`res?` forwards the parameter `res`"]
+        );
+        let source_text = "async fn subject(x: R) -> Result<(), Error> {\n    let r = async { x \
+                           }.await;\n    r.map_err(Into::into)?;\n    Ok(())\n}";
+        assert_eq!(
+            descriptions_of(source_text),
+            [
+                "`r.map_err(..)?` forwards `r`, bound from an awaited async block, whose value is \
+                 the parameter `x`"
+            ]
+        );
+        let source_text =
+            "fn subject(x: R) -> Result<(), Error> {\n    match &x { e => e?, };\n    Ok(())\n}";
+        assert_eq!(
+            descriptions_of(source_text),
+            ["`e?` forwards a value bound by a pattern of the parameter `x`"]
         );
         let source_text =
             "fn subject(cached: &R) -> Result<(), Error> {\n    cached.clone()?;\n    Ok(())\n}";

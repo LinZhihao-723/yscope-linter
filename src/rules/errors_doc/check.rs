@@ -2104,6 +2104,21 @@ mod tests {
                  forwards"
             ]
         );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if a."],
+                "    Err(self.err.clone())"
+            )),
+            Vec::<String>::new()
+        );
+        let cloned_field_into = format!(
+            "{}fn other() {{\n    helper();\n}}\n",
+            subject(
+                &["Forwards [`helper`]'s return values on failure."],
+                "    Err(self.err.clone().into())"
+            )
+        );
+        assert_eq!(checked(&cloned_field_into), Vec::<String>::new());
     }
 
     #[test]
@@ -2137,7 +2152,7 @@ mod tests {
     }
 
     #[test]
-    fn newly_named_idioms_change_errors_doc_findings() {
+    fn forwarding_idioms_and_literal_errors_affect_reverse_checks() {
         let stale_helper =
             "7:1: \"Forwards [`helper`]\" names a function whose errors `subject` never forwards";
         assert_eq!(
@@ -2168,14 +2183,31 @@ mod tests {
                  instead, or remove the bullet"
             ]
         );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if a."],
+                "    Err(\"boom\".to_owned())"
+            )),
+            [
+                "7:1: [`Error::A`] is documented, but `subject` never returns it directly; if a \
+                 callee returns it, write \"* Forwards [`callee`]'s return values on failure.\" \
+                 instead, or remove the bullet"
+            ]
+        );
         let bullet_less = "/// Does things.\n///\n/// # Errors\n///\n/// Fails with a unit error \
                            if `a` is set.\nfn subject() -> Result<(), ()> {\n    if a {\n        \
                            return Err(());\n    }\n    Ok(())\n}\n";
-        assert_eq!(all_findings(bullet_less), Vec::<String>::new());
+        assert_eq!(
+            all_findings(bullet_less),
+            [
+                "5:1: start the `# Errors` section with \"Returns an error if:\" followed by one \
+                 bullet per error"
+            ]
+        );
     }
 
     #[test]
-    fn pattern_bindings_no_longer_stand_for_an_outer_call() {
+    fn for_loop_bindings_hide_an_outer_call_binding() {
         assert_eq!(
             checked(&subject(
                 &[],
