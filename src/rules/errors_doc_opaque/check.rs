@@ -99,16 +99,6 @@ mod tests {
     use crate::config::Width;
     use crate::syntax::test_code::TestModuleCache;
 
-    const ISSUE_EXAMPLE_BODY: &str = concat!(
-        "    let cursor = store.open()?;\n",
-        "    let pending = store.pending;\n",
-        "    pending?;\n",
-        "    Ok(cursor.map(|res| {\n",
-        "        let doc = res?;\n",
-        "        Ok(doc.message)\n",
-        "    }))\n",
-    );
-
     /// Checks `source_text` as a file that no other file declares, with a checker that skips test
     /// code if `skip_tests` is set.
     ///
@@ -198,6 +188,15 @@ mod tests {
 
     #[test]
     fn issue_example_reports_its_two_sites() {
+        const ISSUE_EXAMPLE_BODY: &str = concat!(
+            "    let cursor = store.open()?;\n",
+            "    let pending = store.pending;\n",
+            "    pending?;\n",
+            "    Ok(cursor.map(|res| {\n",
+            "        let doc = res?;\n",
+            "        Ok(doc.message)\n",
+            "    }))\n",
+        );
         let source_text = subject(
             &["Forwards [`Store::open`]'s return values on failure."],
             ISSUE_EXAMPLE_BODY,

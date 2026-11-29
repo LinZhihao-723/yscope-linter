@@ -2486,7 +2486,8 @@ mod tests {
     ///
     /// # Panics
     ///
-    /// Panics if `source_text` doesn't parse.
+    /// Panics if `source_text` doesn't parse, or if a rejection is for a rule other than
+    /// `errors-doc-opaque`.
     fn statement_rejections(source_text: &str) -> (ParsedComments, Vec<(usize, String)>) {
         let lexed = lexer::lex(source_text);
         let mut parsed = parse(lexed.comment_lines, lexed.header_end, Width::DEFAULT);

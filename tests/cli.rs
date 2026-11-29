@@ -57,6 +57,28 @@ fn run(directory: &Path, args: &[&str], stdin: &str) -> Output {
     support::run_command(command, directory, stdin)
 }
 
+/// Runs the binary in `directory` with `args`.
+///
+/// # Returns
+///
+/// The positions of the `invalid-suppression` findings, each as `file:line:column`.
+///
+/// # Panics
+///
+/// Panics if a finding has no position.
+fn invalid_suppression_positions(directory: &Path, args: &[&str]) -> Vec<String> {
+    stdout_lines(&run(directory, args, ""))
+        .iter()
+        .filter(|line| line.contains("LNT002"))
+        .map(|line| {
+            line.split(": ")
+                .next()
+                .expect("a diagnostic has a position")
+                .to_owned()
+        })
+        .collect()
+}
+
 #[test]
 fn clean_directory_exits_zero_with_empty_stdout() {
     let directory = test_directory("clean_directory_exits_zero_with_empty_stdout");
@@ -1108,18 +1130,8 @@ fn broad_forms_naming_errors_doc_opaque_above_test_items_are_rejected_with_skip_
         ),
     );
     for args in [&["d.rs"][..], &["--skip-tests", "d.rs"]] {
-        let rejection_positions: Vec<String> = stdout_lines(&run(&directory, args, ""))
-            .iter()
-            .filter(|line| line.contains("LNT002"))
-            .map(|line| {
-                line.split(": ")
-                    .next()
-                    .expect("a diagnostic has a position")
-                    .to_owned()
-            })
-            .collect();
         assert_eq!(
-            rejection_positions,
+            invalid_suppression_positions(&directory, args),
             ["d.rs:1:1", "d.rs:4:1", "d.rs:7:1"],
             "{args:?}"
         );
@@ -1168,7 +1180,12 @@ fn errors_doc_opaque_selection_and_test_skipping() {
         stdout_lines(&run(&directory, &["--skip-tests=errors-doc", "b.rs"], "")),
         [site]
     );
+}
 
+#[test]
+fn errors_doc_opaque_rejections_in_test_code_are_skipped_with_skip_tests() {
+    let directory =
+        test_directory("errors_doc_opaque_rejections_in_test_code_are_skipped_with_skip_tests");
     write_file(
         &directory,
         "c.rs",
@@ -1188,34 +1205,56 @@ fn errors_doc_opaque_selection_and_test_skipping() {
             "    // yscope-linter: allow-item(DOC005): generated\n",
             "    fn nested() {}\n",
             "}\n",
+            "#[cfg(test)]\n",
+            "impl S {\n",
+            "    // yscope-linter: allow-item(DOC005): generated\n",
+            "    fn f() {}\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "trait T {\n",
+            "    // yscope-linter: allow-item(DOC005): generated\n",
+            "    fn f() {}\n",
+            "}\n",
+            "impl S {\n",
+            "    #[test]\n",
+            "    fn t() {\n",
+            "        // yscope-linter: allow-item(DOC005): generated\n",
+            "        fn nested() {}\n",
+            "    }\n",
+            "}\n",
+            "trait U {\n",
+            "    #[test]\n",
+            "    fn t() {\n",
+            "        // yscope-linter: allow-item(DOC005): generated\n",
+            "        fn nested() {}\n",
+            "    }\n",
+            "}\n",
         ),
     );
-    let rejection_positions = |args: &[&str]| -> Vec<String> {
-        stdout_lines(&run(&directory, args, ""))
-            .iter()
-            .filter(|line| line.contains("LNT002"))
-            .map(|line| {
-                line.split(": ")
-                    .next()
-                    .expect("a diagnostic has a position")
-                    .to_owned()
-            })
-            .collect()
-    };
+    let all_rejections = [
+        "c.rs:4:9",
+        "c.rs:6:9",
+        "c.rs:9:1",
+        "c.rs:13:5",
+        "c.rs:18:5",
+        "c.rs:23:5",
+        "c.rs:29:9",
+        "c.rs:36:9",
+    ];
     assert_eq!(
-        rejection_positions(&["c.rs"]),
-        ["c.rs:4:9", "c.rs:6:9", "c.rs:9:1", "c.rs:13:5"]
+        invalid_suppression_positions(&directory, &["c.rs"]),
+        all_rejections
     );
     for flag in ["--skip-tests=DOC005", "--skip-tests"] {
         assert_eq!(
-            rejection_positions(&[flag, "c.rs"]),
+            invalid_suppression_positions(&directory, &[flag, "c.rs"]),
             ["c.rs:13:5"],
             "{flag}"
         );
     }
     assert_eq!(
-        rejection_positions(&["--skip-tests=errors-doc", "c.rs"]),
-        ["c.rs:4:9", "c.rs:6:9", "c.rs:9:1", "c.rs:13:5"]
+        invalid_suppression_positions(&directory, &["--skip-tests=errors-doc", "c.rs"]),
+        all_rejections
     );
 
     write_file(&directory, "src/lib.rs", "#[cfg(test)]\nmod tests;\n");
@@ -1224,9 +1263,12 @@ fn errors_doc_opaque_selection_and_test_skipping() {
         "src/tests.rs",
         "// yscope-linter: allow-file(DOC005): generated\nfn f() {}\n",
     );
-    assert_eq!(rejection_positions(&["src/tests.rs"]), ["src/tests.rs:1:1"]);
     assert_eq!(
-        rejection_positions(&["--skip-tests=DOC005", "src/tests.rs"]),
+        invalid_suppression_positions(&directory, &["src/tests.rs"]),
+        ["src/tests.rs:1:1"]
+    );
+    assert_eq!(
+        invalid_suppression_positions(&directory, &["--skip-tests=DOC005", "src/tests.rs"]),
         Vec::<String>::new()
     );
 }
