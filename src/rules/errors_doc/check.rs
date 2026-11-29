@@ -2217,4 +2217,70 @@ mod tests {
             Vec::<String>::new()
         );
     }
+
+    #[test]
+    fn err_bindings_passed_on_in_nested_branches_forward_the_matched_call() {
+        for (arm, position) in [
+            (
+                "Err(e) => {\n            if eof {\n                return Err(e);\n            \
+                 }\n            Ok(())\n        }",
+                "8:11",
+            ),
+            ("Err(e) => if eof { Err(e) } else { Ok(()) },", "8:11"),
+            (
+                "Err(e) => match e.hint {\n            Some(_) => Ok(()),\n            None => \
+                 Err(e),\n        },",
+                "8:11",
+            ),
+            (
+                "Err(e) => {\n            if eof {\n                Err(e)?;\n            \
+                 }\n            Ok(())\n        }",
+                "12:23",
+            ),
+        ] {
+            let body =
+                format!("    match parse() {{\n        Ok(p) => Ok(p),\n        {arm}\n    }}");
+            assert_eq!(
+                checked(&subject(&[], &body)),
+                [format!(
+                    "{position}: `subject` forwards errors from `parse`, but `# Errors` does not \
+                     list it; add \"* Forwards [`parse`]'s return values on failure.\""
+                )],
+                "`{arm}`"
+            );
+            assert_eq!(
+                checked(&subject(
+                    &["Forwards [`parse`]'s return values on failure."],
+                    &body
+                )),
+                Vec::<String>::new(),
+                "`{arm}`"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_helpers_building_ok_or_errors_need_a_bullet_for_their_error_type() {
+        for body in [
+            "    let v = x.ok_or_else(|| errors::transport(\"closed\"))?;\n    Ok(())",
+            "    let v = x.ok_or_else(|| {\n        log();\n        \
+             errors::transport(\"closed\")\n    })?;\n    Ok(())",
+            "    let v = x.ok_or(errors::transport(\"closed\"))?;\n    Ok(())",
+        ] {
+            assert_eq!(
+                checked(&subject(&[], body)),
+                [
+                    "8:15: `subject` returns the [`Error`] that `errors::transport` builds, but \
+                     `# Errors` has no bullet for it; add a bullet for the variant \
+                     `errors::transport` builds, or \"* [`Error`] if ...\""
+                ],
+                "`{body}`"
+            );
+            assert_eq!(
+                checked(&subject(&["[`Error`] if the channel is closed."], body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
 }
