@@ -248,6 +248,14 @@ mod tests {
             "        /// Loads.\n",
             "        fn load(&self, key: u8);\n",
             "    }\n",
+            "    /// Splits.\n",
+            "    ///\n",
+            "    /// # Returns\n",
+            "    ///\n",
+            "    /// The parts.\n",
+            "    fn split() -> (u8, u8) {\n",
+            "        (0, 0)\n",
+            "    }\n",
             "}\n",
         );
         let diagnostics = |test_skipping_rules: &[RuleId]| {
@@ -263,6 +271,7 @@ mod tests {
             RuleId::ErrorsDoc,
             RuleId::SymbolOrder,
             RuleId::TraitParamsDoc,
+            RuleId::TupleReturnsDoc,
             RuleId::TypeParamsDoc,
         ];
         for rule_id in syntax_tree_rules {

@@ -1959,7 +1959,7 @@ as `On success, a tuple containing:` drifted across CLP.
 Checked items, from `doc_items::collect`: documented fns of every kind, with
 `DocItemKind::signature` giving their signature (free fns, nested ones too, inherent methods, trait
 impl methods and trait method declarations), whose docstring has a section that
-`section::find(doc_lines, "Returns")` selects. Test code is skipped with `--skip-tests`, as for the
+`section::find(doc_lines, "Returns")` selects. Test code is skipped if the rule skips it, as for the
 other docstring rules.
 
 `TupleReturn::of(&sig.output)` classifies the return type as written:
@@ -2091,8 +2091,8 @@ A statement unit is extended in `FileContext::finish` too, after the `allow-item
 * When the file failed to lex or parse, every unit stays one line, with no diagnostic.
 
 Since `covers` checks the fn header of a diagnostic against a `Unit`'s lines, an extended unit also
-covers every finding whose rule records a header (`errors-doc`, `symbol-order`, `type-params-doc`
-and `trait-params-doc`) of an item nested in the statement.
+covers every finding whose rule records a header (`errors-doc`, `symbol-order`, `type-params-doc`,
+`trait-params-doc` and `tuple-returns-doc`) of an item nested in the statement.
 
 `Suppressions::apply` drops every diagnostic that some suppression covers, marking each covering
 suppression as used. Then it adds an `unused-suppression` for every unused suppression whose rules
