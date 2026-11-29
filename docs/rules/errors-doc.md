@@ -1436,8 +1436,7 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   `let result = load(); std::thread::scope(|_| { result?; let result = store(); result })` at the
   fn's tail, `result?` is taken as a forward of `store`, and `load` isn't required. The other way
   around, after `let r = load(); { let r = self.res; .. }`, a later `r?` is an opaque site instead
-  of a forward of `load`. A `let` in an inner block that shadows a callable parameter, such as
-  `let fut = 1;`, makes a later `fut.await?` an opaque site too. Rename the inner binding. A
+  of a forward of `load`. Rename the inner binding. A
   pattern binding, such as the `r` of `for r in rx` or of a `match` arm, hides an outer binding of
   the same name only inside the loop or the arm.
 * When the rule skips test code, out-of-line `#[cfg(test)]` modules declared with `#[path]`, or

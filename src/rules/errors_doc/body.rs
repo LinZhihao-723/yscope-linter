@@ -3463,9 +3463,23 @@ impl<'ast> BodyScanner<'_, 'ast> {
 }
 
 impl<'node> Visit<'node> for BodyScanner<'_, '_> {
-    /// Visits the statements, as [`Self::visit_stmts`] describes.
+    /// Visits the statements, as [`Self::visit_stmts`] describes. The origins of the names that the
+    /// block's own `let` statements bind end with the block, so that a later message names the
+    /// outer binding's origin.
     fn visit_block(&mut self, block: &'node syn::Block) {
+        let mut outer_origins: Vec<(String, Option<String>)> = Vec::new();
+        for stmt in &block.stmts {
+            if let syn::Stmt::Local(local) = stmt {
+                for name in pattern_idents(&local.pat) {
+                    let origin = self.value_origins.get(&name).cloned();
+                    outer_origins.push((name, origin));
+                }
+            }
+        }
         self.visit_stmts(&block.stmts);
+        for (name, origin) in outer_origins.into_iter().rev() {
+            restore_binding(&mut self.value_origins, &name, origin);
+        }
     }
 
     /// Visits a closure as a nested scope, whose value records nested callees only. Its parameters
@@ -6364,6 +6378,21 @@ mod tests {
         assert!(facts_of(&subject("send().map_err(to_status)?;\nOk(())")).has_opaque_error);
         let source_text = "fn subject(fut: impl Future<Output = Result<(), Error>>) -> Result<(), \
                            Error> {\n    fut.await?;\n    Ok(())\n}";
+        assert_eq!(obligations_of(source_text), ["forward fut"]);
+        assert_eq!(sites_of(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn origins_of_block_lets_end_with_their_block() {
+        assert_eq!(
+            descriptions_of(&subject(
+                "let date = self.date;\nif c {\nlet date = load()?;\n} else {\ndate?;\n}\nOk(())"
+            )),
+            ["`date?` forwards `date`, bound from `self.date`"]
+        );
+        let source_text = "fn subject(fut: impl Future<Output = Result<(), Error>>) -> Result<(), \
+                           Error> {\n    if c {\n        let fut = 1;\n    }\n    fut.await?;\n    \
+                           Ok(())\n}";
         assert_eq!(obligations_of(source_text), ["forward fut"]);
         assert_eq!(sites_of(source_text), Vec::<String>::new());
     }

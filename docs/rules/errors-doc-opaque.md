@@ -311,11 +311,10 @@ confirmed sites in a subsection of `# Errors`, and removing those relaxations, c
 * Name bindings are flat per fn, not scoped to blocks or closures: a `let` inside a nested block or
   a closure replaces the outer binding of the same name for the rest of the fn. So in
   `let r = load(); items.iter().map(|x| { let r = x.res.clone(); r }); r?`, the last `r?` is an
-  opaque site instead of a forward of `load`. A `let` in an inner block that shadows a callable
-  parameter, such as `let fut = 1;`, makes a later `fut.await?` on the parameter an opaque site too.
-  A shadowed name may also get the origin of another binding in a message: in
-  `let date = load(); if c { let date = other()?; .. } else { date?; .. }`, the message of `date?`
-  says that `date` is bound from `other()`. Rename the inner binding.
+  opaque site instead of a forward of `load`. Rename the inner binding. Only the origins that
+  messages name end with their block: in
+  `let date = load(); if c { let date = other()?; .. } else { date?; .. }`, `date?` is an opaque
+  site, and its message says that `date` is bound from `load()`.
 * A `let` closure that the fn calls, such as `let attempt = |x| { load(x)?; .. }; attempt(1)?`,
   keeps its sites in a closure until
   [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22) checks its body at

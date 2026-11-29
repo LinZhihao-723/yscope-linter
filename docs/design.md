@@ -1766,7 +1766,10 @@ assignment to a local binding, such as `event = parse();` after `let mut event =
 its origin with `UNTRACED_ORIGIN`. Origins are for messages, with one other use: a name in
 `value_origins` is a local binding, so it shadows a callable parameter of that name
 (`callable_param_callee`) and a parameter's error-building method (`is_error_building_method_call`).
-The map is flat per fn, so a `let` in a block that has ended still shadows the parameter. A site at
+Unlike the other binding maps, `visit_block` restores the origins of the names that a block's own
+`let` statements bind when the block ends, so a later message, or a callable parameter after the
+block, sees the outer binding. A block whose value is classified after its visit binds its `let`s
+again with `bind_block_lets`. A site at
 a `?` is shown as the `?`'s operand as written, which `visit_expr_try` renders into
 `try_operand_texts` by the `?`'s position, so `r.map(..)?` isn't shown as the `r?` it is classified
 as. An operand that is a block, an `if`, a `match` or an async block is shown with its contents
@@ -2584,8 +2587,8 @@ Errors the scan can't attribute:
   (`let result = load(); std::thread::scope(|_| { result?; let result = store(); result })`), the
   second visit resolves the earlier use to the shadowing binding, so `load` isn't required. The
   other way around, `let r = load(); { let r = x.res; .. } r?` makes the last `r?` an opaque site
-  instead of a forward of `load`, and a `let` in an inner block that shadows a callable parameter
-  makes a later `fut.await?` an opaque site. Saving and restoring the binding maps around
+  instead of a forward of `load`; only its origin in messages is the outer binding's, since
+  `visit_block` scopes origins. Saving and restoring the binding maps around
   closures and blocks would fix it, but a block's tail is often classified after the block is
   visited, such as a tail `if` branch, a closure's value through `closure_result`, or a closure
   binding's `value_errors`, which would then need the block's bindings kept by position.
