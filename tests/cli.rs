@@ -250,6 +250,14 @@ fn syntax_tree_rules_skip_out_of_line_test_modules_only_if_tests_are_skipped() {
             "    fn load(&self, key: u8);\n",
             "}\n",
             "fn a() {}\n",
+            "/// Pairs.\n",
+            "///\n",
+            "/// # Returns\n",
+            "///\n",
+            "/// The pair.\n",
+            "fn pair() -> (u8, u8) {\n",
+            "    (0, 0)\n",
+            "}\n",
             "pub fn b() {}\n",
         ),
     );
@@ -265,7 +273,9 @@ fn syntax_tree_rules_skip_out_of_line_test_modules_only_if_tests_are_skipped() {
              but no `# Type Parameters` section; add one with a bullet for each of `T`",
             "src/tests.rs:4:5: DOC004 trait-params-doc: trait method `load` has parameters but no \
              `# Parameters` section; add one with a bullet for each of `key`",
-            "src/tests.rs:8:1: ORG001 symbol-order: pub fn `b` should come after pub trait \
+            "src/tests.rs:12:1: DOC006 tuple-returns-doc: `pair` returns a tuple; start `# \
+             Returns` with \"A tuple containing:\"",
+            "src/tests.rs:16:1: ORG001 symbol-order: pub fn `b` should come after pub trait \
              `Store`: pub items come before private items",
         ]
     );

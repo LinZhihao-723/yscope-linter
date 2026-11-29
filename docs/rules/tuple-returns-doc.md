@@ -180,8 +180,8 @@ The section follows the y-scope Rust style guide:
   blank line between the intro and the list is optional. Numbered items, such as `1.`, count as
   bullets too.
 * A bullet may continue on the next lines, have later paragraphs indented under it, and have nested
-  bullets. Nested bullets never count as elements. A nested tuple element needs one top-level bullet,
-  which may list the inner elements as nested bullets.
+  bullets. Nested bullets never count as elements. A nested tuple element needs one top-level
+  bullet, which may list the inner elements as nested bullets.
 * Text may follow the list in a later paragraph, and so may other lists, fenced code blocks and
   deeper headers such as `## Errors`. Only the list right after the intro is counted.
 * A non-prose block between the intro and the list, such as a fenced code block, is ignored: the
