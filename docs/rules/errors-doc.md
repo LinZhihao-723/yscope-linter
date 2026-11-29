@@ -157,7 +157,7 @@ code, and a `parse-error` at its first line says why. Each of these diagnostics 
 file, and names every enabled rule it affects:
 
 ```text
-src/store/tests.rs:1:1: LNT001 parse-error: can't tell whether this file is a `#[cfg(test)]` module: syn failed to parse `src/store/mod.rs` (cannot parse string into token stream); errors-doc, symbol-order, trait-params-doc, tuple-returns-doc, type-params-doc check it as non-test code
+src/store/tests.rs:1:1: LNT001 parse-error: can't tell whether this file is a `#[cfg(test)]` module: syn failed to parse `src/store/mod.rs` (cannot parse string into token stream); errors-doc, errors-doc-opaque, symbol-order, trait-params-doc, tuple-returns-doc, type-params-doc check it as non-test code
 ```
 
 ## The section format
@@ -410,6 +410,11 @@ These build a directly returned error:
   documents it.
 * The anyhow macros `bail!`, `ensure!`, and `anyhow!` or `format_err!` inside `Err(..)`. A bullet
   for `anyhow::Error` documents them.
+* A call of a closure bound with `let` whose value builds one of these, such as `internal(..)` after
+  `let internal = |reason| Err(Error::Internal { reason });`.
+
+A literal or a message built in place, such as `Err(())`, `Err(false)`, `.ok_or(())`,
+`.ok_or_else(|| 0)` or `Err(format!(..))`, builds no error to name, so it needs no bullet.
 
 ```rust
 /// Looks up a user.
@@ -560,7 +565,10 @@ example.rs:14:16: DOC002 errors-doc: `send` returns [`Error::Transport`] directl
 The fix here is a variant bullet, `` * [`Error::Transport`] if the channel is closed. ``.
 
 A helper that can't be resolved, such as one in another file, makes the error unknown, which relaxes
-the [reverse checks](#the-reverse-checks). The error still needs a bullet:
+the [reverse checks](#the-reverse-checks). So does a method of a variable bound to a call, of a
+parameter or of a field of `self` that isn't a conversion, an error adaptor or a value method, such
+as `Err(reader.corrupt(..))` or `.ok_or_else(|| reader.corrupt(..))`, which the rule treats as a
+helper too. The error still needs a bullet:
 
 * When the helper fns of the file agree on a return type, a bullet that names the type or one of its
   variants documents the error.
@@ -602,18 +610,46 @@ conversion. Each forwarded function needs a Forwards bullet.
 * A call in a return position: the tail expression, or `return call()`.
 * A binding of a call that is returned later: `let result = call(); result?`, or a tail `result`.
   `.map_err(..)`, `.context(..)`, `.with_context(..)` and the methods below that keep the receiver's
-  error are peeled first, so `let result = call().context(..); result?` forwards `call`.
+  error are peeled first, so `let result = call().context(..); result?` forwards `call`. A type
+  annotation, as in `let result: Result<u8, Error> = call();`, and an alias of such a binding, as in
+  `let other = result;`, bind the call too.
 * A call of a closure bound with `let`, which forwards the call in the closure's value, after the
   same peeling. So `let create = |d| create_dir_all(d).context(".."); create(a)?` forwards
   `create_dir_all`.
 * A `match` arm or an `if let` that passes the error on, as the `match` on `self.start(..)` below
-  does.
+  does, also when the `match` or the `if let` is on a binding of a call, such as `match &result`
+  after `let result = call();`. So do `Err(e @ Error::A(..))`, a guarded arm `Err(e) if c => ..`,
+  `Err(e.clone())`, `Err(e)?`, `Err(e.context(..))` and `Err(e).with_context(..)`, and
+  `Err(e).map_err(f)` maps the call's error as `.map_err(f)` on the call does. Any other method of
+  the error, such as `Err(e.in_archive(..))`, maps the call's error into something unknown, as an
+  unknown mapper does.
+* The error of a `let Err(e) = call() else { .. };`, and of a binding of a `match` that keeps the
+  error and diverges otherwise, such as
+  `let e = match call() { Ok(v) => return Ok(v), Err(e) => e };`, when `Err(e)` returns it later.
+* A binding of a `match` that keeps the call's `Result` and diverges otherwise, such as
+  `let r = match call() { Err(e @ Error::A) => return Err(e), r => r };`, which binds `call`.
+* A catch-all arm of a `match` on a call, or on a binding of one, that returns its binding in a
+  return position, such as
+  `match fs::remove_file(p) { Err(e) if e.kind() == NotFound => Ok(()), r => r }` at the fn's tail,
+  or `r => r?` anywhere.
+* `.clone()` of a call or of a binding of one: `let r = call(); r.clone()?`.
+* A method of `self` that the file defines, even when its name is a value method's, such as
+  `self.expect(b':')?`, and an awaited `.collect()`, such as `body.collect().await?`.
+* An in-place scope bound with `let` whose value is returned later, such as
+  `let result = async { plan().await?; Ok(()) }.await; result`, which forwards `plan`.
+* An awaited callable parameter, such as `fut.await?` with
+  `fut: impl Future<Output = Result<..>>`, which forwards `fut`.
 * `.map_err(Into::into)`, `.map_err(From::from)` and `.map_err(Type::from)`.
 * Methods that keep the receiver's error: `.map(..)`, `.inspect(..)` and `.inspect_err(..)`.
 * Collecting the results of a mapping: in `.map(parse).collect::<Result<_, _>>()?`, the error comes
   from `parse`.
-* `.and_then(f)`, which forwards both the receiver and `f`. `.or_else(f)` forwards only `f`.
-* The futures of `try_join!(..)?`, and the arms of a `select!` in a return position.
+* `.and_then(f)`, which forwards both the receiver and `f`. `.or_else(f)` forwards only `f`, but the
+  parameter of a closure `f` binds the receiver's error, like an `Err(e)` arm, so
+  `call().or_else(|e| if e.kind() == NotFound { Ok(()) } else { Err(e) })` forwards `call`. So does
+  the parameter of the first closure of `.map_or_else(..)`, as in
+  `call().map_or_else(|e| Err(e), |v| Ok(v + 1))`.
+* The futures of `try_join!(..)?`, and the arms of a `select!` in a return position. `try_join!`
+  awaits an async block among its futures in place, so the calls in it leave the fn.
 
 ```rust
 /// Runs the job.
@@ -766,6 +802,12 @@ documented by ``Forwards [`Client::start_job`]'s return values on failure.`` The
 peeled as in [What forwards](#what-forwards), so `call_with_retry(cfg, || start(r).context(".."))`
 is documented by a Forwards bullet for `start`.
 
+An async block that the fn awaits directly, such as `async { .. }.await?`, runs in place too: its
+`?` sites, `return`s and value are the fn's own, and its value leaves the fn where the `.await`
+does. So `async { load().await?; Ok(()) }.await?` forwards `load`. Its opaque sources relax only
+what the opaque source of its value relaxed before, as [Spawned tasks and other opaque
+sources](#spawned-tasks-and-other-opaque-sources) describes.
+
 A closure that runs in place is part of the fn when the call's value leaves the fn, in a return
 position. Its value is the call's value, so its `?` sites, `return`s, anyhow macros and value are
 checked as the fn's own. Its value and `return` values leave the fn where the call does, so a `?`
@@ -821,19 +863,34 @@ example.rs:23:23: DOC002 errors-doc: `run` forwards errors from `compress`, but 
 
 ### Spawned tasks and other opaque sources
 
-Some errors leave the fn from a source the rule can't name:
+Some errors leave the fn from a source the rule can't name. Each place where one does is an opaque
+site:
 
-* `?` on a variable or a field, such as `self.pending?`.
+* `?` on a variable or a field, such as `self.pending?`, or on an index or a dereference.
 * An awaited task handle, such as `handle.await?` after `let handle = tokio::spawn(..)`.
-* The outer `?` of `x??`, except for `timeout(..)`.
-* `?` on a macro call, such as `my_macro!(..)?`, other than `try_join!`.
-* A `?` inside a macro whose arguments the rule can't parse, such as `tracing::info!(id = ?id, ..)`.
+* The outer `?` of `x??`, except for `timeout(..)`, and a returned `x?`, such as a tail
+  `handle.await.map_err(Error::Join)?` or `return outer()?;`, whose value is the `Result` inside
+  `x`.
+* `?` on a macro call, such as `my_macro!(..)?`, other than `select!` and `try_join!`, and a future
+  of `try_join!` that isn't a call or an async block.
+* A `?` inside a macro whose arguments the rule can't parse, such as `sqlx::query!(.. load()?)`.
+* `Err(e)` of a value, such as `Err(error)` or `Err(error.into())`, and a call whose callee can't be
+  named, such as `(self.callback)(..)?`.
+* `.map_err(f)`, `.context(..)` or `.ok_or_else(f)` on a value, where the rule can't resolve what it
+  builds.
 
-These need no bullet. They also relax the reverse checks:
+These need no bullet. Each one is reported by [`errors-doc-opaque`](errors-doc-opaque.md), which a
+reviewer answers by confirming the site with a statement-level `allow` once its errors are
+documented, also in closures and async blocks. They also relax the reverse checks:
 
 * A Forwards bullet for a function that the body mentions is kept.
 * A variant bullet that names an error type rather than a variant, such as `tokio::task::JoinError`,
   is kept.
+
+These relaxations come from the sites that leave the fn as before: an opaque site in an async block
+that the fn awaits directly, or in an in-place scope bound with `let`, relaxes them only through a
+`?` on the block or a use of the binding, and only if the block or the scope has an opaque site of
+its own. A returned `x?` and a returned index or dereference relax nothing.
 
 ```rust
 /// Uploads the job in a task.
@@ -846,10 +903,16 @@ These need no bullet. They also relax the reverse checks:
 /// * Forwards [`upload`]'s return values on failure.
 fn run(&self, job: Job) -> Result<(), Error> {
     let handle = tokio::spawn(async move { upload(job).await });
+    // yscope-linter: allow(errors-doc-opaque): the join error and `upload`'s are documented
     handle.await??;
     Ok(())
 }
 ```
+
+A literal or a message built in place, such as `Err(())`, `Err(format!(..))` or
+`Err("closed".to_owned())`, is no opaque site: its source is the site itself, and there is no error
+to name. Neither is a `?` in a quasi-quoting macro such as `quote!`, whose `#f(input)?` is code that
+the macro builds.
 
 ### Pass-through helpers
 
@@ -1299,11 +1362,16 @@ example.rs:15:16: DOC002 errors-doc: `load` returns [`Error::Empty`] directly, b
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
 
-* Errors that flow through a variable, other than a binding of a call, are opaque. Nothing is
-  required for them. Examples:
-  * An `Err(..)` bound with `let` and returned later.
-  * A `break Err(..)` value of a loop.
+* Errors that flow through a variable, other than a binding of a call or of an error that a
+  constructor or a resolved helper builds, are opaque. The rule requires no bullet for them, and
+  [`errors-doc-opaque`](errors-doc-opaque.md) reports their sites for confirmation. Examples:
   * A variable reassigned after its `let`.
+  * A binding of a `select!` arm, such as the `result` of `result = self.scan() => result?`.
+  * A binding of an `if` or a `match` whose branches are different calls, such as
+    `let r = if c { a() } else { b() }; r`.
+  * A method of an error received as a value, such as `Err(error.in_archive(..))` after
+    `if let Some(error) = run.error.take()`.
+* A `break Err(..)` value of a loop is neither checked nor an opaque site.
 * Helpers and mappers in another file, or more than one level deep, can't be resolved.
 * A `From` conversion in another file isn't seen. Name the inner error in the head, as in
   [Conversions](#conversions).
@@ -1333,9 +1401,15 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
     `(|| ..)().context(..)?`. Only the call in the closure's value is required.
 * Any fn whose last segment is `scope` or `block_in_place` and whose only argument is a closure is
   treated as running it in place.
-* A `let` inside a closure replaces an outer binding of the same name for the rest of the fn. So in
+* Name bindings are flat per fn: a `let` inside a closure or a nested block replaces an outer
+  binding of the same name for the rest of the fn. So in
   `let result = load(); std::thread::scope(|_| { result?; let result = store(); result })` at the
-  fn's tail, `result?` is taken as a forward of `store`, and `load` isn't required.
+  fn's tail, `result?` is taken as a forward of `store`, and `load` isn't required. The other way
+  around, after `let r = load(); { let r = self.res; .. }`, a later `r?` is an opaque site instead
+  of a forward of `load`. A `let` in an inner block that shadows a callable parameter, such as
+  `let fut = 1;`, makes a later `fut.await?` an opaque site too. Rename the inner binding. A
+  pattern binding, such as the `r` of `for r in rx` or of a `match` arm, hides an outer binding of
+  the same name only inside the loop or the arm.
 * When the rule skips test code, out-of-line `#[cfg(test)]` modules declared with `#[path]`, or
   inside an inline module of the parent, are checked as non-test code.
 * A trait impl method's same-name call through `Self::`, its type or `self.` is matched to an
@@ -1357,9 +1431,13 @@ When the rule is wrong for a fn, suppress it with a reason, rather than bending 
 ///
 /// * Forwards the callback's return values on failure.
 fn run(&self) -> Result<(), Error> {
+    // yscope-linter: allow(errors-doc-opaque): the caller's callback documents its errors
     (self.callback)()
 }
 ```
+
+The `allow(errors-doc)` above the fn doesn't confirm the opaque site of `(self.callback)()`, which
+[`errors-doc-opaque`](errors-doc-opaque.md#confirming-a-site) confirms one statement at a time.
 
 An own-line `allow` above the fn's docstring, or anywhere from its first attribute or doc line
 through its `fn` line, covers every finding of the fn. An own-line `allow` above a statement in the

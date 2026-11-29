@@ -11,6 +11,8 @@
   nowhere else.
 * A `# Returns` section of a fn that returns a tuple introduces the tuple with a fixed sentence and
   lists one bullet per element.
+* Every error site whose source the `# Errors` check can't name, such as `res?` on a variable, is
+  confirmed by a reviewer with a suppression on its statement.
 
 It reads the source only, without building the crate, so it can lint a whole repository, the
 packages of a cargo workspace, or only the lines a pull request changes.
@@ -23,18 +25,61 @@ packages of a cargo workspace, or only the lines a pull request changes.
 | `DOC002` | [`errors-doc`](docs/rules/errors-doc.md) | The `# Errors` section of a fn's docstring documents every error the fn returns directly and every function whose errors it forwards, and nothing it doesn't. |
 | `DOC003` | [`type-params-doc`](docs/rules/type-params-doc.md) | A documented item with generic parameters has a `# Type Parameters` section with one bullet per type, lifetime and const parameter, and nothing else. |
 | `DOC004` | [`trait-params-doc`](docs/rules/trait-params-doc.md) | A documented trait method declaration has a `# Parameters` section with one bullet per parameter, and no other item has a `# Parameters` section. |
+| `DOC005` | [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md) | Every error site of a documented fn whose source `errors-doc` can't name, such as `res?` on a variable, is confirmed by a statement-level `allow` with a reason. |
 | `DOC006` | [`tuple-returns-doc`](docs/rules/tuple-returns-doc.md) | The `# Returns` section of a documented fn that returns a tuple, or a `Result` of one, starts with "A tuple containing:" or "A tuple on success, containing:" and lists one bullet per element. |
 | `ORG001` | [`symbol-order`](docs/rules/symbol-order.md) | The items of each module are grouped by visibility (`pub` first, private last), and within a group ordered consts, statics, types, then fns, with each type directly followed by its impl blocks. Inside an inherent impl, associated consts come before fns, and `pub` fns before private ones. |
 
 Each rule has a stable code: a set prefix, `DOC` for comments and docstrings or `ORG` for code
 organization, and a number. A code is never renumbered or reused, and a removed rule is deprecated
-instead. `DOC005` is reserved for `errors-doc-opaque`, the rule of
-[y-scope/yscope-linter#15](https://github.com/y-scope/yscope-linter/issues/15), which is in
-progress. See the [rule index](docs/rules/README.md) for the naming standard and the deprecation
+instead. See the [rule index](docs/rules/README.md) for the naming standard and the deprecation
 policy.
 
 A rule can be silenced for a line, a statement, a comment block, an item, a region or a file with a
-suppression comment that gives a reason. See [Suppression comments](docs/suppression.md).
+suppression comment that gives a reason. See [Suppression comments](docs/suppression.md). A site of
+`errors-doc-opaque` is confirmed only by an `allow` that covers its statement and names the rule by
+its name or code.
+
+> [!IMPORTANT]
+> `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
+> with it. A run that passed before may fail:
+>
+> * Each opaque site of a fn with a `# Errors` section, such as `res?` on a variable,
+>   `handle.await?`, `Err(e)` of a value or a returned `handle.await.map_err(Error::Join)?`, is a
+>   `DOC005` finding at every depth of the body, closures included, until a statement-level `allow`
+>   confirms it.
+> * Where `errors-doc-opaque` runs, outside test code that it skips, every other suppression form
+>   that names it is an `invalid-suppression`: an `allow` in a fn's header, `allow-item`,
+>   `allow-start`, `allow-end` and `allow-file`. A set prefix, such as `allow(DOC)` or
+>   `allow-file(DOC)`, no longer names it, is an `invalid-suppression` for it too, and still covers
+>   the set's other rules.
+> * `errors-doc` now names the source of forwarding shapes that it treated as opaque before, so a fn
+>   that forwards a call through one of them may get a new finding that asks for a Forwards or
+>   variant bullet: catch-all and guarded forwarding arms, such as `r => r` and
+>   `Err(e) if c => Err(e)`; `Err(e @ ..)`, `Err(e.clone())`, `Err(e)?`, `Err(e.context(..))` and
+>   `Err(e).with_context(..)` in a forwarding arm; a `let`-`else` on a call and a `let` of a `match`
+>   that keeps a call's error or `Result`; `let e = helper(..)`; the error parameter of
+>   `.or_else(|e| ..)` and `.map_or_else(|e| .., ..)`; a typed or aliased binding of a call and
+>   `.clone()` of one; `fut.await?` on a callable parameter; a method of `self` that the file
+>   defines, also with a value method's name; an awaited `.collect()`; async blocks awaited in place
+>   or passed to `try_join!`, and `let` bindings of in-place closures and awaited async blocks; the
+>   arm bodies of a `select!` that now parse; and a helper method on a variable, parameter or field
+>   of `self`, such as `Err(reader.corrupt(..))`.
+> * Where such a shape was a fn's only opaque site, the fn's bullets lose the relaxation that the
+>   opaque site gave them, so a Forwards or variant bullet that it kept may now be stale. So may a
+>   Forwards bullet beside a `#` interpolation in `quote!`, which is no longer an opaque site, and a
+>   variant bullet beside a literal or message error such as `Err(())` or `.ok_or_else(|| 0)`,
+>   which needs no bullet.
+> * A pattern binding, such as the `r` of `for r in rx`, hides an outer `let r = load();`, so a `?`
+>   on it is an opaque site instead of a forward of `load`.
+>
+> To migrate, confirm each site with `// yscope-linter: allow(errors-doc-opaque): <reason>` above
+> its statement or at the end of the line of the site, or name its source, such as with
+> `.map_err(Error::Variant)?`; add the Forwards bullets that `errors-doc` now asks for, remove the
+> bullets it now reports as stale, and name the other rules of a set prefix explicitly. See
+> [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). Documenting the errors of
+> confirmed sites in a subsection of `# Errors`, and removing the relaxations of `errors-doc`'s
+> stale checks beside opaque sites, come with
+> [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
 
 The design and the internals are in [`docs/design.md`](docs/design.md).
 
@@ -242,7 +287,8 @@ git diff -U0 origin/main -- '*.rs' | cargo yscope-linter --workspace --diff - --
   `--no-ext-diff --src-prefix=a/ --dst-prefix=b/` to the `git diff` command.
 * A diff with context lines (without `-U0`) is accepted too, but its context lines are linted as if
   they had changed.
-* A finding is reported when it touches a changed line. For `errors-doc`, that is any line of the
-  fn, so deleting a bullet reports the forward it documented.
+* A finding is reported when it touches a changed line. For `errors-doc` and `errors-doc-opaque`,
+  that is any line of the fn, so deleting a bullet reports the forward it documented, and deleting
+  the confirmation of an opaque site reports the site.
 * Suppressions apply before the line filter. See [Suppressions with `--diff` and
   `FILE:RANGES`](docs/suppression.md#suppressions-with---diff-and-fileranges).
