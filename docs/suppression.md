@@ -532,7 +532,8 @@ example.rs:1:1: LNT002 invalid-suppression: the set `DOC` doesn't name `errors-d
 These rejections are reported only where `errors-doc-opaque` runs. A run with `--rule ORG`, or with
 a `rules` setting without the rule, doesn't report them. Neither does test code that the rule skips
 with `--skip-tests` or a `skip-tests` list that names it: a `#[test]` fn, a `#[cfg(test)]` item with
-the suppression comments directly above it, or an out-of-line test module.
+the `allow` and `allow-item` comments directly above it, or an out-of-line test module. An
+`allow-file`, `allow-start` or `allow-end` above a test item is still reported.
 
 ## Invalid suppressions
 

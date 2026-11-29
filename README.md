@@ -56,14 +56,15 @@ its name or code.
 >   that forwards a call through one of them may get a new finding that asks for a Forwards or
 >   variant bullet: catch-all and guarded forwarding arms, such as `r => r` and
 >   `Err(e) if c => Err(e)`; `Err(e @ ..)`, `Err(e.clone())`, `Err(e)?`, `Err(e.context(..))` and
->   `Err(e).with_context(..)` in a forwarding arm; a `let`-`else` on a call and a `let` of a `match`
->   that keeps a call's error or `Result`; `let e = helper(..)`; the error parameter of
->   `.or_else(|e| ..)` and `.map_or_else(|e| .., ..)`; a typed or aliased binding of a call and
->   `.clone()` of one; `fut.await?` on a callable parameter; a method of `self` that the file
->   defines, also with a value method's name; an awaited `.collect()`; async blocks awaited in place
->   or passed to `try_join!`, and `let` bindings of in-place closures and awaited async blocks; the
->   arm bodies of a `select!` that now parse; and a helper method on a variable, parameter or field
->   of `self`, such as `Err(reader.corrupt(..))`.
+>   `Err(e).with_context(..)` in a forwarding arm; forwarding arms on a reference to a call, such as
+>   `if let Err(e) = &load()`; a `let`-`else` on a call and a `let` of a `match` that keeps a call's
+>   error or `Result`; `let e = helper(..)`; the error parameter of `.or_else(|e| ..)` and
+>   `.map_or_else(|e| .., ..)`; a typed or aliased binding of a call and `.clone()` of one;
+>   `fut.await?` on a callable parameter; a method of `self` that the file defines, also with a
+>   value method's name; an awaited `.collect()`; async blocks awaited in place or passed to
+>   `try_join!`, and `let` bindings of in-place closures and awaited async blocks; the arm bodies of
+>   a `select!` that now parse; and a helper method on a variable, parameter or field of `self`,
+>   such as `Err(reader.corrupt(..))`.
 > * Where such a shape was a fn's only opaque site, the fn's bullets lose the relaxation that the
 >   opaque site gave them, so a Forwards or variant bullet that it kept may now be stale. So may a
 >   Forwards bullet beside a `#` interpolation in `quote!`, which is no longer an opaque site, and a

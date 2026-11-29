@@ -804,8 +804,9 @@ is documented by a Forwards bullet for `start`.
 
 An async block that the fn awaits directly, such as `async { .. }.await?`, runs in place too: its
 `?` sites, `return`s and value are the fn's own, and its value leaves the fn where the `.await`
-does. So `async { load().await?; Ok(()) }.await?` forwards `load`. Its opaque sources relax only
-what the opaque source of its value relaxed before, as [Spawned tasks and other opaque
+does. So `async { load().await?; Ok(()) }.await?` forwards `load`. Its opaque sources relax the
+reverse checks only through a `?` on the block, and only if the block has an opaque source, error or
+site of its own, as [Spawned tasks and other opaque
 sources](#spawned-tasks-and-other-opaque-sources) describes.
 
 A closure that runs in place is part of the fn when the call's value leaves the fn, in a return
@@ -887,10 +888,10 @@ documented, also in closures and async blocks. They also relax the reverse check
 * A variant bullet that names an error type rather than a variant, such as `tokio::task::JoinError`,
   is kept.
 
-These relaxations come from the sites that leave the fn as before: an opaque site in an async block
-that the fn awaits directly, or in an in-place scope bound with `let`, relaxes them only through a
-`?` on the block or a use of the binding, and only if the block or the scope has an opaque site of
-its own. A returned `x?` and a returned index or dereference relax nothing.
+An opaque site in an async block that the fn awaits directly, or in an in-place scope bound with
+`let`, relaxes them only through a `?` on the block or a use of the binding, and only if the block
+or the scope has an opaque site of its own. A returned `x?` and a returned index or dereference
+relax nothing.
 
 ```rust
 /// Uploads the job in a task.

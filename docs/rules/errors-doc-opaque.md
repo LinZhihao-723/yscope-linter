@@ -173,9 +173,14 @@ The message names the site and, where the rule can trace it, where its value com
 * A closure parameter of an iterator or stream method: "an item of `cursor`, bound from
   `store.open()`".
 * A `for` loop: "an item of `rx`".
-* A `match` or `if let` pattern: "a value bound by a pattern of `x`".
+* A `match` or `if let` pattern: "a value bound by a pattern of `x`", or of the origin of `x` if it
+  has one.
+* The `let` binding of an in-place scope: "`` `r?` forwards `r`, bound from an awaited async block,
+  whose value is the parameter `x` ``".
 * A field or a parameter: "the field `self.pending`", "the parameter `res`".
 * A task: "the join error of `h`, bound from `tokio::spawn(..)`".
+
+Where it can't trace the value, the message says "an error whose source can't be traced".
 
 ## Confirming a site
 
@@ -218,10 +223,11 @@ each form with its message.
 
 A rejected form still suppresses the other rules it names. `allow(DOC)` still covers the findings of
 `comment-greedy-wrap`, `errors-doc`, `trait-params-doc` and `type-params-doc`, and is reported as
-unused if it covers none. These rejections are reported only where the rule runs. A `--rule ORG`
-run doesn't fail on them, and neither does test code that the rule skips with `--skip-tests` or a
-`skip-tests` list that names the rule: a `#[test]` fn, a `#[cfg(test)]` item with the suppression
-comments directly above it, or an out-of-line test module.
+unused if it covers none. These rejections are reported only where the rule runs. A `--rule ORG` run
+doesn't fail on them, and neither does test code that the rule skips with `--skip-tests` or a
+`skip-tests` list that names the rule: a `#[test]` fn, a `#[cfg(test)]` item with the `allow` and
+`allow-item` comments directly above it, or an out-of-line test module. An `allow-file`,
+`allow-start` or `allow-end` above a test item is still reported.
 
 A confirmation is independent of `errors-doc`:
 
@@ -293,9 +299,9 @@ confirmed sites in a subsection of `# Errors`, and removing those relaxations, c
 * Name bindings are flat per fn, not scoped to blocks or closures: a `let` inside a nested block or
   a closure replaces the outer binding of the same name for the rest of the fn. So in
   `let r = load(); items.iter().map(|x| { let r = x.res.clone(); r }); r?`, the last `r?` is an
-  opaque site instead of a forward of `load`. A `let` in an inner block that shadows a callable parameter, such as `let fut = 1;`, makes
-  a later `fut.await?` on the parameter an opaque site too. A shadowed name may also get the origin
-  of another binding in a message. Rename the inner binding.
+  opaque site instead of a forward of `load`. A `let` in an inner block that shadows a callable
+  parameter, such as `let fut = 1;`, makes a later `fut.await?` on the parameter an opaque site too.
+  A shadowed name may also get the origin of another binding in a message. Rename the inner binding.
 * A `let` closure that the fn calls, such as `let attempt = |x| { load(x)?; .. }; attempt(1)?`,
   keeps its sites in a closure until
   [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22) checks its body at

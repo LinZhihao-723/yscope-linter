@@ -1174,12 +1174,12 @@ recurse).
 
 A second counter, `relaxation_nesting`, counts the scopes whose opaque sources and errors set
 neither `has_opaque_source` nor `has_opaque_error` (see [Opaque sites](#opaque-sites)): every nested
-scope, and the in-place scopes that the scan now runs at the fn's depth but that `errors-doc` used
-to see only as nested: the awaited async blocks of `classify_in_place_async`, the async futures of
-`try_join!` and `timeout(..)`, and the in-place scopes bound with `let` of
-`classify_in_place_binding`. A closure that a call runs in place at an error site counts nothing, as
-before. `fn_depth_opaque_count` counts the opaque sources, errors and sites recorded outside nested
-scopes, so an in-place scope can tell whether it had one.
+scope, and the in-place scopes that the scan runs at the fn's depth other than a closure that a call
+runs in place at an error site: the awaited async blocks of `classify_in_place_async`, the async
+futures of `try_join!` and `timeout(..)`, and the in-place scopes bound with `let` of
+`classify_in_place_binding`. A closure that a call runs in place at an error site counts nothing.
+`fn_depth_opaque_count` counts the opaque sources, errors and sites recorded outside nested scopes,
+so an in-place scope can tell whether it had one.
 
 A closure that a call runs in place (see [Values that leave the fn](#values-that-leave-the-fn)) is
 the exception. When `classify_fallible` classifies the call in a return position,
@@ -1235,7 +1235,9 @@ or two.
 * `conversion_targets`: the types `X` of every `X::from` path, such as `ProtocolError` in
   `.map_err(ProtocolError::from)`.
 
-`BodyFacts::is_infallible` is true when the body has no obligation and no opaque source or error.
+`BodyFacts::is_infallible` is true when the body has no obligation, no opaque source or error, and
+no literal error (`has_literal_error`, an error built in place as a literal or a message, recorded
+where the flags are).
 
 The hooks that drive classification:
 
@@ -1371,10 +1373,12 @@ errors, plus two flags: an unknown branch (a helper or mapper it can't resolve) 
   `self` (`Err(reader.corrupt(..))`) as a helper call, unless the method is a conversion, an error
   adaptor or a value method (`is_error_building_method_call`).
 * A variable bound to an error constructor or a resolved helper: that binding's errors.
-* `x.clone()`: the errors of `x`.
+* `x.clone()`: the errors of `x` if all of `x`'s branches are errors, and unknown otherwise, like
+  any other method call, so `Err(self.err.clone())` relaxes the reverse checks as an opaque error.
 * A literal or a message built in place (`()`, a literal such as `false`, `-1` or a string,
   `format!(..)`, or `.to_owned()` or `.to_string()` of one, after peeling conversions,
-  `is_literal_or_message`): no error and no value, so it records nothing.
+  `is_literal_or_message`): no error and no value, so it records no obligation, flag or site, only
+  `has_literal_error`.
 * Anything else (a variable, a field): a value.
 
 An `Err(arg)` in a return position then records:
@@ -1439,8 +1443,7 @@ or sets no flag:
    block at the current depth, and classifies its value and `return` values at the same site, as
    for an in-place closure (case 16). The block's own opaque sources and errors set no flag, since
    `relaxation_nesting` counts the block. At a `Try` site, the block is an `OpaqueSource` site
-   instead if it has an opaque source, error or site at its own depth, as the `?` on the block was
-   before.
+   instead if it has an opaque source, error or site at its own depth.
 2. An awaited `spawn(..)` or `spawn_blocking(..)`, directly or as the value of a closure that runs
    in place (`(|| tokio::spawn(..))().await`): an error-shaped `OpaqueError` site, since `?` turns
    its join error into some variant of the fn's error type.
@@ -1448,11 +1451,10 @@ or sets no flag:
    isn't a call is an opaque site, so a tail `r.into()` never suggests forwarding `into`.
 4. `Err(e)`: as in [Error expressions](#error-expressions). `Ok(..)` and `Some(..)` give nothing.
 5. `.ok_or(e)` and `.ok_or_else(|..| e)`: `Direct` for the errors of the argument or the closure
-   body, and an error-shaped opaque site for an unknown branch, which is an `OpaqueError` site, or
-   a value branch. An all-unknown argument
-   or argument-less closure body that `helper_callee` takes as a helper call is a `HelperError`
-   instead (`record_helper_error`), as for `Err(..)`. A literal closure body (`|| 0`) records
-   nothing. The receiver is an `Option` and is not forwarded.
+   body, and an error-shaped opaque site for an unknown branch, which is an `OpaqueError` site, or a
+   value branch. An all-unknown argument or argument-less closure body that `helper_callee` takes as
+   a helper call is a `HelperError` instead (`record_helper_error`), as for `Err(..)`. A literal
+   closure body (`|| 0`) records nothing. The receiver is an `Option` and is not forwarded.
 6. `.map_err(f)` on a receiver whose callee is `c`, as `callee_of` finds it after peeling the
    receiver's adaptors:
    * A conversion mapper (`Into::into`, `From::from`, `X::from`, or a closure whose body is `e`,
@@ -1505,7 +1507,7 @@ or sets no flag:
     callee, or an async block future run in place as in case 1. Otherwise (a `JoinHandle`, a channel
     reply, a call that returns a nested `Result`), an opaque site, at the `?` of `y??` or at the
     start of a returned `y?`. Its origin names the task when `y`, under error adaptors, is an
-    awaited task. A returned `y?` sets no flag, since `errors-doc` never saw it as a source.
+    awaited task. A returned `y?` sets no flag.
 14. Blocks, `if` and `match`: classify each branch's value at the same site, with the names that an
     arm's or an `if let`'s pattern binds hiding their outer bindings. In a `match` on a call or on a
     call binding whose callee can be named, the binding of a catch-all arm is bound to that callee
@@ -1637,8 +1639,9 @@ match self.start_job(spider_job_id).await {
 The rule applies to `match scrutinee { .. }` and to `if let Err(e) = scrutinee`, including an `if
 let` in a `&&` let-chain. It classifies the scrutinee as a tail value when all of these hold:
 
-* The scrutinee is a call, or a variable with a call binding after peeling references, conversions
-  and `.clone()` (`forwarding_scrutinee`), such as `match &r` after `let r = load();`.
+* The scrutinee is a call, or a variable with a call binding, after peeling references, and for the
+  variable `.clone()` too (`forwarding_scrutinee`), such as `match &load()`, or `match &r` after
+  `let r = load();`.
 * An arm's pattern, or the let pattern, is `Err(ident)`, also under a match guard.
 * That arm's body, or the `if` block, passes the binding on unchanged, up to a conversion or an
   anyhow context: `Err(ident)`, `Err(ident.into())`, `Err(X::from(ident))`, `Err(ident.clone())`,
@@ -1667,8 +1670,8 @@ shapes are handled too:
 An opaque site is a place where an error leaves its scope but the scan can't attribute it. The scan
 records it in two ways:
 
-* At depth 0, as a flag that only relaxes the [reverse checks](#comparison) of `errors-doc`, as it
-  always has. `errors-doc` reports nothing for these sites.
+* At depth 0, as a flag that only relaxes the [reverse checks](#comparison) of `errors-doc`.
+  `errors-doc` reports nothing for these sites.
   * `OpaqueSource` (`has_opaque_source`): the error's source is unknown. Examples are `?` on a
     variable or field, a tail variable without a call binding, an awaited handle, the outer `?` of
     `x??` (except `timeout`), a sink without a callable, a receiver-value method, an unnameable
@@ -1680,15 +1683,13 @@ records it in two ways:
 * At every depth, as an `OpaqueSite` in `opaque_sites`, which
   [`errors-doc-opaque`](#errors-doc-opaque) reports.
 
-The flags are set where they were set before `errors-doc-opaque`: `record_opaque_source` and
-`record_opaque_error` set nothing inside a scope that `relaxation_nesting` counts, and an in-place
-scope that the scan now runs at depth 0 sets the flag its `?` or its binding used to set only if it
-has an opaque source, error or site of its own (see [Scopes and facts](#scopes-and-facts)). Some
-sites set no flag, since `errors-doc` never saw them as sources: a returned `x?`, a returned index
-or dereference, and every site in a nested scope. An `EitherUnknown` sets `has_opaque_error`
-wherever its obligation is recorded, so that the bullets that satisfy it are kept. Where a newly
-named idiom attributes a site that was opaque, such as `r => r` or an awaited async block without
-opaque sites, its flag is gone with it.
+`record_opaque_source` and `record_opaque_error` set nothing inside a scope that
+`relaxation_nesting` counts. An in-place scope that it counts sets the outer source flag at a `?` on
+the scope, or at a use of its binding, only if it has an opaque source, error or site of its own
+(see [Scopes and facts](#scopes-and-facts)). Some sites set no flag: a returned `x?`, a returned
+index or dereference, and every site in a nested scope. An `EitherUnknown` sets `has_opaque_error`
+wherever its obligation is recorded, so that the bullets that satisfy it are kept. A site that the
+scan attributes, such as `r => r` or an awaited async block without opaque sites, sets no flag.
 
 `record_opaque(position, site, is_error_shaped, description)` records a site in `opaque_sites`.
 Examples are `?` on a variable or field, a tail variable without a call binding, an awaited handle,
@@ -1709,16 +1710,24 @@ The sites that the scan attributes record none: a call under an unresolved mappe
 `EitherUnknown`, an `Err(..)` of a helper whose errors are all unknown is a `HelperError`, the
 closures of a call with closure errors are part of its `HigherOrder`, a literal or a message built
 in place (`Err(())`, `Err(format!(..))`, `Err("..".to_owned())`) has no error to name, and a
-`.clone()` of an error is the error.
+`.clone()` of an error built in place is the error.
 
 The sites are kept in a `BTreeMap` by position. A position visited again keeps the record of the
 shallower depth, so the site of an in-place closure or an awaited async block is at the fn's depth,
 with the description of that visit, whose bindings hide the closure's parameters.
 
-The description names the site and the origin of its value, from `origin_of`: the origin that a
+The description names the site and the origin of its value, from `site_origin`: the origin that a
 binding records in `value_origins` ("`` `cursor`, bound from `store.open()` ``", "an item of `rx`",
 "a value bound by a pattern of `x`"), a parameter, a field, or the rendering of the expression with
-`syntax::expr_text::render`. `visit_expr_method_call` records the origin of the parameters of the
+`syntax::expr_text::render`. A name without a recorded origin is `UNTRACED_ORIGIN` ("an error
+whose source can't be traced"), rather than the name again. Inside another origin, such as "an item
+of `rx`", `origin_of` gives such a name as itself. A pattern on a name gives that name's origin
+("a value bound by a pattern of the parameter `x`"), and is untraced if the name has none and the
+pattern binds it again (`if let Some(e) = e`). A `let` whose initializer doesn't render is named by
+its kind (`bound_from`: "`` `r`, bound from an `if` ``"). At the `?` where the value of an in-place
+scope's `let` binding leaves (`in_place_try_exit_origins`, filled by `visit_stmts`), the scope's
+value is described through the binding: "`` `r?` forwards `r`, bound from an awaited async block,
+whose value is the parameter `x` ``". `visit_expr_method_call` records the origin of the parameters of the
 closures passed to each method call in `closure_contexts`, by the closure's position: "an item of"
 the receiver for `ITEM_METHODS`. Origins are for messages, with one other use: a name in
 `value_origins` is a local binding, so it shadows a callable parameter of that name
@@ -1726,7 +1735,8 @@ the receiver for `ITEM_METHODS`. Origins are for messages, with one other use: a
 The map is flat per fn, so a `let` in a block that has ended still shadows the parameter. A site at
 a `?` is shown as the `?`'s operand as written, which `visit_expr_try` renders into
 `try_operand_texts` by the `?`'s position, so `r.map(..)?` isn't shown as the `r?` it is classified
-as.
+as. An operand that is a block, an `if`, a `match` or an async block is shown with its contents
+elided, such as `{ .. }?`.
 
 A postfix `?` in macro tokens is a `?` after an identifier or a parenthesized or bracketed group, so
 tracing's `?id` sigil in `tracing::info!(id = ?id)` doesn't count. Neither does a `?` after `impl`
@@ -1756,7 +1766,7 @@ link, the message names the site as "a `?`" or "a returned value" instead, follo
 * `try_join!`: parsed as an expression list. In a return position, each future is classified as a
   call whose error leaves the fn.
 * Generators: the bodies of `stream!` and `try_stream!` are visited as a nested scope, like an async
-  block. A body that doesn't parse, such as one with `for await`, keeps its postfix `?` sites in
+  block, with the same lookahead for in-place `let` bindings as a block (`visit_stmts`). A body that doesn't parse, such as one with `for await`, keeps its postfix `?` sites in
   that nested scope too.
 * Pattern-taking macros: `matches!`, `assert_matches!` and `debug_assert_matches!` are parsed as an
   expression, a comma, and a `syn::Pat` with an optional `if` guard. Only the expression and the
@@ -1832,7 +1842,6 @@ Reverse checks find stale documentation. They apply to bullets only, never to pr
   * It names a callable parameter of the fn that the body mentions, such as `body` in a fn that
     hands `body` to a spawned task.
 * `ForwardUnnamed` bullets get no reverse check.
-
 
 Delegation merge: when a fn has at least one missing `Forward` and at least one stale variant
 bullet, those findings are replaced by one delegation finding at the header. It lists the callees to
@@ -2308,10 +2317,13 @@ handles it after the `allow-item`s, before the statement units are extended:
   diagnostics only for the rules in the run's `RuleSet`, so a run without `errors-doc-opaque`
   reports none. A rejection in test code that its rule skips is dropped too, since the rule reports
   nothing there (`FileContext::skipped_test_lines`): the whole file if it is an out-of-line test
-  module, and otherwise the lines of each test item from `test_code::test_item_lines`, with the
-  own-line `//` comments directly above it, so that an `allow` in a `#[test]` fn's header or an
-  `allow-item` above a `#[cfg(test)]` module counts as in it. The syntax tree is parsed for this
-  only when a rule confirmed per statement skips test code and the file may have a rejection.
+  module, and otherwise the lines of each test item from `test_code::test_item_lines`. For an
+  `allow` or an `allow-item` (`StatementRuleRejection::is_item_scoped`), the own-line `//` comments
+  directly above the item count too (`SkippedTestItem::covers`), so that an `allow` in a `#[test]`
+  fn's header or an `allow-item` above a `#[cfg(test)]` module counts as in it. An `allow-file`,
+  `allow-start` or `allow-end` above a test item covers more than the item, so it is still reported.
+  The syntax tree is parsed for this only when a rule confirmed per statement skips test code and
+  the file may have a rejection.
 
 `Suppression::covers` needs no change for these rules: their diagnostics have no fn header, so only
 a `Unit` whose lines hold the site's line covers one, and rule ids keep the confirmations of
@@ -2434,11 +2446,11 @@ fn or comment it belonged to, and the anchor spans cover the rest.
 * `body.rs` tests each opaque-site kind at the fn's depth and in each nested scope kind, the sites
   that aren't opaque, the scopes that return an `Option`, the bindings that patterns hide, the
   in-place closures and awaited async blocks visited once at the fn's depth, and the descriptions.
-  `errors_doc_opaque/check.rs` tests the site findings, and `suppression.rs` every
-  accepted and rejected form for a rule confirmed per statement. `tests/cli.rs` covers the
-  confirmations end to end: one statement at a time, independent of `errors-doc`, unused after a
-  rewrite, the rejected broad forms, `--rule` and `--skip-tests`, and `tests/cargo.rs` the `rules`
-  and `skip-tests` settings.
+  `errors_doc_opaque/check.rs` tests the site findings, and `suppression.rs` every accepted and
+  rejected form for a rule confirmed per statement. `tests/cli.rs` covers the confirmations end to
+  end: one statement at a time, independent of `errors-doc`, unused after a rewrite, the rejected
+  broad forms, `--rule` and `--skip-tests`, and `tests/cargo.rs` the `rules` and `skip-tests`
+  settings.
 * `driver.rs` tests the interactions of the pipeline: a lex failure, a `syn` failure in a run with
   and without `errors-doc`, a rule that skips test code dropping only its own findings, the anchor
   spans against line filters, suppressions ending paragraphs, and the lazy parse for `allow-item`.
