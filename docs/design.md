@@ -1326,7 +1326,12 @@ sites, and a name that another pattern binds loses its earlier bindings:
   `Handle::new`.
 * Any other call or method call (`let result = run().await;`), unless the `let` has an `else`, keeps
   its callee, so `result` or `result?` in a return position forwards `run`. The callee comes from
-  `callee_of` too, so `let result = run().context(..);` keeps `run`.
+  `callee_of` too, so `let result = run().context(..);` keeps `run`. A type annotation
+  (`let result: Result<u8, Error> = run();`) keeps it the same way, except for a sink call such as
+  `.collect()`, whose errors come from its items, which stays unbound and so an opaque site. An
+  alias of a call binding (`let other = result;`) keeps the call's callee too. A binding of a sink
+  call without an annotation keeps the sink's callee, but `sink_bindings` records it, so neither an
+  alias of it nor a `match` or `if let` on it (`forwarding_scrutinee`) takes the binding over.
 * A `match` on a call whose arms all diverge (`return`, `break`, `continue`, a `panic!`-like macro
   or `bail!`, or a block that ends with one) but those that return their binding unchanged
   (`kept_binding_match_callee`): a catch-all `r => r` arm keeps the call's callee as a call
@@ -1472,14 +1477,21 @@ or sets no flag:
    callee `c` found as in case 6. anyhow's `Context` is also implemented for `Option`, so
    documenting `anyhow::Error` alone is accepted. Without a callee, it is an error-shaped opaque
    site.
-8. `.and_then(f)`: classify the receiver and `f`, since both errors leave the fn.
+8. `.and_then(f)`: classify the receiver and `f`, since both errors leave the fn. `f = Ok` or
+   `f = Some` builds no error, so it is no site, but still an opaque source, as any path that
+   isn't a fn is.
 9. `.or_else(f)`: classify `f` only, since it replaces the receiver's error. The parameter of a
    closure `f` binds the receiver's error (`err_param_bindings`), like the binding of an
    `Err(binding)` arm of a `match` on the receiver, when the receiver is a call or a call binding
-   whose callee can be named. So the pass-through `Err(e)` of
+   whose callee can be named, unless a `let` of the closure's body binds the parameter's name
+   again. So the pass-through `Err(e)` of
    `call().or_else(|e| if e.kind() == NotFound { Ok(()) } else { Err(e) })` forwards `call`. The
    binding holds while the closure is classified here, and, through its `ClosureContext`, while the
-   visitor visits it as a nested scope.
+   visitor visits it as a nested scope. Here, the closure's parameters only get the origins of
+   their values (`closure_param_origin`, "the error of" the receiver), and keep the other bindings
+   of their names, as the scan always did at this depth. `f = Err` passes the receiver's error on
+   too (`classify_passed_callable`), so `call().or_else(Err)` forwards `call`, and is an
+   error-shaped opaque site without a callee.
 10. Pass-through adaptors (`PASS_THROUGH_METHODS`): classify the receiver. A closure argument only
     adds mentions.
 11. Sinks, whose errors come from the items of an iterator or stream:
@@ -1500,14 +1512,18 @@ or sets no flag:
       in `callee_of`, and forwards as any method call does.
     * `ARGUMENT_VALUE_METHODS` (`map_or`, `unwrap_or_else`, ...) may return an argument: each
       argument, or a closure's body, is classified at the same site. The parameter of the first
-      closure of `.map_or_else(..)` binds the receiver's error, as for `.or_else(f)` in case 9.
+      closure of `.map_or_else(..)` binds the receiver's error, and a first argument `Err` passes
+      it on, as for `.or_else(f)` in case 9. An argument `Ok` or `Some` is no site, but an opaque
+      source, as in case 8.
 13. An inner `?`, the outer `?` of `y??`, or a `y?` at a `Tail` site, such as a tail or `return`
     value `handle.await.map_err(Error::Join)?`, whose value is the `Result` inside `y`: when the
     call at the root of `y`'s chain ends in `timeout` or `timeout_at`, `Forward` of its future's
     callee, or an async block future run in place as in case 1. Otherwise (a `JoinHandle`, a channel
     reply, a call that returns a nested `Result`), an opaque site, at the `?` of `y??` or at the
     start of a returned `y?`. Its origin names the task when `y`, under error adaptors, is an
-    awaited task. A returned `y?` sets no flag.
+    awaited task. A returned `y?` sets no flag. A `y` that is an `Err(..)` call, under conversions
+    and error adaptors, is no site: the inner `?` always returns its error, which that `?`
+    classifies, so `Err(e)?` in a return position leaves no `Result` to return.
 14. Blocks, `if` and `match`: classify each branch's value at the same site, with the names that an
     arm's or an `if let`'s pattern binds hiding their outer bindings. In a `match` on a call or on a
     call binding whose callee can be named, the binding of a catch-all arm is bound to that callee
@@ -1727,9 +1743,12 @@ pattern binds it again (`if let Some(e) = e`). A `let` whose initializer doesn't
 its kind (`bound_from`: "`` `r`, bound from an `if` ``"). At the `?` where the value of an in-place
 scope's `let` binding leaves (`in_place_try_exit_origins`, filled by `visit_stmts`), the scope's
 value is described through the binding: "`` `r?` forwards `r`, bound from an awaited async block,
-whose value is the parameter `x` ``". `visit_expr_method_call` records the origin of the parameters of the
-closures passed to each method call in `closure_contexts`, by the closure's position: "an item of"
-the receiver for `ITEM_METHODS`. Origins are for messages, with one other use: a name in
+whose value is the parameter `x` ``". `visit_expr_method_call` records the origin of the
+parameters of the closures passed to each method call in `closure_contexts`, by the closure's
+position (`closure_param_origin`): "the error of" the receiver for the error parameter of
+`.or_else(..)` and `.map_or_else(..)`, and "an item of" the receiver for `ITEM_METHODS`. An
+assignment to a local binding, such as `event = parse();` after `let mut event = None;`, replaces
+its origin with `UNTRACED_ORIGIN`. Origins are for messages, with one other use: a name in
 `value_origins` is a local binding, so it shadows a callable parameter of that name
 (`callable_param_callee`) and a parameter's error-building method (`is_error_building_method_call`).
 The map is flat per fn, so a `let` in a block that has ended still shadows the parameter. A site at
@@ -1766,8 +1785,9 @@ link, the message names the site as "a `?`" or "a returned value" instead, follo
 * `try_join!`: parsed as an expression list. In a return position, each future is classified as a
   call whose error leaves the fn.
 * Generators: the bodies of `stream!` and `try_stream!` are visited as a nested scope, like an async
-  block, with the same lookahead for in-place `let` bindings as a block (`visit_stmts`). A body that doesn't parse, such as one with `for await`, keeps its postfix `?` sites in
-  that nested scope too.
+  block, with the same lookahead for in-place `let` bindings as a block (`visit_stmts`). A body
+  that doesn't parse, such as one with `for await`, keeps its postfix `?` sites in that nested
+  scope too.
 * Pattern-taking macros: `matches!`, `assert_matches!` and `debug_assert_matches!` are parsed as an
   expression, a comma, and a `syn::Pat` with an optional `if` guard. Only the expression and the
   guard are visited, so `matches!(r, Err(X::Y(_)))` mentions nothing.

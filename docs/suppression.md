@@ -64,11 +64,13 @@ A good reason says why the rule is wrong here, not what the rule checks:
 // yscope-linter: allow(errors-doc): the errors come from the callback the caller provides
 ```
 
-A code or a set works the same as the names it stands for:
+A code works the same as the name it stands for, and a set as the names of its rules, except that
+`DOC` doesn't stand for `errors-doc-opaque` (see [Rules confirmed one statement at a
+time](#rules-confirmed-one-statement-at-a-time)):
 
 ```text
 // yscope-linter: allow(DOC003): the parameters are documented on the trait
-// yscope-linter: allow-file(DOC001, DOC002): the bindings are generated
+// yscope-linter: allow-file(ORG): the module order is generated
 ```
 
 A long reason can be wrapped by rustfmt's `wrap_comments` or by hand. rustfmt fills each line before

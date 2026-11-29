@@ -98,7 +98,7 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 | A returned variable, field, index or dereference | `result` at the fn's tail |
 | An awaited task, with its join error | `handle.await?`, `tokio::spawn(..).await?` |
 | The outer `?` of `x??`, except for `timeout(..)` | `handle.await??` |
-| A returned `x?`, whose value is the `Result` inside `x`, except for `timeout(..)` | `handle.await.map_err(Error::Join)?` at the fn's tail |
+| A returned `x?`, whose value is the `Result` inside `x`, except for `timeout(..)` and `Err(..)?` | `handle.await.map_err(Error::Join)?` at the fn's tail |
 | A call whose callee can't be named | `(self.callback)(..)?` |
 | `?` on a macro, other than `select!` and `try_join!` | `write!(f, "..")?` |
 | A `try_join!` future that isn't a call or an async block | `fut` in `tokio::try_join!(fut, load())?` |
@@ -137,7 +137,8 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
 
 * `?` on a call, or on a variable bound to a call: `load()?`, `let r = load(); r?`, also through
   `.clone()`, a type annotation or an alias: `r.clone()?`, `let r: Result<..> = load(); r?`,
-  `let s = r; s?`.
+  `let s = r; s?`. A type annotation or an alias of a sink call, such as
+  `let v: Result<Vec<_>, _> = items.collect(); v`, isn't a binding of the call, so `v` is a site.
 * A variable bound to a `match` that passes a call's `Result` on and diverges otherwise:
   `let r = match load() { Err(e @ Error::A) => return Err(e), r => r }; r?`.
 * A method of `self` that the file defines, even when its name is a value method's, such as a
@@ -161,7 +162,12 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
 * The error parameter of the closure of `.or_else(..)`, and of the first closure of
   `.map_or_else(..)`, on a call or on a variable bound to one, which binds the call's error like an
   `Err(e)` arm:
-  `fs::remove_file(p).or_else(|e| if e.kind() == NotFound { Ok(()) } else { Err(e) })`.
+  `fs::remove_file(p).or_else(|e| if e.kind() == NotFound { Ok(()) } else { Err(e) })`. So does
+  `Err` itself in that place: `load().or_else(Err)`, `load().map_or_else(Err, ..)`. A `let` in the
+  closure's body that binds the parameter's name again, as in `|e| { let e = x; Err(e) }`, makes
+  `Err(e)` a site.
+* `Ok` and `Some` passed as a callable, which build no error: `o.map_or_else(|| Err(..), Ok)`,
+  `load().and_then(Ok)`.
 * The `Err(e)` binding of a `let`-`else` on a call, and a variable bound to the error arm of a
   `match` on a call that diverges otherwise: `let Err(e) = load() else { return Ok(()) }; Err(e)`,
   `let e = match load() { Ok(v) => return Ok(v), Err(e) => e }; Err(e)`.
@@ -177,10 +183,13 @@ The message names the site and, where the rule can trace it, where its value com
   has one.
 * The `let` binding of an in-place scope: "`` `r?` forwards `r`, bound from an awaited async block,
   whose value is the parameter `x` ``".
+* The error parameter of `.or_else(|e| ..)` or `.map_or_else(|e| .., ..)`, and an `Err` in its
+  place: "the error of the parameter `x`".
 * A field or a parameter: "the field `self.pending`", "the parameter `res`".
 * A task: "the join error of `h`, bound from `tokio::spawn(..)`".
 
-Where it can't trace the value, the message says "an error whose source can't be traced".
+Where it can't trace the value, such as a variable assigned again after its `let`, the message
+says "an error whose source can't be traced".
 
 ## Confirming a site
 

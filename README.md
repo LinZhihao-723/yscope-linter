@@ -59,7 +59,10 @@ its name or code.
 >   `Err(e).with_context(..)` in a forwarding arm; forwarding arms on a reference to a call, such as
 >   `if let Err(e) = &load()`; a `let`-`else` on a call and a `let` of a `match` that keeps a call's
 >   error or `Result`; `let e = helper(..)`; the error parameter of `.or_else(|e| ..)` and
->   `.map_or_else(|e| .., ..)`; a typed or aliased binding of a call and `.clone()` of one;
+>   `.map_or_else(|e| .., ..)`, and `Err` in its place, as in `.or_else(Err)`; a call of a `let`
+>   closure whose value builds an error, such as `internal(..)` after
+>   `let internal = |r| Err(Error::Internal { r })`, which asks for a variant bullet; a typed or
+>   aliased binding of a call other than a sink such as `.collect()`, and `.clone()` of one;
 >   `fut.await?` on a callable parameter; a method of `self` that the file defines, also with a
 >   value method's name; an awaited `.collect()`; async blocks awaited in place or passed to
 >   `try_join!`, and `let` bindings of in-place closures and awaited async blocks; the arm bodies of
@@ -70,8 +73,13 @@ its name or code.
 >   Forwards bullet beside a `#` interpolation in `quote!`, which is no longer an opaque site, and a
 >   variant bullet beside a literal or message error such as `Err(())` or `.ok_or_else(|| 0)`,
 >   which needs no bullet.
-> * A pattern binding, such as the `r` of `for r in rx`, hides an outer `let r = load();`, so a `?`
->   on it is an opaque site instead of a forward of `load`.
+> * `Err(e).map_err(f)` in a forwarding arm, such as `Err(e) => Err(e).map_err(Error::Wrap)` in a
+>   `match load()`, maps `load`'s error as `load().map_err(Error::Wrap)` does, instead of returning
+>   `Error::Wrap` directly. A fn that documents neither is asked for either bullet, and a Forwards
+>   bullet for `load` now documents it.
+> * A pattern binding, such as the `r` of `for r in rx`, or a closure parameter, such as the `r` of
+>   `|r| { r?; .. }`, hides an outer `let r = load();`, so a `?` on it is an opaque site instead of
+>   a forward of `load`, and a Forwards bullet for `load` that only it kept may now be stale.
 >
 > To migrate, confirm each site with `// yscope-linter: allow(errors-doc-opaque): <reason>` above
 > its statement or at the end of the line of the site, or name its source, such as with

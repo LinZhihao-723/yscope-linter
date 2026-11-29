@@ -612,7 +612,8 @@ conversion. Each forwarded function needs a Forwards bullet.
   `.map_err(..)`, `.context(..)`, `.with_context(..)` and the methods below that keep the receiver's
   error are peeled first, so `let result = call().context(..); result?` forwards `call`. A type
   annotation, as in `let result: Result<u8, Error> = call();`, and an alias of such a binding, as in
-  `let other = result;`, bind the call too.
+  `let other = result;`, bind the call too, unless the call is a sink such as `.collect()`, whose
+  errors come from its items.
 * A call of a closure bound with `let`, which forwards the call in the closure's value, after the
   same peeling. So `let create = |d| create_dir_all(d).context(".."); create(a)?` forwards
   `create_dir_all`.
@@ -647,7 +648,9 @@ conversion. Each forwarded function needs a Forwards bullet.
   parameter of a closure `f` binds the receiver's error, like an `Err(e)` arm, so
   `call().or_else(|e| if e.kind() == NotFound { Ok(()) } else { Err(e) })` forwards `call`. So does
   the parameter of the first closure of `.map_or_else(..)`, as in
-  `call().map_or_else(|e| Err(e), |v| Ok(v + 1))`.
+  `call().map_or_else(|e| Err(e), |v| Ok(v + 1))`, unless a `let` of the closure's body binds the
+  parameter's name again. `Err` itself passes the error on the same way:
+  `call().or_else(Err)` and `call().map_or_else(Err, |v| Ok(v + 1))` forward `call`.
 * The futures of `try_join!(..)?`, and the arms of a `select!` in a return position. `try_join!`
   awaits an async block among its futures in place, so the calls in it leave the fn.
 
@@ -871,7 +874,7 @@ site:
 * An awaited task handle, such as `handle.await?` after `let handle = tokio::spawn(..)`.
 * The outer `?` of `x??`, except for `timeout(..)`, and a returned `x?`, such as a tail
   `handle.await.map_err(Error::Join)?` or `return outer()?;`, whose value is the `Result` inside
-  `x`.
+  `x`. A returned `Err(..)?` is none, since its `?` always returns the error.
 * `?` on a macro call, such as `my_macro!(..)?`, other than `select!` and `try_join!`, and a future
   of `try_join!` that isn't a call or an async block.
 * A `?` inside a macro whose arguments the rule can't parse, such as `sqlx::query!(.. load()?)`.
@@ -891,7 +894,9 @@ documented, also in closures and async blocks. They also relax the reverse check
 An opaque site in an async block that the fn awaits directly, or in an in-place scope bound with
 `let`, relaxes them only through a `?` on the block or a use of the binding, and only if the block
 or the scope has an opaque site of its own. A returned `x?` and a returned index or dereference
-relax nothing.
+relax nothing. `Ok` and `Some` passed as a callable whose value a method may return, such as the
+`Ok` of `o.map_or_else(|| Err(Error::A), Ok)` or of `call().and_then(Ok)`, build no error, so they
+are no opaque sites, but they relax the reverse checks as one does.
 
 ```rust
 /// Uploads the job in a task.
@@ -1367,12 +1372,16 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   constructor or a resolved helper builds, are opaque. The rule requires no bullet for them, and
   [`errors-doc-opaque`](errors-doc-opaque.md) reports their sites for confirmation. Examples:
   * A variable reassigned after its `let`.
+  * An `Err(..)` bound with `let` and returned later, such as `let r = Err(Error::A); r`.
   * A binding of a `select!` arm, such as the `result` of `result = self.scan() => result?`.
   * A binding of an `if` or a `match` whose branches are different calls, such as
     `let r = if c { a() } else { b() }; r`.
   * A method of an error received as a value, such as `Err(error.in_archive(..))` after
     `if let Some(error) = run.error.take()`.
 * A `break Err(..)` value of a loop is neither checked nor an opaque site.
+* A binding of a sink call without a type annotation, such as
+  `let ids = items.map(parse).collect::<Result<Vec<_>, _>>(); ids?`, forwards the sink, `collect`,
+  instead of `parse`. Apply `?` to the sink itself, which forwards `parse`.
 * Helpers and mappers in another file, or more than one level deep, can't be resolved.
 * A `From` conversion in another file isn't seen. Name the inner error in the head, as in
   [Conversions](#conversions).
