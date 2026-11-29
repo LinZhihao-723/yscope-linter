@@ -1722,7 +1722,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   [`Self::record_either_unknown`] records it.
     /// * Without a callee (the receiver is a variable), constructed errors are returned directly,
     ///   and a conversion or an unknown mapper is an opaque site of the method call `operand`. A
-    ///   conversion is also an opaque source, and an unknown mapper an opaque error.
+    ///   conversion is also an opaque source, and an unknown mapper an opaque error. A conversion
+    ///   of an `Err(..)` value, as in `Err(e).map_err(Into::into)?`, returns the errors of the
+    ///   `Err(..)` as [`Self::classify_fallible`] finds them.
     fn classify_map_err(
         &mut self,
         method_call: &syn::ExprMethodCall,
@@ -1757,6 +1759,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     mapper,
                     site.position_or(callee.position),
                 );
+            }
+            (None, Mapper::Conversion) if is_err_value(&method_call.receiver) => {
+                self.classify_fallible(&method_call.receiver, site);
             }
             (None, Mapper::Conversion) => {
                 self.record_opaque_source();
@@ -7065,6 +7070,8 @@ mod tests {
             "match x { 0 => Err(Error::B)?, _ => Ok(()) }",
             "if c { Err(Error::B)? } else { Ok(()) }",
             "if c {\nreturn Err(Error::B.into())?;\n}\nOk(())",
+            "Err(Error::B).map_err(|e| e)?",
+            "Err(Error::B).map_err(Into::into)?;\nOk(())",
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(sites(&facts), Vec::<String>::new(), "`{body}`");

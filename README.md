@@ -79,7 +79,8 @@ its name or code.
 >     variable, parameter or field of `self`, such as `Err(reader.corrupt(..))`; and a helper fn
 >     that can't be resolved, such as `crate::error::builder(..)` in another file, in
 >     `.ok_or(helper(..))` or `.ok_or_else(|| helper(..))`, which asks for a bullet for the error
->     it builds.
+>     it builds; and a conversion of an `Err(..)` value, such as
+>     `Err(Error::Variant).map_err(Into::into)?`, which returns the variant.
 > * Where such a shape was a fn's only opaque site, the fn's bullets lose the relaxation that the
 >   opaque site gave them, so a Forwards or variant bullet that it kept may now be stale. So may a
 >   Forwards bullet beside a `#` interpolation in `quote!`, which is no longer an opaque site, and a

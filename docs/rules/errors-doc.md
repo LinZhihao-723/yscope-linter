@@ -408,6 +408,9 @@ These build a directly returned error:
   `syn::Error::new_spanned(..)`. A bullet for `Type`, `Type::Ctor` or `Type::ctor` documents it.
 * A variant wrapped in another, such as `Err(Outer::Inner(InnerError::Variant))`. Either variant
   documents it.
+* A conversion of one of these with `.map_err(..)`, such as
+  `Err(Error::Variant).map_err(Into::into)?`, which returns the variant as `Err(Error::Variant)?`
+  does.
 * The anyhow macros `bail!`, `ensure!`, and `anyhow!` or `format_err!` inside `Err(..)`. A bullet
   for `anyhow::Error` documents them.
 * A call of a closure bound with `let` whose value builds one of these, such as `internal(..)` after
