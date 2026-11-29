@@ -2479,7 +2479,10 @@ mod tests {
     ///
     /// # Returns
     ///
-    /// The parsed comments, and the line and message of each statement rule rejection, sorted.
+    /// A tuple containing:
+    ///
+    /// * The parsed comments.
+    /// * The line and message of each statement rule rejection, sorted.
     ///
     /// # Panics
     ///

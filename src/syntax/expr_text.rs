@@ -159,6 +159,13 @@ const fn elided_args(is_empty: bool) -> &'static str {
 mod tests {
     use super::*;
 
+    /// # Returns
+    ///
+    /// The rendering of the expression `text`, as [`render`] gives it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `text` isn't an expression.
     fn rendered(text: &str) -> Option<String> {
         render(&syn::parse_str(text).expect("valid expression"))
     }

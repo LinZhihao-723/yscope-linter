@@ -144,10 +144,17 @@ mod tests {
             .collect()
     }
 
+    /// # Returns
+    ///
+    /// The findings of `source_text`, as [`checked_with`] formats them without skipping tests.
     fn checked(source_text: &str) -> Vec<String> {
         checked_with(source_text, false)
     }
 
+    /// # Returns
+    ///
+    /// The positions of the findings of `source_text`, as [`positions_with`] gives them without
+    /// skipping tests.
     fn positions(source_text: &str) -> Vec<String> {
         positions_with(source_text, false)
     }
