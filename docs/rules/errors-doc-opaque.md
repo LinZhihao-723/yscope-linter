@@ -229,17 +229,17 @@ Each rejection is an `invalid-suppression` that names the form and says where to
 confirmation instead. For a set prefix in a body-level `allow`, it asks for the rule's name or code.
 For a set prefix in any other form, or in an `allow` in a fn's header, where naming the rule would
 be rejected too, it asks for the set's other rules instead, such as
-`allow-file(DOC001, DOC002, DOC003, DOC004, DOC006)`, and for a statement-level `allow` at each site. [Rules
-confirmed one statement at a time](../suppression.md#rules-confirmed-one-statement-at-a-time) shows
-each form with its message.
+`allow-file(DOC001, DOC002, DOC003, DOC004, DOC006)`, and for a statement-level `allow` at each
+site. [Rules confirmed one statement at a time](../suppression.md#rules-confirmed-one-statement-at-a-time)
+shows each form with its message.
 
 A rejected form still suppresses the other rules it names. `allow(DOC)` still covers the findings of
-`comment-greedy-wrap`, `errors-doc`, `trait-params-doc` and `type-params-doc`, and is reported as
-unused if it covers none. These rejections are reported only where the rule runs. A `--rule ORG` run
-doesn't fail on them, and neither does test code that the rule skips with `--skip-tests` or a
-`skip-tests` list that names the rule: a `#[test]` fn, a `#[cfg(test)]` item with the `allow` and
-`allow-item` comments directly above it, or an out-of-line test module. An `allow-file`,
-`allow-start` or `allow-end` above a test item is still reported.
+`comment-greedy-wrap`, `errors-doc`, `trait-params-doc`, `tuple-returns-doc` and `type-params-doc`,
+and is reported as unused if it covers none. These rejections are reported only where the rule
+runs. A `--rule ORG` run doesn't fail on them, and neither does test code that the rule skips with
+`--skip-tests` or a `skip-tests` list that names the rule: a `#[test]` fn, a `#[cfg(test)]` item
+with the `allow` and `allow-item` comments directly above it, or an out-of-line test module. An
+`allow-file`, `allow-start` or `allow-end` above a test item is still reported.
 
 A confirmation is independent of `errors-doc`:
 
