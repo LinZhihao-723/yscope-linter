@@ -54,20 +54,32 @@ its name or code.
 >   the set's other rules.
 > * `errors-doc` now names the source of forwarding shapes that it treated as opaque before, so a fn
 >   that forwards a call through one of them may get a new finding that asks for a Forwards or
->   variant bullet: catch-all and guarded forwarding arms, such as `r => r` and
->   `Err(e) if c => Err(e)`; `Err(e @ ..)`, `Err(e.clone())`, `Err(e)?`, `Err(e.context(..))` and
->   `Err(e).with_context(..)` in a forwarding arm; forwarding arms on a reference to a call, such as
->   `if let Err(e) = &load()`; a `let`-`else` on a call and a `let` of a `match` that keeps a call's
->   error or `Result`; `let e = helper(..)`; the error parameter of `.or_else(|e| ..)` and
->   `.map_or_else(|e| .., ..)`, and `Err` in its place, as in `.or_else(Err)`; a call of a `let`
->   closure whose value builds an error, such as `internal(..)` after
->   `let internal = |r| Err(Error::Internal { r })`, which asks for a variant bullet; a typed or
->   aliased binding of a call other than a sink such as `.collect()`, and `.clone()` of one;
->   `fut.await?` on a callable parameter; a method of `self` that the file defines, also with a
->   value method's name; an awaited `.collect()`; async blocks awaited in place or passed to
->   `try_join!`, and `let` bindings of in-place closures and awaited async blocks; the arm bodies of
->   a `select!` that now parse; and a helper method on a variable, parameter or field of `self`,
->   such as `Err(reader.corrupt(..))`.
+>   variant bullet:
+>   * `match` and `if let` arms on a call: catch-all and guarded forwarding arms, such as `r => r`
+>     while no earlier arm such as `Err(_)` takes every error, and `Err(e) if c => Err(e)`;
+>     `Err(e @ ..)`, `Err(e.clone())`, `Err(e)?`, `Err(e.context(..))` and
+>     `Err(e).with_context(..)` in a forwarding arm; an arm's `Err(e)` passed on from a nested `if`
+>     or `else` branch or an inner `match` arm, such as
+>     `Err(e) => if eof { Err(e) } else { Ok(0) }`; and forwarding arms on a reference to a call,
+>     such as `if let Err(e) = &load()`.
+>   * `let` bindings: a `let`-`else` on a call and a `let` of a `match` that keeps a call's error or
+>     `Result`; `let e = helper(..)`; a typed or aliased binding of a call other than a sink such
+>     as `.collect()`, and `.clone()` of one; a `let` inside a block whose value is the binding and
+>     leaves the fn at a `?` or a `return`, such as `{ let r = load(); r }?`; and `let` bindings of
+>     in-place closures and awaited async blocks whose value leaves the fn other than through
+>     `.map_err(..)`.
+>   * Closures: the error parameter of `.or_else(|e| ..)` and `.map_or_else(|e| .., ..)`, and `Err`
+>     in its place, as in `.or_else(Err)`; and a call of a `let` closure whose value builds an
+>     error, such as `internal(..)` after `let internal = |r| Err(Error::Internal { r })`, which
+>     asks for a variant bullet.
+>   * In-place scopes and macros: async blocks awaited in place or passed to `try_join!`, and the
+>     arm bodies of a `select!` that now parse.
+>   * Calls and helpers: `fut.await?` on a callable parameter; a method of `self` that the file
+>     defines, also with a value method's name; an awaited `.collect()`; a helper method on a
+>     variable, parameter or field of `self`, such as `Err(reader.corrupt(..))`; and a helper fn
+>     that can't be resolved, such as `crate::error::builder(..)` in another file, in
+>     `.ok_or(helper(..))` or `.ok_or_else(|| helper(..))`, which asks for a bullet for the error
+>     it builds.
 > * Where such a shape was a fn's only opaque site, the fn's bullets lose the relaxation that the
 >   opaque site gave them, so a Forwards or variant bullet that it kept may now be stale. So may a
 >   Forwards bullet beside a `#` interpolation in `quote!`, which is no longer an opaque site, and a

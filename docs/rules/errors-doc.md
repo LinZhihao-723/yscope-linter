@@ -412,6 +412,9 @@ These build a directly returned error:
   for `anyhow::Error` documents them.
 * A call of a closure bound with `let` whose value builds one of these, such as `internal(..)` after
   `let internal = |reason| Err(Error::Internal { reason });`.
+* A name that a `let` of a `match` arm, an `if let` branch or a closure's body binds to one of
+  these, also when the arm's pattern or the closure's parameter binds the same name, such as
+  `Some(e) => { let e = Error::Missing; Err(e) }`.
 
 A literal or a message built in place, such as `Err(())`, `Err(false)`, `.ok_or(())`,
 `.ok_or_else(|| 0)` or `Err(format!(..))`, builds no error to name, so it needs no bullet.
@@ -568,7 +571,10 @@ A helper that can't be resolved, such as one in another file, makes the error un
 the [reverse checks](#the-reverse-checks). So does a method of a variable bound to a call, of a
 parameter or of a field of `self` that isn't a conversion, an error adaptor or a value method, such
 as `Err(reader.corrupt(..))` or `.ok_or_else(|| reader.corrupt(..))`, which the rule treats as a
-helper too. The error still needs a bullet:
+helper too. A helper fn in `.ok_or(helper(..))`, `.ok_or_else(|| helper(..))` and a block-bodied
+`.ok_or_else(|| { ..; helper(..) })` is resolved the same way, so one that can't be resolved, such
+as `crate::error::builder(..)` in another file, is such an error too. The error still needs a
+bullet:
 
 * When the helper fns of the file agree on a return type, a bullet that names the type or one of its
   variants documents the error.
@@ -614,6 +620,9 @@ conversion. Each forwarded function needs a Forwards bullet.
   annotation, as in `let result: Result<u8, Error> = call();`, and an alias of such a binding, as in
   `let other = result;`, bind the call too, unless the call is a sink such as `.collect()`, whose
   errors come from its items.
+* A binding of a call that a `let` inside a block makes, when the block's value is the binding,
+  such as `{ let result = call(); result }?`, also in a `match` arm, an `if` branch or a closure's
+  body, and also when the arm's pattern or the closure's parameter binds the same name.
 * A call of a closure bound with `let`, which forwards the call in the closure's value, after the
   same peeling. So `let create = |d| create_dir_all(d).context(".."); create(a)?` forwards
   `create_dir_all`.
@@ -623,7 +632,9 @@ conversion. Each forwarded function needs a Forwards bullet.
   `Err(e.clone())`, `Err(e)?`, `Err(e.context(..))` and `Err(e).with_context(..)`, and
   `Err(e).map_err(f)` maps the call's error as `.map_err(f)` on the call does. Any other method of
   the error, such as `Err(e.in_archive(..))`, maps the call's error into something unknown, as an
-  unknown mapper does.
+  unknown mapper does. The arm's `Err(e)` forwards the call anywhere in the arm, also from a nested
+  `if` or `else` branch or an inner `match` arm, such as
+  `Err(e) => if eof { Err(e) } else { Ok(0) }` or `Err(e) => match e.hint { None => Err(e), .. }`.
 * The error of a `let Err(e) = call() else { .. };`, and of a binding of a `match` that keeps the
   error and diverges otherwise, such as
   `let e = match call() { Ok(v) => return Ok(v), Err(e) => e };`, when `Err(e)` returns it later.
@@ -632,12 +643,18 @@ conversion. Each forwarded function needs a Forwards bullet.
 * A catch-all arm of a `match` on a call, or on a binding of one, that returns its binding in a
   return position, such as
   `match fs::remove_file(p) { Err(e) if e.kind() == NotFound => Ok(()), r => r }` at the fn's tail,
-  or `r => r?` anywhere.
+  or `r => r?` anywhere. After an arm without a guard that takes every error, such as `Err(_)` or
+  `Err(e)`, the catch-all arm only sees `Ok` values, so it forwards nothing, and its binding is an
+  [opaque source](#spawned-tasks-and-other-opaque-sources) as on any other `match`. The same holds
+  for the `match` of a `let` that keeps the call's `Result`.
 * `.clone()` of a call or of a binding of one: `let r = call(); r.clone()?`.
 * A method of `self` that the file defines, even when its name is a value method's, such as
   `self.expect(b':')?`, and an awaited `.collect()`, such as `body.collect().await?`.
 * An in-place scope bound with `let` whose value is returned later, such as
-  `let result = async { plan().await?; Ok(()) }.await; result`, which forwards `plan`.
+  `let result = async { plan().await?; Ok(()) }.await; result`, which forwards `plan`. The value may
+  leave through `.context(..)`, `.with_context(..)` and the methods below that keep the receiver's
+  error, but not through `.map_err(f)`, which maps the scope's errors: then the scope stays nested,
+  as an in-place scope under `.map_err(f)` without the `let` does.
 * An awaited callable parameter, such as `fut.await?` with
   `fut: impl Future<Output = Result<..>>`, which forwards `fut`.
 * `.map_err(Into::into)`, `.map_err(From::from)` and `.map_err(Type::from)`.

@@ -114,8 +114,9 @@ Sites are reported at every depth of the fn's body:
   `async { .. }.await?`, the future of `timeout(d, async { .. }).await??`, or an async block that
   `try_join!` awaits. Their errors leave the fn. So do the in-place scopes bound with `let`, such
   as `let r = async { .. }.await;` or `let r = (|| { .. })();`, when a later `r?`, `return r` or
-  tail `r` passes the value on, under error adaptors such as `.context(..)`. The binding itself is
-  then no site.
+  tail `r` passes the value on, under error adaptors such as `.context(..)` but not `.map_err(..)`.
+  The binding itself is then no site. A value that leaves only through `r.map_err(f)` has its
+  errors mapped, so the scope stays nested, as in `async { .. }.await.map_err(f)?`.
 * Closures, including the ones passed to iterator and stream adaptors and to `tokio::spawn`, async
   blocks, `try` blocks and the bodies of `stream!` and `try_stream!`. Their errors leave the closure
   or the block, and go wherever the closure's value goes.
@@ -154,7 +155,8 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
 * A literal or a message built in place: `Err(())`, `Err(false)`, `x.ok_or(())?`,
   `Err(format!(..))`, `Err("closed".to_owned())`.
 * The forwarding arms of a `match` or an `if let` on a call, or on a variable bound to one, also
-  through `&`: a catch-all `r => r?`, or `r => r` in a return position, such as
+  through `&`: a catch-all `r => r?`, or `r => r` in a return position while no earlier arm such
+  as `Err(_)` takes every error, such as
   `match fs::remove_file(p) { Err(e) if e.kind() == NotFound => Ok(()), r => r }`, and
   `Err(e) => return Err(e)`, also with `e @ Pat`, a guard, a conversion, `.clone()` or `?`, or under
   an anyhow context such as `Err(e.context(..))` or `Err(e).with_context(..)`. Any other method of
@@ -164,8 +166,9 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
   `Err(e)` arm:
   `fs::remove_file(p).or_else(|e| if e.kind() == NotFound { Ok(()) } else { Err(e) })`. So does
   `Err` itself in that place: `load().or_else(Err)`, `load().map_or_else(Err, ..)`. A `let` in the
-  closure's body that binds the parameter's name again, as in `|e| { let e = x; Err(e) }`, makes
-  `Err(e)` a site.
+  closure's body that binds the parameter's name again binds it to its initializer instead, so
+  `|e| { let e = Error::A; Err(e) }` returns `Error::A` directly, and `|e| { let e = x; Err(e) }`
+  makes `Err(e)` a site.
 * `Ok` and `Some` passed as a callable, which build no error: `o.map_or_else(|| Err(..), Ok)`,
   `load().and_then(Ok)`.
 * The `Err(e)` binding of a `let`-`else` on a call, and a variable bound to the error arm of a
@@ -310,7 +313,9 @@ confirmed sites in a subsection of `# Errors`, and removing those relaxations, c
   `let r = load(); items.iter().map(|x| { let r = x.res.clone(); r }); r?`, the last `r?` is an
   opaque site instead of a forward of `load`. A `let` in an inner block that shadows a callable
   parameter, such as `let fut = 1;`, makes a later `fut.await?` on the parameter an opaque site too.
-  A shadowed name may also get the origin of another binding in a message. Rename the inner binding.
+  A shadowed name may also get the origin of another binding in a message: in
+  `let date = load(); if c { let date = other()?; .. } else { date?; .. }`, the message of `date?`
+  says that `date` is bound from `other()`. Rename the inner binding.
 * A `let` closure that the fn calls, such as `let attempt = |x| { load(x)?; .. }; attempt(1)?`,
   keeps its sites in a closure until
   [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22) checks its body at

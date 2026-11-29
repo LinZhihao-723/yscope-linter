@@ -1201,14 +1201,17 @@ by `classify_in_place_async`, and so is the async block of `timeout(d, async { .
 An in-place scope bound with `let`, `let r = async { .. }.await;` or `let r = (|| ..)();`, is run
 in place too when its value leaves the fn later. `visit_block` looks ahead in the statements after
 the `let` with `binding_exit_site`: the first `r?` gives its `Try` site, and a `return r` or a tail
-`r` gives `return_site`, each under error adaptors and outside nested scopes. It records the site
-in `in_place_let_sites` by the `let`'s position, and `visit_local` classifies the initializer
-there and puts `r` in `in_place_bindings`, so that `classify_fallible` records nothing for `r`,
-under error adaptors such as `r.context(..)`. A binding whose value doesn't leave, such as one only
-logged, keeps the scope nested. Visiting a body twice records nothing twice that matters: the
-comparison dedups obligations by `ObligationKey`, the facts other than `obligations` are sets,
-`forwarded_sites` is checked before an anyhow macro is recorded, the opaque sites are merged by
-position, and the bindings are recomputed.
+`r` gives `return_site`, each under the error adaptors other than `.map_err(..)`
+(`peel_forwarding_adaptors`) and outside nested scopes. It records the site in
+`in_place_let_sites` by the `let`'s position, and `visit_local` classifies the initializer there,
+records the `let` in `in_place_lets`, and puts `r` in `in_place_bindings`, so that
+`classify_fallible` records nothing for `r`, under the same adaptors, such as `r.context(..)`. A
+binding whose value doesn't leave, such as one only logged, keeps the scope nested, and so does one
+whose value leaves only through `r.map_err(f)`, which maps the scope's errors: `r.map_err(f)?` is
+then classified like the inline `async { .. }.await.map_err(f)?`. Visiting a body twice records
+nothing twice that matters: the comparison dedups obligations by `ObligationKey`, the facts other
+than `obligations` are sets, `forwarded_sites` is checked before an anyhow macro is recorded, the
+opaque sites are merged by position, and the bindings are recomputed.
 They come out the same unless the closure shadows a binding it used earlier: a tail closure is
 visited a second time after the walk has seen its `let`s, so the earlier use resolves to the
 shadowing binding (see [Known limits](#known-limits)). An in-place closure at the tail of another
@@ -1303,10 +1306,11 @@ Positions:
 
 #### Bindings
 
-`visit_local` visits the initializer first, then records `let ident = <init>` bindings, a later one
-of a name replacing an earlier one, so `let r = r?;` classifies `r?` with the earlier binding of
-`r`. Every name of the pattern also gets an origin in `value_origins`, for the messages of opaque
-sites, and a name that another pattern binds loses its earlier bindings:
+`visit_local` visits the initializer first, then records the bindings with `bind_local`:
+`let ident = <init>` bindings, a later one of a name replacing an earlier one, so `let r = r?;`
+classifies `r?` with the earlier binding of `r`. Every name of the pattern also gets an origin in
+`value_origins`, for the messages of opaque sites, and a name that another pattern binds loses its
+earlier bindings:
 
 * A closure (`let to_status = |e| ..;`) keeps three summaries: the errors its body classifies to,
   for use as a mapper, the callee of its value, for a call of the closure, and the errors that its
@@ -1335,7 +1339,9 @@ sites, and a name that another pattern binds loses its earlier bindings:
 * A `match` on a call whose arms all diverge (`return`, `break`, `continue`, a `panic!`-like macro
   or `bail!`, or a block that ends with one) but those that return their binding unchanged
   (`kept_binding_match_callee`): a catch-all `r => r` arm keeps the call's callee as a call
-  binding, and an `Err(e) => e` arm keeps it as an `err_binding_callees` entry of the name.
+  binding, and an `Err(e) => e` arm keeps it as an `err_binding_callees` entry of the name. An
+  earlier arm without a guard that takes every error (`catches_every_error`: `Err(_)`, `Err(..)`,
+  `Err(e)` or `Err(e @ _)`) leaves only `Ok` values to the kept arm, so the `match` keeps nothing.
 * A `let Err(e) = call() else { .. };` puts `e` in `err_binding_callees` with the call's callee.
 
 A binding stores only these summaries, computed when the `let` is visited, never syntax.
@@ -1528,7 +1534,16 @@ or sets no flag:
     arm's or an `if let`'s pattern binds hiding their outer bindings. In a `match` on a call or on a
     call binding whose callee can be named, the binding of a catch-all arm is bound to that callee
     while its body is classified, so `r => r` in a return position forwards the call, as `r => r?`
-    does through `match_forwarding`.
+    does through `match_forwarding`, unless an earlier arm takes every error, as
+    `catches_every_error` decides. A block's value is classified with its own top-level `let`s
+    bound again by `bind_block_lets`, and the bindings they replaced restored afterwards: the visit
+    of an arm, an `if let` branch or a closure has restored the names that its pattern or its
+    parameters bind, also those that a `let` of its body made, so
+    `Some(e) => { let e = Error::A; Err(e) }` would otherwise classify `Err(e)` with the pattern's
+    `e`. A block at a `?` or a `return` is classified before the walk visits it, so its `let`s
+    would otherwise be missing: `{ let r = call(); r }?` forwards `call`. The value of a closure
+    passed to a sink or an adaptor is classified the same way, through the blocks around it
+    (`with_value_bindings`).
 15. A macro: a `select!`'s arm bodies and a `try_join!`'s futures are classified at the same site.
     A `try_join!` future that is an async block runs in place, as in case 1.
     An anyhow macro gives nothing here, since `visit_macro` records it. Any other macro at a `?`
