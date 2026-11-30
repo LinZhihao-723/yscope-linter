@@ -54,7 +54,7 @@ pub struct FileIndex<'ast> {
     inherent_fns: HashMap<String, HashSet<String>>,
 
     /// The impl self types and traits around the item the walk is in.
-    owner_stack: Vec<Option<&'ast syn::Ident>>,
+    owner_stack: Vec<Owner<'ast>>,
 }
 
 impl<'ast> FileIndex<'ast> {
@@ -296,11 +296,19 @@ impl<'ast> FileIndex<'ast> {
 
     /// Records a fn body under its name, owned by the innermost impl or trait.
     fn add_helper_fn(&mut self, sig: &'ast syn::Signature, block: &'ast syn::Block) {
-        let owner = self.owner_stack.last().copied().flatten();
+        let (owner, kind) = self
+            .owner_stack
+            .last()
+            .map_or((None, HelperKind::Free), |owner| (owner.ident, owner.kind));
         self.helper_fns
             .entry(sig.ident.to_string())
             .or_default()
-            .push(HelperFn { owner, sig, block });
+            .push(HelperFn {
+                owner,
+                kind,
+                sig,
+                block,
+            });
     }
 
     /// Counts every identifier of `tokens`, including the ones in nested groups.
@@ -320,7 +328,7 @@ impl<'ast> FileIndex<'ast> {
     }
 
     /// Runs `visit` with `owner` as the innermost owner of the fns it finds.
-    fn with_owner(&mut self, owner: Option<&'ast syn::Ident>, visit: impl FnOnce(&mut Self)) {
+    fn with_owner(&mut self, owner: Owner<'ast>, visit: impl FnOnce(&mut Self)) {
         self.owner_stack.push(owner);
         visit(self);
         self.owner_stack.pop();
@@ -336,34 +344,43 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         {
             self.trait_names.insert(trait_segment.ident.to_string());
         }
-        let owner = match &*item_impl.self_ty {
+        let ident = match &*item_impl.self_ty {
             syn::Type::Path(type_path) => {
                 type_path.path.segments.last().map(|segment| &segment.ident)
             }
             _ => None,
         };
-        self.with_owner(owner, |file_index| {
+        let kind = if item_impl.trait_.is_some() {
+            HelperKind::TraitImpl
+        } else {
+            HelperKind::Inherent
+        };
+        self.with_owner(Owner { ident, kind }, |file_index| {
             syn::visit::visit_item_impl(file_index, item_impl);
         });
     }
 
     fn visit_item_trait(&mut self, item_trait: &'ast syn::ItemTrait) {
         self.trait_names.insert(item_trait.ident.to_string());
-        self.with_owner(Some(&item_trait.ident), |file_index| {
+        let owner = Owner {
+            ident: Some(&item_trait.ident),
+            kind: HelperKind::Trait,
+        };
+        self.with_owner(owner, |file_index| {
             syn::visit::visit_item_trait(file_index, item_trait);
         });
     }
 
     fn visit_item_fn(&mut self, item_fn: &'ast syn::ItemFn) {
         self.add_helper_fn(&item_fn.sig, &item_fn.block);
-        self.with_owner(None, |file_index| {
+        self.with_owner(Owner::FREE, |file_index| {
             syn::visit::visit_item_fn(file_index, item_fn);
         });
     }
 
     fn visit_impl_item_fn(&mut self, impl_item_fn: &'ast syn::ImplItemFn) {
         self.add_helper_fn(&impl_item_fn.sig, &impl_item_fn.block);
-        self.with_owner(None, |file_index| {
+        self.with_owner(Owner::FREE, |file_index| {
             syn::visit::visit_impl_item_fn(file_index, impl_item_fn);
         });
     }
@@ -372,7 +389,7 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         if let Some(block) = &trait_item_fn.default {
             self.add_helper_fn(&trait_item_fn.sig, block);
         }
-        self.with_owner(None, |file_index| {
+        self.with_owner(Owner::FREE, |file_index| {
             syn::visit::visit_trait_item_fn(file_index, trait_item_fn);
         });
     }
@@ -433,8 +450,22 @@ pub struct HelperFn<'ast> {
     /// The last segment of the impl's self type, or the trait's name, or [`None`] for a free fn.
     pub owner: Option<&'ast syn::Ident>,
 
+    pub kind: HelperKind,
     pub sig: &'ast syn::Signature,
     pub block: &'ast syn::Block,
+}
+
+/// The kinds of items a fn of the file is declared in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperKind {
+    /// No impl or trait, such as a free fn, also in an inline module or inside another fn.
+    Free,
+
+    Inherent,
+    TraitImpl,
+
+    /// A trait's default method.
+    Trait,
 }
 
 /// Collects the expressions through which an error may leave a fn body or a closure: the values of
@@ -481,6 +512,27 @@ struct Conversion {
     /// The variants of the target that the conversion builds, or [`None`] if the index can't name
     /// them all.
     variants: Option<Vec<SymbolPath>>,
+}
+
+/// An impl or a trait that the fns found inside it belong to, or none of them.
+///
+/// # Type Parameters
+///
+/// * `'ast` - The lifetime of the file's syntax tree.
+#[derive(Clone, Copy)]
+struct Owner<'ast> {
+    /// The last segment of the impl's self type, or the trait's name.
+    ident: Option<&'ast syn::Ident>,
+
+    kind: HelperKind,
+}
+
+impl Owner<'_> {
+    /// The owner of the fns that no impl or trait holds.
+    const FREE: Self = Self {
+        ident: None,
+        kind: HelperKind::Free,
+    };
 }
 
 /// Collects the variants that a `from` fn of an impl for `target` builds in its tail and `return`
@@ -582,8 +634,8 @@ mod tests {
     #[test]
     fn helper_fns_are_indexed_with_their_owners() {
         let syntax_tree = syn::parse_file(
-            "fn free() {}\nimpl S { fn method(&self) {} }\ntrait T { fn provided() {} fn \
-             required(); }\nmod m { fn nested() {} }",
+            "fn free() {}\nimpl S { fn method(&self) { fn inner() {} } }\ntrait T { fn provided() \
+             {} fn required(); }\nmod m { fn nested() {} }\nimpl T for S { fn implemented() {} }",
         )
         .expect("valid file");
         let file_index = FileIndex::build(&syntax_tree);
@@ -594,11 +646,25 @@ mod tests {
                 .map(|helper_fn| helper_fn.owner.map(ToString::to_string))
                 .collect()
         };
+        let kinds = |name| -> Vec<HelperKind> {
+            file_index
+                .helper_fns(name)
+                .iter()
+                .map(|helper_fn| helper_fn.kind)
+                .collect()
+        };
         assert_eq!(owners("free"), [None]);
         assert_eq!(owners("method"), [Some("S".to_owned())]);
         assert_eq!(owners("provided"), [Some("T".to_owned())]);
         assert_eq!(owners("nested"), [None]);
         assert_eq!(owners("required"), []);
+        assert_eq!(owners("implemented"), [Some("S".to_owned())]);
+        assert_eq!(kinds("free"), [HelperKind::Free]);
+        assert_eq!(kinds("method"), [HelperKind::Inherent]);
+        assert_eq!(kinds("provided"), [HelperKind::Trait]);
+        assert_eq!(kinds("nested"), [HelperKind::Free]);
+        assert_eq!(kinds("implemented"), [HelperKind::TraitImpl]);
+        assert_eq!(kinds("inner"), [HelperKind::Free]);
     }
 
     #[test]

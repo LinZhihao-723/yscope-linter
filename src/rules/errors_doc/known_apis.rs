@@ -110,9 +110,46 @@ pub const BUILDER_FNS: [(&str, &str); 6] = [
 /// its receiver's builder.
 pub const BUILDER_KEEPING_METHODS: [&str; 2] = ["bind", "persistent"];
 
-/// Fns and methods whose awaited handle fails with a join error. `?` converts a member's join error
-/// into an unknown variant of the fn's error type.
+/// Fns and methods that spawn a task, whose awaited or joined handle fails with a join error. A
+/// call of a member with one argument is traced to the `.await` or `.join()` of its handle, which
+/// gives the join error a fixed head and forwards what the task runs. A call with more arguments
+/// isn't traced, so the join error and the task's own error are opaque sites.
 pub const SPAWN_FNS: [&str; 2] = ["spawn", "spawn_blocking"];
+
+/// Fns and methods that run a closure or a future passed to them elsewhere, such as on another
+/// thread, and are never traced. A closure passed to a member isn't part of the fn.
+pub const RUN_ELSEWHERE_FNS: [&str; 3] = ["spawn_scoped", "spawn_local", "spawn_on"];
+
+/// Fns and methods whose closure or async block argument is classified by a rule of its own, such
+/// as `timeout(d, f)??`, so it isn't part of the fn as a closure passed to a call.
+pub const OWN_RULE_FNS: [&str; 3] = ["timeout", "timeout_at", "block_on"];
+
+/// Methods whose closure arguments see the receiver's value, items or error, such as `.map_err(..)`
+/// or `.and_then(..)`, which the scan classifies by rules of their own, or which receive an `Ok`
+/// value, such as `.map_ok(..)`. A closure passed to a member isn't part of the fn as a closure
+/// passed to a call.
+pub const CLOSURE_ADAPTOR_METHODS: [&str; 13] = [
+    "map_err",
+    "context",
+    "with_context",
+    "or_else",
+    "ok_or_else",
+    "map_ok",
+    "inspect_ok",
+    "map_ok_or_else",
+    "try_filter",
+    "try_filter_map",
+    "try_take_while",
+    "try_skip_while",
+    "retain",
+];
+
+/// The head of the join error of an awaited tokio task, as [`SPAWN_FNS`] traces it.
+pub const JOIN_ERROR_HEAD: &str = "tokio::task::JoinError";
+
+/// The head of the panic of a joined thread, as [`SPAWN_FNS`] traces it: the `std::thread::Result`
+/// that `.join()` returns, since the panic payload can't be linked.
+pub const THREAD_PANIC_HEAD: &str = "std::thread::Result";
 
 /// Fns that run their only argument, a closure, before they return, and return its value, such as
 /// `std::thread::scope(|scope| ..)`. A member's closure is part of the fn when the call's value

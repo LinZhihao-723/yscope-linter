@@ -1265,15 +1265,7 @@ fn opaque_sites_keep_no_errors_doc_bullets() {
         );
     write_file(&directory, "a.rs", &spawned_here);
     let output = run(&directory, &["--rule", "errors-doc", "a.rs"], "");
-    assert_eq!(
-        stdout_lines(&output),
-        [
-            "a.rs:7:1: DOC002 errors-doc: [`tokio::task::JoinError`] is documented under \
-             `Returned directly`, but `finish` never returns it directly; remove the bullet, \
-             document the call that returns it under `Forwarded from calls`, or, if a value that \
-             `finish` forwards carries it, move the bullet under `Forwarded from values`",
-        ]
-    );
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
 }
 
 #[test]
