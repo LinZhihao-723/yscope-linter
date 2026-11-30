@@ -20,7 +20,9 @@ use crate::rules::errors_doc::macros;
 use crate::rules::errors_doc::macros::MacroKind;
 use crate::rules::errors_doc::pass_through;
 use crate::rules::errors_doc::pass_through::PassThrough;
+use crate::syntax::blocks;
 use crate::syntax::expr_text;
+use crate::syntax::patterns;
 use crate::syntax::span;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
@@ -1264,7 +1266,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let is_macro_value = is_passed_to_call
             && match scope {
                 ScopeRef::Closure { closure } => is_macro(closure_result(closure)),
-                ScopeRef::Async { expr_async } => block_tail(&expr_async.block)
+                ScopeRef::Async { expr_async } => blocks::tail(&expr_async.block)
                     .map(peel_block_tail)
                     .is_some_and(is_macro),
             };
@@ -2170,7 +2172,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             };
             let block_replaced = self.bind_block_lets(block);
             add_earliest_bindings(&mut replaced, block_replaced);
-            match block_tail(block) {
+            match blocks::tail(block) {
                 Some(tail) => expr = tail,
                 None => return replaced,
             }
@@ -3241,7 +3243,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// The errors that the tail expression of `block` returns, as [`Self::value_errors`] finds
     /// them.
     fn block_value_errors(&self, block: &syn::Block) -> ErrorSet {
-        block_tail(block).map_or_else(ErrorSet::default, |tail| self.value_errors(tail))
+        blocks::tail(block).map_or_else(ErrorSet::default, |tail| self.value_errors(tail))
     }
 
     /// Classifies the items of an iterator or stream whose results a sink such as `.collect()` or
@@ -3544,7 +3546,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// The errors of `block`'s tail expression, or nothing if it has none.
     fn classify_block_error(&self, block: &syn::Block, mode: HelperMode) -> ErrorSet {
-        block_tail(block).map_or_else(ErrorSet::default, |tail| self.classify_error(tail, mode))
+        blocks::tail(block).map_or_else(ErrorSet::default, |tail| self.classify_error(tail, mode))
     }
 
     /// Classifies a call to `path` with `args`, an error constructor or a helper:
@@ -4320,7 +4322,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// that is a name gives the origin of the name's value, and the names are untraced if that has
     /// none and `pat` binds the name again.
     fn pattern_bound_names(&self, pat: &syn::Pat, scrutinee: &syn::Expr) -> Vec<BoundName> {
-        let names = pattern_idents(pat);
+        let names = patterns::idents(pat);
         let origin = match peel_references(scrutinee) {
             syn::Expr::Path(expr_path) if let Some(ident) = expr_path.path.get_ident() => {
                 let name = ident.to_string();
@@ -4858,7 +4860,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         let bound_names = local.init.as_ref().map_or_else(
             || {
-                pattern_idents(&local.pat)
+                patterns::idents(&local.pat)
                     .into_iter()
                     .map(|name| BoundName {
                         name,
@@ -5058,7 +5060,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         }
         self.visit_expr(&expr_for_loop.expr);
         let origin = format!("an item of {}", self.origin_of(&expr_for_loop.expr));
-        let bound_names = pattern_idents(&expr_for_loop.pat)
+        let bound_names = patterns::idents(&expr_for_loop.pat)
             .into_iter()
             .map(|name| BoundName {
                 name,
@@ -5306,16 +5308,6 @@ impl<'node> Visit<'node> for BindingExitFinder<'_> {
 
 /// # Returns
 ///
-/// The tail expression of `block`: its last statement if that is an expression without `;`.
-fn block_tail(block: &syn::Block) -> Option<&syn::Expr> {
-    match block.stmts.last() {
-        Some(syn::Stmt::Expr(expr, None)) => Some(expr),
-        _ => None,
-    }
-}
-
-/// # Returns
-///
 /// `expr` without parentheses and invisible groups.
 fn peel_parens(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
@@ -5425,7 +5417,7 @@ fn peel_clones(mut expr: &syn::Expr) -> &syn::Expr {
 fn peel_block_tail(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
         expr = match peel_parens(expr) {
-            syn::Expr::Block(expr_block) => match block_tail(&expr_block.block) {
+            syn::Expr::Block(expr_block) => match blocks::tail(&expr_block.block) {
                 Some(tail) => tail,
                 None => return expr,
             },
@@ -5498,7 +5490,7 @@ fn let_bound_names(expr: &syn::Expr) -> Vec<String> {
         .stmts
         .iter()
         .filter_map(|stmt| match stmt {
-            syn::Stmt::Local(local) => Some(pattern_idents(&local.pat)),
+            syn::Stmt::Local(local) => Some(patterns::idents(&local.pat)),
             _ => None,
         })
         .flatten()
@@ -5513,7 +5505,7 @@ fn closure_result(closure: &syn::ExprClosure) -> &syn::Expr {
     let value = peel_block_tail(&closure.body);
     match value {
         syn::Expr::Async(expr_async) => {
-            block_tail(&expr_async.block).map_or(value, peel_block_tail)
+            blocks::tail(&expr_async.block).map_or(value, peel_block_tail)
         }
         _ => value,
     }
@@ -5928,7 +5920,7 @@ fn closure_bound_names(closure: &syn::ExprClosure, param_origin: Option<&str>) -
     closure
         .inputs
         .iter()
-        .flat_map(pattern_idents)
+        .flat_map(patterns::idents)
         .map(|name| {
             let origin = param_origin.map_or_else(
                 || format!("`{name}`, a parameter of a closure"),
@@ -5937,58 +5929,6 @@ fn closure_bound_names(closure: &syn::ExprClosure, param_origin: Option<&str>) -
             BoundName { name, origin }
         })
         .collect()
-}
-
-/// # Returns
-///
-/// The names that `pat` binds, in order, including inside tuple, struct, slice, reference, `|` and
-/// guarded patterns. A unit variant or a constant, such as `None`, may be among them.
-fn pattern_idents(pat: &syn::Pat) -> Vec<String> {
-    let mut idents = Vec::new();
-    collect_pattern_idents(pat, &mut idents);
-    idents
-}
-
-/// Adds the names that `pat` binds to `idents`, as [`pattern_idents`] describes.
-fn collect_pattern_idents(pat: &syn::Pat, idents: &mut Vec<String>) {
-    match pat {
-        syn::Pat::Ident(pat_ident) => {
-            idents.push(pat_ident.ident.to_string());
-            if let Some((_, subpat)) = &pat_ident.subpat {
-                collect_pattern_idents(subpat, idents);
-            }
-        }
-        syn::Pat::Or(pat_or) => {
-            for case in &pat_or.cases {
-                collect_pattern_idents(case, idents);
-            }
-        }
-        syn::Pat::Paren(pat_paren) => collect_pattern_idents(&pat_paren.pat, idents),
-        syn::Pat::Reference(pat_reference) => collect_pattern_idents(&pat_reference.pat, idents),
-        syn::Pat::Slice(pat_slice) => {
-            for elem in &pat_slice.elems {
-                collect_pattern_idents(elem, idents);
-            }
-        }
-        syn::Pat::Struct(pat_struct) => {
-            for field in &pat_struct.fields {
-                collect_pattern_idents(&field.pat, idents);
-            }
-        }
-        syn::Pat::Tuple(pat_tuple) => {
-            for elem in &pat_tuple.elems {
-                collect_pattern_idents(elem, idents);
-            }
-        }
-        syn::Pat::TupleStruct(pat_tuple_struct) => {
-            for elem in &pat_tuple_struct.elems {
-                collect_pattern_idents(elem, idents);
-            }
-        }
-        syn::Pat::Type(pat_type) => collect_pattern_idents(&pat_type.pat, idents),
-        syn::Pat::Guard(pat_guard) => collect_pattern_idents(&pat_guard.pat, idents),
-        _ => {}
-    }
 }
 
 /// # Returns
@@ -6083,7 +6023,7 @@ fn closure_returns_option(closure: &syn::ExprClosure) -> bool {
 fn block_returns_option(block: &syn::Block) -> bool {
     let mut exit_collector = ExitCollector::default();
     exit_collector.visit_block(block);
-    block_tail(block).is_some_and(is_option_value)
+    blocks::tail(block).is_some_and(is_option_value)
         || exit_collector.returned.into_iter().any(is_option_value)
 }
 
@@ -6094,9 +6034,11 @@ fn is_option_value(expr: &syn::Expr) -> bool {
     match peel_parens(expr) {
         syn::Expr::Call(call) => call_path_last(call).is_some_and(|last| last == "Some"),
         syn::Expr::Path(expr_path) => expr_path.path.is_ident("None"),
-        syn::Expr::Block(expr_block) => block_tail(&expr_block.block).is_some_and(is_option_value),
+        syn::Expr::Block(expr_block) => {
+            blocks::tail(&expr_block.block).is_some_and(is_option_value)
+        }
         syn::Expr::If(expr_if) => {
-            block_tail(&expr_if.then_branch).is_some_and(is_option_value)
+            blocks::tail(&expr_if.then_branch).is_some_and(is_option_value)
                 || expr_if
                     .else_branch
                     .as_ref()

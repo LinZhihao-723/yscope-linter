@@ -8,6 +8,8 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use crate::diagnostic::Position;
+use crate::syntax::blocks;
+use crate::syntax::patterns;
 use crate::syntax::span;
 use crate::syntax::types::peel_type_parens;
 
@@ -333,10 +335,8 @@ impl RebindingCollector<'_> {
     /// Adds a [`RebindingKind::Shadow`] rebinding, in scope from `scope_start` to `scope_end`, of
     /// each name that `pat` binds.
     fn shadow(&mut self, pat: &syn::Pat, scope_start: Position, scope_end: Position) {
-        let mut ident_collector = IdentCollector { names: Vec::new() };
-        ident_collector.visit_pat(pat);
         self.rebindings
-            .extend(ident_collector.names.into_iter().map(|binding| Rebinding {
+            .extend(patterns::idents(pat).into_iter().map(|binding| Rebinding {
                 kind: RebindingKind::Shadow,
                 binding,
                 scope_start,
@@ -482,13 +482,9 @@ impl<'ast> LeafCollector<'ast> {
                                 scrutinee: scrutinee.clone(),
                             }
                         }
-                        _ => {
-                            let mut ident_collector = IdentCollector { names: Vec::new() };
-                            ident_collector.visit_pat(&arm.pat);
-                            ArmBinding::Other {
-                                names: ident_collector.names,
-                            }
-                        }
+                        _ => ArmBinding::Other {
+                            names: patterns::idents(&arm.pat),
+                        },
                     };
                     self.arm_bindings.push(arm_binding);
                     self.collect(&arm.body);
@@ -505,21 +501,9 @@ impl<'ast> LeafCollector<'ast> {
 
     /// Adds the leaves of `block`'s tail expression, if it has one.
     fn collect_block(&mut self, block: &'ast syn::Block) {
-        if let Some(syn::Stmt::Expr(tail, None)) = block.stmts.last() {
+        if let Some(tail) = blocks::tail(block) {
             self.collect(tail);
         }
-    }
-}
-
-/// Collects the names that a pattern binds.
-struct IdentCollector {
-    names: Vec<String>,
-}
-
-impl<'ast> Visit<'ast> for IdentCollector {
-    fn visit_pat_ident(&mut self, pat_ident: &'ast syn::PatIdent) {
-        self.names.push(pat_ident.ident.to_string());
-        syn::visit::visit_pat_ident(self, pat_ident);
     }
 }
 
@@ -576,11 +560,8 @@ mod tests {
         let pass_through = PassThrough::new(&item_fn.sig, &item_fn.block);
         let mut exit_collector = ExitCollector::default();
         exit_collector.visit_block(&item_fn.block);
-        let tail = match item_fn.block.stmts.last() {
-            Some(syn::Stmt::Expr(tail, None)) => Some(tail),
-            _ => None,
-        };
-        tail.into_iter()
+        blocks::tail(&item_fn.block)
+            .into_iter()
             .chain(exit_collector.returned)
             .flat_map(outcome_leaves)
             .map(|leaf| pass_through.passed_param(&leaf))

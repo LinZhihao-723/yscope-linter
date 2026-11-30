@@ -14,6 +14,7 @@ use crate::rules::errors_doc::pass_through::OutcomeLeaf;
 use crate::rules::errors_doc::pass_through::outcome_leaves;
 use crate::rules::errors_doc::symbol::QualifierLinks;
 use crate::rules::errors_doc::symbol::SymbolScope;
+use crate::syntax::blocks;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
 use crate::syntax::types::type_last_segment;
@@ -466,11 +467,8 @@ impl<'ast> HelperFn<'ast> {
     pub fn outcome_leaves(&self) -> Vec<OutcomeLeaf<'ast>> {
         let mut exit_collector = ExitCollector::default();
         exit_collector.visit_block(self.block);
-        let tail = match self.block.stmts.last() {
-            Some(syn::Stmt::Expr(tail, None)) => Some(tail),
-            _ => None,
-        };
-        tail.into_iter()
+        blocks::tail(self.block)
+            .into_iter()
             .chain(exit_collector.returned)
             .flat_map(outcome_leaves)
             .collect()
@@ -570,7 +568,7 @@ fn built_variants(block: &syn::Block, target: &str) -> Option<Vec<SymbolPath>> {
     let mut exit_collector = ExitCollector::default();
     exit_collector.visit_block(block);
     let mut variants = Vec::new();
-    if let Some(syn::Stmt::Expr(tail, None)) = block.stmts.last() {
+    if let Some(tail) = blocks::tail(block) {
         collect_built_variants(tail, target, &mut variants)?;
     }
     for returned in exit_collector.returned {
@@ -646,10 +644,7 @@ fn collect_block_variants(
     target: &str,
     variants: &mut Vec<SymbolPath>,
 ) -> Option<()> {
-    let Some(syn::Stmt::Expr(tail, None)) = block.stmts.last() else {
-        return None;
-    };
-    collect_built_variants(tail, target, variants)
+    collect_built_variants(blocks::tail(block)?, target, variants)
 }
 
 #[cfg(test)]
