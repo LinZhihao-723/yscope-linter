@@ -330,6 +330,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         opaque_sites: BTreeMap::new(),
         try_operand_texts: HashMap::new(),
         in_place_try_exit_origins: HashMap::new(),
+        block_replaced_bindings: Vec::new(),
         facts: BodyFacts::default(),
     };
     if let Some(block) = fn_item.block {
@@ -910,6 +911,10 @@ struct BodyScanner<'context, 'ast> {
     /// The origins of the `let` bindings of in-place scopes, such as "`r`, bound from an awaited
     /// async block", by the position of the `?` where the binding's value leaves its scope.
     in_place_try_exit_origins: HashMap<Position, String>,
+
+    /// For each block being visited, innermost last, the bindings that its `let` statements
+    /// replaced, which are restored when the block ends.
+    block_replaced_bindings: Vec<Vec<(String, NameBindings)>>,
 
     facts: BodyFacts,
 }
@@ -1770,12 +1775,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Finds the task that `expr` awaits or joins, if the scan traces it to its spawn call: `expr`
     /// is `X.await` or `X.join()`, where `X`, also as the value of a closure that runs in place, is
-    /// a spawn call that [`spawn_task_arg`] traces, or a variable bound to one.
+    /// a spawn call that [`spawn_task_arg`] traces, or a variable bound to one, also behind `&` or
+    /// `&mut`, as in `(&mut handle).await`.
     ///
     /// # Returns
     ///
-    /// How the task fails, by the form of `expr`, and what it runs, or [`None`] if `expr` doesn't
-    /// await or join a traced task.
+    /// [`None`] if `expr` doesn't await or join a traced task, or else a tuple containing:
+    ///
+    /// * How the task fails, by the form of `expr`.
+    /// * What the task runs.
     fn traced_join(&self, expr: &syn::Expr) -> Option<(JoinFailure, TaskSource)> {
         let (failure, mut handle) = match peel_parens(expr) {
             syn::Expr::Await(expr_await) => (JoinFailure::TaskJoin, &*expr_await.base),
@@ -1794,7 +1802,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if let Some(arg) = spawn_task_arg(handle) {
             return Some((failure, self.task_source(arg)));
         }
-        let syn::Expr::Path(expr_path) = peel_parens(handle) else {
+        let syn::Expr::Path(expr_path) = peel_references(handle) else {
             return None;
         };
         let spawned_task = self
@@ -1811,8 +1819,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// # Returns
     ///
-    /// What the task runs and the outermost error adaptor of `expr`, which maps the task's error,
-    /// or [`None`] if `expr` isn't such a result.
+    /// [`None`] if `expr` isn't such a result, or else a tuple containing:
+    ///
+    /// * What the task runs.
+    /// * The outermost error adaptor of `expr`, which maps the task's error.
     fn joined_task(&self, expr: &syn::Expr) -> Option<(TaskSource, BoundAdaptor)> {
         let joined = match peel_join_adaptors(expr) {
             syn::Expr::Try(expr_try) => &*expr_try.expr,
@@ -1827,7 +1837,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
         Some((task, self.bound_adaptor(expr)))
     }
 
-    /// Finds what the task that a spawn call passes `arg` to runs:
+    /// Finds what the task that a spawn call passes `arg` to runs, after peeling the
+    /// [`known_apis::FUTURE_WRAPPER_METHODS`] and `Box::pin(..)` around it:
     ///
     /// * A closure or an async block, also one that a `let` closure binding names.
     /// * A call, a variable bound to a call, or a fn path that [`Self::callable_path`] names, such
@@ -1838,10 +1849,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// The task's source, which is [`TaskSource::Unknown`] for anything else, such as a field or a
     /// parameter that isn't callable.
     fn task_source(&self, arg: &syn::Expr) -> TaskSource {
+        let arg = peel_future_wrappers(arg);
         if let Some(position) = passed_scope_position(arg) {
             return TaskSource::Scope { position };
         }
-        let arg = peel_parens(arg);
         if is_call(arg) {
             return self
                 .call_binding_of(arg)
@@ -2057,27 +2068,41 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// as [`Self::bind_block_lets`] describes: the blocks that [`peel_block_tail`] peels, and an
     /// async block whose tail is the value.
     fn with_value_bindings(&mut self, expr: &syn::Expr, classify: impl FnOnce(&mut Self)) {
-        let block = match peel_parens(expr) {
-            syn::Expr::Block(expr_block) => &expr_block.block,
-            syn::Expr::Async(expr_async) => &expr_async.block,
-            _ => {
-                classify(self);
-                return;
-            }
-        };
-        let replaced = self.bind_block_lets(block);
-        match block_tail(block) {
-            Some(tail) => self.with_value_bindings(tail, classify),
-            None => classify(self),
-        }
+        let replaced = self.bind_value_lets(expr);
+        classify(self);
         self.restore_replaced_bindings(replaced);
     }
 
+    /// Binds the names of the `let` statements of the blocks around the value of `expr` again, as
+    /// [`Self::with_value_bindings`] describes.
+    ///
+    /// # Returns
+    ///
+    /// The bindings that were replaced, the earliest of each name, for
+    /// [`Self::restore_replaced_bindings`].
+    fn bind_value_lets(&mut self, mut expr: &syn::Expr) -> Vec<(String, NameBindings)> {
+        let mut replaced: Vec<(String, NameBindings)> = Vec::new();
+        loop {
+            let block = match peel_parens(expr) {
+                syn::Expr::Block(expr_block) => &expr_block.block,
+                syn::Expr::Async(expr_async) => &expr_async.block,
+                _ => return replaced,
+            };
+            let block_replaced = self.bind_block_lets(block);
+            add_earliest_bindings(&mut replaced, block_replaced);
+            match block_tail(block) {
+                Some(tail) => expr = tail,
+                None => return replaced,
+            }
+        }
+    }
+
     /// Binds the names of the top-level `let` statements of `block` again, as [`Self::bind_local`]
-    /// does, for classifying the block's value outside the visit of the block. The visit of a
+    /// does, for classifying the block's value outside the visit of the block. The visit of a block
+    /// restores the bindings that its `let` statements replaced when it ends, the visit of a
     /// `match` arm, an `if let` branch or a closure restores the bindings of the names that its
-    /// pattern or parameters bind, also those that a `let` of its body made, and a block at a `?`
-    /// or a `return` is classified before it is visited.
+    /// pattern or parameters bind, and a block at a `?` or a `return` is classified before it is
+    /// visited.
     ///
     /// # Returns
     ///
@@ -2091,14 +2116,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let is_in_place = self
                 .in_place_lets
                 .contains(&span::start_position(local.let_token.span));
-            for (name, bindings) in self.bind_local(local, is_in_place) {
-                if !replaced
-                    .iter()
-                    .any(|(replaced_name, _)| *replaced_name == name)
-                {
-                    replaced.push((name, bindings));
-                }
-            }
+            let local_replaced = self.bind_local(local, is_in_place);
+            add_earliest_bindings(&mut replaced, local_replaced);
         }
         replaced
     }
@@ -4764,22 +4783,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
 }
 
 impl<'node> Visit<'node> for BodyScanner<'_, '_> {
-    /// Visits the statements, as [`Self::visit_stmts`] describes. The origins of the names that the
-    /// block's own `let` statements bind end with the block, so that a later message names the
-    /// outer binding's origin.
+    /// Visits the statements, as [`Self::visit_stmts`] describes. The bindings of the names that
+    /// the block's own `let` statements bind end with the block, so that a later use of a name, or
+    /// a message about it, refers to the outer binding.
     fn visit_block(&mut self, block: &'node syn::Block) {
-        let mut outer_origins: Vec<(String, Option<String>)> = Vec::new();
-        for stmt in &block.stmts {
-            if let syn::Stmt::Local(local) = stmt {
-                for name in pattern_idents(&local.pat) {
-                    let origin = self.value_origins.get(&name).cloned();
-                    outer_origins.push((name, origin));
-                }
-            }
-        }
+        self.block_replaced_bindings.push(Vec::new());
         self.visit_stmts(&block.stmts);
-        for (name, origin) in outer_origins.into_iter().rev() {
-            restore_binding(&mut self.value_origins, &name, origin);
+        if let Some(replaced) = self.block_replaced_bindings.pop() {
+            self.restore_replaced_bindings(replaced);
         }
     }
 
@@ -4806,7 +4817,9 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             body_scanner.with_bound_names(bound_names, |body_scanner| {
                 body_scanner.with_err_bindings(err_bindings, false, |body_scanner| {
                     syn::visit::visit_expr_closure(body_scanner, closure);
-                    body_scanner.classify_fallible(closure_result(closure), Site::Tail);
+                    body_scanner.with_value_bindings(&closure.body, |body_scanner| {
+                        body_scanner.classify_fallible(closure_result(closure), Site::Tail);
+                    });
                 });
             });
         });
@@ -4844,9 +4857,11 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
     }
 
     /// Records the bindings of the `let`, as [`Self::bind_local`] describes, after visiting the
-    /// initializer. An in-place scope whose value leaves the scope later, as
-    /// [`Self::binding_exit_site`] finds it, also runs at the current depth, with its value leaving
-    /// at that site.
+    /// initializer, with the `let` bindings of the blocks around the initializer's value, or around
+    /// the value of the closure it is, in effect. An in-place scope whose value leaves the scope
+    /// later, as [`Self::binding_exit_site`] finds it, also runs at the current depth, with its
+    /// value leaving at that site. The names that the `let` binds stay bound until the enclosing
+    /// block ends.
     fn visit_local(&mut self, local: &'node syn::Local) {
         syn::visit::visit_local(self, local);
         let let_position = span::start_position(local.let_token.span);
@@ -4857,7 +4872,27 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             self.classify_in_place_binding(&local_init.expr, site);
             self.in_place_lets.insert(let_position);
         }
-        self.bind_local(local, in_place_site.is_some());
+        let value_replaced = local.init.as_ref().map_or_else(Vec::new, |local_init| {
+            match peel_parens(&local_init.expr) {
+                syn::Expr::Closure(closure) => self.bind_value_lets(&closure.body),
+                init => self.bind_value_lets(init),
+            }
+        });
+        let mut replaced = self.bind_local(local, in_place_site.is_some());
+        for (name, bindings) in value_replaced.into_iter().rev() {
+            if let Some((_, earlier)) = replaced
+                .iter_mut()
+                .find(|(replaced_name, _)| *replaced_name == name)
+            {
+                *earlier = bindings;
+            } else {
+                self.take_bindings(&name);
+                self.restore_bindings(name, bindings);
+            }
+        }
+        if let Some(block_replaced) = self.block_replaced_bindings.last_mut() {
+            add_earliest_bindings(block_replaced, replaced);
+        }
     }
 
     /// Keeps a query builder binding across `query = query.bind(..)`. A local binding assigned
@@ -5352,6 +5387,31 @@ fn peel_references(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
         expr = match peel_parens(expr) {
             syn::Expr::Reference(expr_reference) => &expr_reference.expr,
+            peeled => return peeled,
+        };
+    }
+}
+
+/// # Returns
+///
+/// `expr` without parentheses and the [`known_apis::FUTURE_WRAPPER_METHODS`] and `Box::pin(..)`
+/// around it.
+fn peel_future_wrappers(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        expr = match peel_parens(expr) {
+            syn::Expr::MethodCall(method_call)
+                if method_call.args.len() <= 1
+                    && known_apis::FUTURE_WRAPPER_METHODS
+                        .contains(&method_call.method.to_string().as_str()) =>
+            {
+                &method_call.receiver
+            }
+            syn::Expr::Call(call) if is_path_named(&call.func, "Box", "pin") => {
+                match only_argument(&call.args) {
+                    Some(arg) => arg,
+                    None => return expr,
+                }
+            }
             peeled => return peeled,
         };
     }
@@ -6008,6 +6068,22 @@ fn restore_binding<BindingType>(
         }
         None => {
             bindings.remove(name);
+        }
+    }
+}
+
+/// Adds to `replaced` the bindings in `newly_replaced` of the names that `replaced` doesn't hold
+/// yet, so that it keeps the earliest bindings each name had.
+fn add_earliest_bindings(
+    replaced: &mut Vec<(String, NameBindings)>,
+    newly_replaced: Vec<(String, NameBindings)>,
+) {
+    for (name, bindings) in newly_replaced {
+        if !replaced
+            .iter()
+            .any(|(replaced_name, _)| *replaced_name == name)
+        {
+            replaced.push((name, bindings));
         }
     }
 }
@@ -9227,6 +9303,10 @@ mod tests {
                 "v.into_iter().map(|e| { let e = load(); e }).collect()",
                 &["forward load"],
             ),
+            (
+                "let wrap = |e| { let e = Error::Wrap(e); e };\nload().map_err(wrap)?;\nOk(())",
+                &["either load Error::Wrap"],
+            ),
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), expected, "`{body}`");
@@ -9694,6 +9774,40 @@ mod tests {
     }
 
     #[test]
+    fn traced_tasks_are_found_through_future_wrappers_and_references() {
+        for (body, expected) in [
+            (
+                "tokio::spawn(run().in_current_span()).await??;\nOk(())",
+                ["forward run", "direct tokio::task::JoinError"],
+            ),
+            (
+                "tokio::spawn(async move { run().await }.instrument(span)).await??;\nOk(())",
+                ["forward run", "direct tokio::task::JoinError"],
+            ),
+            (
+                "tokio::spawn(Box::pin(run().with_current_subscriber())).await??;\nOk(())",
+                ["forward run", "direct tokio::task::JoinError"],
+            ),
+            (
+                "let mut h = tokio::spawn(run());\nh.abort();\n(&mut \
+                 h).await.map_err(Error::TaskJoin)??;\nOk(())",
+                [
+                    "forward run",
+                    "direct tokio::task::JoinError into Error::TaskJoin",
+                ],
+            ),
+        ] {
+            let source_text = subject(body);
+            let mut obligations = obligations_of(&source_text);
+            obligations.sort();
+            let mut expected = expected;
+            expected.sort_unstable();
+            assert_eq!(obligations, expected, "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
     fn traced_tasks_are_classified_by_the_fn_field_or_parameter_they_run() {
         let compute = format!(
             "fn compute() -> Result<(), Error> {{ Ok(()) }}\n{}",
@@ -9726,16 +9840,22 @@ mod tests {
 
     #[test]
     fn untraceable_task_handles_stay_opaque_sites() {
-        for body in [
-            "self.handle.await??;\nOk(())",
-            "for h in handles { h.await??; }\nOk(())",
-            "while let Some(r) = set.join_next().await { r??; }\nOk(())",
-            "Listener::spawn(a, b).await??;\nOk(())",
-            "let h = Listener::spawn(a, b);\nh.await??;\nOk(())",
+        for (body, expected) in [
+            ("self.handle.await??;\nOk(())", ["2:18", "2:19"]),
+            ("for h in handles { h.await??; }\nOk(())", ["2:27", "2:28"]),
+            (
+                "while let Some(r) = set.join_next().await { r??; }\nOk(())",
+                ["2:46", "2:47"],
+            ),
+            ("Listener::spawn(a, b).await??;\nOk(())", ["2:28", "2:29"]),
+            (
+                "let h = Listener::spawn(a, b);\nh.await??;\nOk(())",
+                ["3:8", "3:9"],
+            ),
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(facts.obligations, [], "obligations of `{body}`");
-            assert_eq!(sites(&facts).len(), 2, "sites of `{body}`");
+            assert_eq!(sites(&facts), expected, "sites of `{body}`");
         }
         let parameter = "fn subject(handle: JoinHandle<Result<(), Error>>) -> Result<(), Error> \
                          {\n    handle.await??;\n    Ok(())\n}";
@@ -9746,6 +9866,44 @@ mod tests {
              Err(Error::Join(e)),\n}",
         );
         assert_eq!(obligations_of(&matched), ["direct Error::Join"]);
+    }
+
+    #[test]
+    fn lets_in_inner_scopes_end_with_their_scope() {
+        for inner in [
+            "{ let h = tokio::spawn(run()); h.abort(); }",
+            "if a { let h = tokio::spawn(run()); h.abort(); }",
+            "let _c = || { let h = tokio::spawn(run()); h.abort(); };",
+            "let _f = async { let h = tokio::spawn(run()); h.abort(); };",
+            "{ let h = { let h = tokio::spawn(run()); h.abort(); 1 }; }",
+        ] {
+            let source_text = format!(
+                "fn subject(h: JoinHandle<Result<(), Error>>) -> Result<(), Error> \
+                 {{\n{inner}\nh.await??;\nOk(())\n}}"
+            );
+            assert_eq!(
+                obligations_of(&source_text),
+                Vec::<String>::new(),
+                "`{inner}`"
+            );
+            assert_eq!(sites_of(&source_text), ["3:8", "3:9"], "`{inner}`");
+        }
+        for (inner, expected) in [
+            (
+                "{ let attempt = || load(); attempt()?; }",
+                &["forward load", "forward attempt|retry"][..],
+            ),
+            (
+                "let _c = || { let attempt = || load(); attempt };",
+                &["forward attempt|retry"],
+            ),
+        ] {
+            let source_text = format!(
+                "fn subject(attempt: fn() -> Result<(), Error>) -> Result<(), Error> \
+                 {{\n{inner}\nretry(attempt)\n}}"
+            );
+            assert_eq!(obligations_of(&source_text), expected, "`{inner}`");
+        }
     }
 
     #[test]

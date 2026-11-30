@@ -580,14 +580,14 @@ mod tests {
             &[],
             "    let r = retry(|| { store.pending?; Ok(()) });\n    r.ok();\n    todo!()\n",
         ));
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert!(
-            findings[0].starts_with(
+        assert_eq!(
+            findings,
+            [
                 "6:37: `store.pending?` forwards the field `store.pending`, in a closure, which \
                  `errors-doc` can't attribute; confirm that its errors are documented where they \
-                 go"
-            ),
-            "{findings:?}"
+                 go with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, \
+                 or name its source, such as with `.map_err(..)`"
+            ]
         );
     }
 

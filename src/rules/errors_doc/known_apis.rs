@@ -144,6 +144,17 @@ pub const CLOSURE_ADAPTOR_METHODS: [&str; 13] = [
     "retain",
 ];
 
+/// Methods that wrap a future into one with the same output, such as `.instrument(span)` or
+/// `.boxed()`. A spawned task that runs a wrapped future runs what the wrapper's receiver runs.
+pub const FUTURE_WRAPPER_METHODS: [&str; 6] = [
+    "instrument",
+    "in_current_span",
+    "with_subscriber",
+    "with_current_subscriber",
+    "boxed",
+    "boxed_local",
+];
+
 /// The head of the join error of an awaited tokio task, as [`SPAWN_FNS`] traces it.
 pub const JOIN_ERROR_HEAD: &str = "tokio::task::JoinError";
 
