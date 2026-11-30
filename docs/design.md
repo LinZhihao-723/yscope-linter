@@ -1697,14 +1697,15 @@ parentheses, then takes the first case that applies. An opaque site below is rec
     visited at the current depth, and its value and `return` values are classified at the same site.
     A call of a `let` closure by name (`called_let_closure`) is one too, outside nested scopes, when
     the closure is in `scope_index`, doesn't return an `Option` and isn't async.
-    `unwrap_let_closure_call` sets `exit_anchor` to the call's `?` or the closure's name, unless an
-    enclosing one is set, as for a closure passed by name, and adds the closure to `unwrapping`, so
-    a shadowed binding that names the closure in its own body falls back to the `tail_callee`. It
-    records the closure's exits once per `LetClosureExit` in `unwrapped_let_closures`: the closure's
-    position with the `exit_adaptor`, `binding_mapping` and conversion in effect, and whether the
-    call leaves at `unwrapped_value_site`, so a later call of the same closure records nothing
-    unless it maps or converts the errors in another way, or may record an opaque site for a plain
-    value that the earlier call dropped. `binding_mapping` is kept, as for any in-place closure, so
+    `unwrap_let_closure_call` sets `exit_anchor` to the call's `?`, the `?` where a `let` binding of
+    the call leaves, or the closure's name, unless an enclosing one is set, as for a closure passed
+    by name, and adds the closure to `unwrapping`, so a shadowed binding that names the closure in
+    its own body falls back to the `tail_callee`. It records the closure's exits once per
+    `LetClosureExit` in `unwrapped_let_closures`: the closure's position with the `exit_adaptor`,
+    `binding_mapping` and conversion in effect, and whether the call leaves at
+    `unwrapped_value_site`, so a later call of the same closure records nothing unless it maps or
+    converts the errors in another way, or may record an opaque site for a plain value that the
+    earlier call dropped. `binding_mapping` is kept, as for any in-place closure, so
     match-forwarding maps the body's calls. `visit_stmts` takes a `let` of such a call as an
     in-place scope bound with `let`, unless its value leaves under `.context(..)` or
     `.with_context(..)`.

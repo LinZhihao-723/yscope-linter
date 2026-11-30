@@ -211,8 +211,10 @@ its name or code.
 >   passed.
 > * The closure's opaque sites are at the fn's own depth, so a confirmed one requires
 >   `## Forwarded from values`, and an unconfirmed one loses ", in a closure," from its message.
-> * The closure's findings are at the call, at its `?` or at the closure's name, so an
->   `allow(errors-doc)` on the closure's `let` covers nothing and is reported as unused (`LNT003`).
+> * The closure's findings are where the call's value leaves the fn: at the call's `?` or at the
+>   closure's name, or, for a call bound with `let`, at the `?` of `r?` after `let r = inner(1);`.
+>   So an `allow(errors-doc)` goes on that statement, and one on the closure's `let` covers nothing
+>   and is reported as unused (`LNT003`).
 > * A call of a `let` binding of a fn path, such as `fetch(self, a)?` after
 >   `let fetch = Self::load;`, is reported with the new message "`f` calls `Self::load` through
 >   `fetch`, a `let` binding that `errors-doc` doesn't follow; call `Self::load` directly", and

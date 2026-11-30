@@ -560,7 +560,7 @@ struct FnPathBinding {
     /// The fn path, normalized with the fn's scope.
     path: SymbolPath,
 
-    /// The fn path as written, for messages.
+    /// The fn path as written, with its qualified self type and generic arguments, for messages.
     text: String,
 }
 
@@ -4963,7 +4963,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         Some(FnPathBinding {
             path: self.symbol(path)?,
-            text: expr_text::path_text(path),
+            text: expr_text::expr_path_text(expr_path),
         })
     }
 
@@ -8623,6 +8623,7 @@ mod tests {
             "match a { 0 => inner(1), _ => Ok(()) }",
             "inner(1).await?;\nOk(())",
             "inner(1).into()",
+            "tokio::select! {\n_ = tick() => inner(1)?,\n}\nOk(())",
         ] {
             assert_eq!(
                 obligations_of(&subject(&format!("{inner}{call}"))),
@@ -8718,11 +8719,8 @@ mod tests {
             "let r = load();\ndrop(r);\nlet inner = |r: Result<(), Error>| { r?; Ok(()) \
              };\ninner(store())",
         );
-        let obligations = obligations_of(&source_text);
-        assert!(
-            !obligations.contains(&"forward load".to_owned()),
-            "{obligations:?}"
-        );
+        assert_eq!(obligations_of(&source_text), Vec::<String>::new());
+        assert_eq!(sites_of(&source_text), ["4:39"]);
         let source_text = subject(
             "let r = load();\nlet inner = |r: Result<(), Error>| { r?; Ok(()) \
              };\ninner(store())?;\nr",
@@ -8883,6 +8881,10 @@ mod tests {
                 "let r = inner(1);\nr.map(drop).context(\"c\")",
                 vec!["forward store in context"],
             ),
+            (
+                "let r = inner(1);\nr.context(\"c\").map(drop)?;\nOk(())",
+                vec!["forward store in context"],
+            ),
         ] {
             let source_text = subject(&format!("{inner}{call}"));
             let facts = facts_of(&source_text);
@@ -8976,6 +8978,17 @@ mod tests {
             "let get = |k: u32| -> Option<u32> { let v = map.get(k)?; Some(v) };\nget(1)?;\nOk(())",
         ));
         assert_eq!(sites(&facts), ["3:7"]);
+        let source_text = subject(
+            "my_macro! {\n    let inner = |x: u32| { load(x)?; store(x) };\n    \
+             inner(1)?;\n}\nOk(())",
+        );
+        let facts = facts_of(&source_text);
+        assert_eq!(obligations_of(&source_text), ["forward store"]);
+        assert!(
+            facts
+                .nested_callees
+                .contains(&SymbolPath::parse("load").expect("valid path"))
+        );
     }
 
     #[test]
@@ -9048,7 +9061,11 @@ mod tests {
             ("let f = parse;\nf(p)?;\nOk(())", "3:1 f parse"),
             (
                 "let f = &<T as Load>::load;\nf(p)?;\nOk(())",
-                "3:1 f Load::load",
+                "3:1 f <T as Load>::load",
+            ),
+            (
+                "let p = str::parse::<u32>;\np(s)?;\nOk(())",
+                "3:1 p str::parse::<u32>",
             ),
             (
                 "let f = fs::read;\nf(p).context(\"c\")?;\nOk(())",

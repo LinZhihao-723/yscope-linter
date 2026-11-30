@@ -1684,6 +1684,12 @@ fn statement_allow_on_the_call_covers_a_let_closure_called_by_name() {
         "    attempt(3)\n",
         "    let started = attempt(3)?;\n    Ok(started)\n",
     );
+    let bound = allowed.replace(
+        &format!("{allow}    attempt(3)\n"),
+        &format!(
+            "    let started = attempt(3);\n{allow}    let job_id = started?;\n    Ok(job_id)\n"
+        ),
+    );
     let findings_at = |position: &str| {
         [
             format!(
@@ -1697,7 +1703,11 @@ fn statement_allow_on_the_call_covers_a_let_closure_called_by_name() {
             ),
         ]
     };
-    for (source_text, position) in [(allowed, "16:5"), (tried.as_str(), "16:29")] {
+    for (source_text, position) in [
+        (allowed, "16:5"),
+        (tried.as_str(), "16:29"),
+        (bound.as_str(), "17:25"),
+    ] {
         write_file(&directory, "a.rs", source_text);
         let output = run(&directory, &["a.rs"], "");
         assert_eq!(output.status.code(), Some(0), "`{source_text}`");

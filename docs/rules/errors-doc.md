@@ -830,10 +830,10 @@ mapping, and each bullet there must name a function whose errors the body forwar
   `let create = |d| create_dir_all(d).context(".."); create(a)?` forwards `create_dir_all` in an
   anyhow context, which outside an `anyhow` fn needs
   ``[`create_dir_all`]'s errors, as [`anyhow::Error`].``. Under `.map_err(..)`, `.context(..)` or
-  `.with_context(..)` at the call, and through a binding whose result the fn handles, the call
-  forwards only the call in the closure's value, after the same peeling, mapped by the adaptor at
-  the call, so `create(a).map_err(Error::Io)?` needs
-  ``[`create_dir_all`]'s errors, as [`Error::Io`].``.
+  `.with_context(..)` at the call, and through a binding that a `match` or an `if let` passes on,
+  such as `let r = inner(1); match r { Err(e) => return Err(e), .. }`, the call forwards only the
+  call in the closure's value, after the same peeling, mapped by the adaptor at the call, so
+  `create(a).map_err(Error::Io)?` needs ``[`create_dir_all`]'s errors, as [`Error::Io`].``.
 * Not a call of a `let` binding of a fn path, such as `fetch(self, a)` after
   `let fetch = Self::load;`. The rule doesn't follow the binding, and reports each such call
   instead, as [Closures called by name](#closures-called-by-name) describes.
@@ -1216,10 +1216,14 @@ call. A later call that maps or converts them in another way adds them as it map
 call, such as `retry(|| inner(2)).map_err(Error::Retry)?` after `inner(1)?`, or a tail `inner(2)`
 after `inner(1)?`, whose errors no `?` converts.
 
-The findings of the closure are at the call, not in the closure: at the call's `?`, or at the
-closure's name when the call is the fn's tail, a `return` value or the value of a `let` that leaves
-the fn later. So a statement-level `allow(errors-doc)` goes on the call's statement, as for a `let`
-closure [passed by name](#closures-passed-to-a-call), and an `allow` on the `let` covers nothing:
+The findings of the closure are where the call's value leaves the fn, not in the closure: at the
+call's `?`, or at the closure's name when the call is the fn's tail or a `return` value. For a call
+bound with `let`, they are where the binding leaves: at the `?` of `r?` after `let r = inner(1);`,
+or at the closure's name in `let r = inner(1);` when `r` leaves as the fn's tail or a `return`
+value. So a statement-level `allow(errors-doc)` goes on the statement that holds them: the call's
+statement, as for a `let` closure [passed by name](#closures-passed-to-a-call), or, for a bound
+call, the `r?` statement or the `let r = inner(1);` statement. An `allow` on the closure's `let`
+covers nothing:
 
 ```rust
 /// Starts the job.
@@ -1270,8 +1274,10 @@ The second differs from a `let` closure passed by name to a call under an adapto
 `retry(attempt).map_err(Error::Retry)?`, which [Closures passed to a
 call](#closures-passed-to-a-call) unwraps, mapped by the adaptor. A closure that the fn calls itself
 follows the rule of the closure it would be if written in place, so writing `(|| ..)()` as
-`let f = || ..; f()` doesn't change what the section must document. In this fn, `validate` stays the
-closure's, and only `push` is forwarded, as [`Error::Push`]:
+`let f = || ..; f()` doesn't change what the section must document, except for a bound value that
+leaves the fn under `.context(..)` or `.with_context(..)`, whose adaptor the in-place closure
+ignores, as [Known limits and when to suppress](#known-limits-and-when-to-suppress) describes. In
+this fn, `validate` stays the closure's, and only `push` is forwarded, as [`Error::Push`]:
 
 ```rust
 /// Syncs the pending batch.
@@ -2440,6 +2446,10 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
     instead, as [Closures passed to a call](#closures-passed-to-a-call) describes.
 * An adaptor where the value of `let result = (|| ..)();` leaves the fn, as in
   `return result.context(..)`, is ignored, so the closure's errors are required unmapped.
+* The tail of a block is taken as leaving the fn even when the block is the value of a `let`, so
+  a closure that runs in place or a `let` closure called by name whose result is bound inside it,
+  as in `let r = { let s = inner(1); s }; if let Err(e) = r { .. }`, is part of the fn, and its
+  errors are required although the fn handles them. Bind the call to `r` directly.
 * An `async` `let` closure, or one whose body is an async block, isn't run by its call, so the call
   forwards only the callee of the closure's value.
 * Any fn whose last segment is `scope` or `block_in_place` and whose only argument is a closure is
