@@ -57,9 +57,14 @@ its name or code.
 >   `.map_err(Into::into)` and `.map_err(X::from)` need ``as [`E`]`` or ``as [`X`]``,
 >   `.context(..)` outside an `anyhow` fn needs ``as [`anyhow::Error`]``, an unresolved mapper needs
 >   an `as` clause with a link, and an explicitly converted error needs
->   ``[`X::V`], as [`E`], if ..`` under `## Returned directly`.
-> * `Result<T>` in a file that imports `use anyhow::Result;` is an `anyhow` fn, as
->   `anyhow::Result<T>` is.
+>   ``[`X::V`], as [`E`], if ..`` under `## Returned directly`. A call bound with `let` keeps the
+>   mapping of its adaptor, so `let r = f().map_err(Error::Io); r?` needs the `as` clause too, and
+>   a `.map_err(..)` or a context after `.and_then(..)` maps the errors of both sides. A mapper
+>   qualified by a module, such as `other::to_status`, is unresolved.
+> * A code span names only a parameter of the fn: `` `load`'s errors. `` for a function `load` is
+>   reported.
+> * `Result<T>` under a `use anyhow::Result;` of the file or of an inline module around the fn is
+>   an `anyhow` fn, as `anyhow::Result<T>` is.
 > * A trait method declaration's section is either only a `## Returned directly` subsection or
 >   exactly `Implementations document their errors.`; other prose is reported.
 > * An `# Errors:` header with a colon is reported, the merged "lists N variants ... and forwards"
@@ -113,9 +118,9 @@ its name or code.
 >     `Err(Error::Variant).map_err(Into::into)?`, which returns the variant.
 > * Where such a shape was a fn's only opaque site, the fn's bullets lose the relaxation that the
 >   opaque site gave them, so a bullet that it kept may now be stale. So may a
->   `Forwarded from calls` bullet beside a `#` interpolation in `quote!`, which is no longer an opaque site, and a
->   variant bullet beside a literal or message error such as `Err(())` or `.ok_or_else(|| 0)`,
->   which needs no bullet.
+>   `Forwarded from calls` bullet beside a `#` interpolation in `quote!`, which is no longer an
+>   opaque site, and a variant bullet beside a literal or message error such as `Err(())` or
+>   `.ok_or_else(|| 0)`, which needs no bullet.
 > * `Err(e).map_err(f)` in a forwarding arm, such as `Err(e) => Err(e).map_err(Error::Wrap)` in a
 >   `match load()`, maps `load`'s error as `load().map_err(Error::Wrap)` does, instead of returning
 >   `Error::Wrap` directly, and a bullet for `load` with ``as [`Error::Wrap`]`` documents it.

@@ -159,9 +159,10 @@ The rule assumes that `anyhow`'s result type is spelled directly, without a type
 
 * `anyhow::Result<T>`;
 * `Result<T, anyhow::Error>`;
-* `Result<T>` in a file with a `use` item that imports `anyhow::Result` under its own name, such as
-  `use anyhow::Result;` or `use anyhow::{Context, Result};`, at any depth of the file's inline
-  modules.
+* `Result<T>` with a `use` item that imports `anyhow::Result` under its own name, such as
+  `use anyhow::Result;` or `use anyhow::{Context, Result};`, at the top of the file or in an inline
+  module around the fn. An import in another inline module, such as a `#[cfg(test)] mod tests`,
+  doesn't count.
 
 A rename, `use anyhow::Result as R;`, a glob, `use anyhow::*;`, an alias such as
 `type Result<T> = anyhow::Result<T>;`, and `Result<T, Error>` with `use anyhow::Error;` aren't
@@ -179,7 +180,7 @@ A trait method without a body documents a contract, not a body. Its section take
 forms, which exclude each other:
 
 * **The declaration documents every error:** only a `Returned directly` subsection, with variant or
-  type heads. Its heads aren't compared with any body. Prose before the subsection is allowed.
+  type heads. Its heads aren't compared with any body.
 * **The implementations document their errors:** the section is exactly the sentence
   `Implementations document their errors.`, with no subsection.
 
@@ -258,8 +259,8 @@ example.rs:25:5: DOC002 errors-doc: a trait method declaration's contract has on
 
 ## The section format
 
-An `# Errors` section has up to three subsections, in this order. A subsection that would be empty is
-left out.
+An `# Errors` section has up to three subsections, in this order. A subsection that would be empty
+is left out.
 
 ```rust
 /// Registers a job.
@@ -357,13 +358,15 @@ content is still compared with the body:
 * `Returns an error if:` before the subsections, and a bullet before the first subsection, which
   documents nothing.
 
-Prose before the first subsection is allowed and ignored. Within a subsection, only top-level
-bullets are read. Other paragraphs, sub-bullets, deeper headers and link reference definitions are
-allowed and ignored.
+Prose before the first subsection is allowed and ignored, except in a
+[trait method declaration](#trait-method-declarations). Within a subsection, only top-level bullets
+are read. Other paragraphs, sub-bullets, deeper headers and link reference definitions are allowed
+and ignored.
 
-A section without subsections that starts with `Returns an error if:`, or has bullets, is in the old
-format. It gets one finding, and its bullets document nothing, so it gets no other finding until it
-is migrated. See [Migrating from the old format](#migrating-from-the-old-format).
+A section without a subsection of a known title that starts with `Returns an error if:`, or has
+bullets, is in the old format. It gets one finding, and its bullets document nothing, so it gets no
+other finding until it is migrated, even when it has another subsection, such as `## Notes`. See
+[Migrating from the old format](#migrating-from-the-old-format).
 
 A section of prose only, without subsections, documents nothing. It is accepted in a fn whose body
 has no error source at all, where it states that the fn never fails, for example to satisfy
@@ -450,7 +453,8 @@ fn open(session: &Session) -> Result<(), Error> {
 ```
 
 * A bullet starts with a link to the function, or a code span that names a parameter of the fn,
-  which can't be linked, followed by `'s errors`. One function per bullet.
+  which can't be linked, followed by `'s errors`. One function per bullet. A code span that names
+  no parameter is reported, and is told to link the function.
 * An `as` clause, `, as ` followed by links joined by ` or `, names what the function's errors are
   mapped into. It is required for an explicit mapping, and rejected otherwise. See [The `as`
   clause](#the-as-clause).
@@ -628,8 +632,10 @@ An error converted on its way out is documented in the converted form, ``[`X::V`
 * An implicit conversion through `?`, such as `Err(DbError::Corrupted)?`, takes no `as`: the rule
   can't check it.
 * When the same file declares the conversion, with a `#[from]` field or an `impl From<S> for T`
-  whose `from` builds variants of `T`, the converted variant documents the error, without `as`. In
-  an [`anyhow` fn](#anyhow-fns), the file's conversions are never applied.
+  whose `from` builds variants of `T`, the converted variant documents the error, without `as`. The
+  error it is converted from documents it too, also without `as`, and a bullet with an `as` clause
+  is told to name the converted variant. In an [`anyhow` fn](#anyhow-fns), the file's conversions
+  are never applied.
 
 ```rust
 /// Loads the state.
@@ -797,7 +803,9 @@ mapping, and each bullet there must name a function whose errors the body forwar
 * A call in a return position: the tail expression, or `return call()`.
 * A binding of a call that is returned later: `let result = call(); result?`, or a tail `result`.
   `.map_err(..)`, `.context(..)`, `.with_context(..)` and the methods below that keep the receiver's
-  error are peeled first, so `let result = call().context(..); result?` forwards `call`. A type
+  error are peeled first, so `let result = call().context(..); result?` forwards `call`, mapped as
+  the adaptor maps it, which [The `as` clause](#the-as-clause) describes. So does an adaptor at the
+  use, as in `let result = call(); result.map_err(Error::Io)?`. A type
   annotation, as in `let result: Result<u8, Error> = call();`, and an alias of such a binding, as in
   `let other = result;`, bind the call too, unless the call is a sink such as `.collect()`, whose
   errors come from its items.
@@ -844,7 +852,10 @@ mapping, and each bullet there must name a function whose errors the body forwar
 * Methods that keep the receiver's error: `.map(..)`, `.inspect(..)` and `.inspect_err(..)`.
 * Collecting the results of a mapping: in `.map(parse).collect::<Result<_, _>>()?`, the error comes
   from `parse`.
-* `.and_then(f)`, which forwards both the receiver and `f`. `.or_else(f)` forwards only `f`, but the
+* `.and_then(f)`, which forwards both the receiver and `f`. A `.map_err(..)`, `.context(..)` or
+  `.with_context(..)` after it maps the errors of both, so
+  `call().and_then(|_| other()).map_err(Error::V)?` needs an `as` bullet for each of `call` and
+  `other`. `.or_else(f)` forwards only `f`, but the
   parameter of a closure `f` binds the receiver's error, like an `Err(e)` arm, so
   `call().or_else(|e| if e.kind() == NotFound { Ok(()) } else { Err(e) })` forwards `call`, and
   `call().or_else(|e| Err(Error::Wrap(e)))` maps it into `Error::Wrap`. So does the parameter of the
@@ -904,7 +915,7 @@ rule checks its targets against the mapping:
 | `.map_err(\|e\| e)` | none |
 | `.context(..)`, `.with_context(..)`, `Err(e.context(..))`, `Err(e).context(..)`, `Err(anyhow!(e))`, `bail!(e)` in a non-`anyhow` fn | ``as [`anyhow::Error`]`` |
 | the same in an [`anyhow` fn](#anyhow-fns) | none |
-| a mapper the rule can't resolve, such as a fn in another file | ``as [..]`` with at least one link, whose targets aren't checked |
+| a mapper the rule can't resolve, such as a fn in another file or a fn qualified by a module, `.map_err(other::to_status)` | ``as [..]`` with at least one link, whose targets aren't checked |
 
 An implicit conversion through `?` gets no `as`, because the rule can't check it: it would need the
 callee's error type and the `From` impls in other files. A mapping the reader should see is written
@@ -914,6 +925,9 @@ checked.
 A target spelled as the mapper spells it is accepted, and so is the variant that a `From` conversion
 of the same file builds from it. A target that isn't a link, such as a literal `[..]`, gets a format
 finding.
+
+The fn's error type `E` is the path of the `Result`'s error type without its generic arguments, so a
+conversion in a fn that returns `Result<T, Box<dyn Error>>` takes ``as [`Box`]``.
 
 ```rust
 /// Runs the job.
@@ -1266,8 +1280,8 @@ Without the inherent impl of `Client` in the file, the fn passes, with or withou
 The same holds for the call in a closure that runs in place, such as
 `std::thread::scope(|_| Self::submit(self))`, and under a conversion, such as
 `.map_err(Into::into)`. Under `.context(..)`, `.with_context(..)` or a `.map_err(..)` that builds
-errors, the mapped errors leave the fn whether or not the call is recursion. So the fn needs a bullet
-with the mapping, as in [The `as` clause](#the-as-clause).
+errors, the mapped errors leave the fn whether or not the call is recursion. So the fn needs a
+bullet with the mapping, as in [The `as` clause](#the-as-clause).
 
 ## How calls and errors are matched to bullets
 
@@ -1518,6 +1532,7 @@ documented.
 | `` `f` returns the [`E`] that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds, or "* [`E`] if ..." `` | `Err(h(..))` returns an error that the helper `h` builds, and the scan can't resolve which. `E` is `h`'s return type. | Add a bullet for the error `h` builds. |
 | `` `f` returns an error that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds `` | The same, when `h`'s return type isn't known, such as for a helper in another file. | Add a bullet for the error `h` builds. |
 | `` `f` can fail, but its `# Errors` section has no subsection; document its errors under `## Returned directly` and `## Forwarded from calls` `` | A section of prose only, in a fn whose body has an error source. | Add the subsections. |
+| `` `f` can fail, but its `# Errors` section has no subsection; document the errors of the values it forwards under `## Forwarded from values` `` | The same, in a fn whose only error sources are [opaque](#spawned-tasks-and-other-opaque-sources). | Add the subsection. |
 
 ### `as` clauses
 
@@ -1528,6 +1543,7 @@ documented.
 | `` `f` forwards errors from `g` without mapping them explicitly, but its bullet says ", as [`E`]"; write "* [`g`]'s errors." `` | The call's error leaves through `?` or unchanged, which takes no `as`. | Remove the `as` clause. |
 | `` `f` returns [`X::V`] directly, converted into [`E`], but its bullet has no `as` clause; write "* [`X::V`], as [`E`], if ..." `` | An explicitly converted error without `as`. | Add the `as` clause. |
 | `` `f` returns [`E::A`] directly without converting it, but its bullet says ", as [`E`]"; write "* [`E::A`] if ..." `` | An `as` clause on an error that isn't converted. | Remove the `as` clause. |
+| `` `f` returns [`E::A`] directly, converted from [`X::V`] by a `From` conversion of this file, which needs no `as`, but its bullet says ", as [`E::A`]"; write "* [`E::A`] if ..." `` | An `as` clause on an error that a same-file `From` respells. | Name the converted variant without `as`. |
 
 A mapper that may build several errors needs all of them as targets, and a bullet whose `as` clause
 fits another mapping of the same call documents that one, and leaves this one missing:
@@ -1573,6 +1589,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
 | `` this `# Errors` section uses the old format; replace "Returns an error if:" with a `## Returned directly` subsection (...) and a `## Forwarded from calls` subsection (...) `` | See [Migrating from the old format](#migrating-from-the-old-format). | Migrate the section. |
+| `` this `# Errors` section uses the old format; document its errors in a `## Returned directly` subsection (...) and a `## Forwarded from calls` subsection (...) `` | The same, without the exact intro "Returns an error if:". | Migrate the section. |
 | `` remove "Returns an error if:": the subsection headings replace it `` | The old intro before the subsections. | Remove it. |
 | `` this bullet is outside the subsections and documents nothing; move it to `## Returned directly` or `## Forwarded from calls` `` | A bullet before the first subsection. | Move it. |
 | `` `Returned Directly:` isn't an `# Errors` subsection; write the heading as `## Returned directly` `` | A title that differs from a known one in case or by a trailing `:`. | Fix the heading. |
@@ -1588,6 +1605,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` name the function whose errors are forwarded, as "* [`path::to::func`]'s errors." under `## Forwarded from calls` `` | An old `Forwards ..` bullet without a possessive link. | Name the function. |
 | `` this bullet names no function; write "* [`path::to::func`]'s errors." `` | A `Forwarded from calls` bullet that doesn't start with a link or a code span. | Name the function. |
 | `` this bullet names no function; write "* `decode`'s errors." `` | The same, when a code span in the bullet names a parameter of the fn. | Forward the parameter with a code span. |
+| `` a code span names a parameter, but `f` has no parameter `load`; link the function, as "* [`load`]'s errors." `` | A `Forwarded from calls` bullet that starts with a code span naming no parameter of the fn. | Link the function. |
 | `` a bullet documents one call; write a bullet for each of [`a`] and [`b`] `` | Several functions in one bullet. | Split the bullet. |
 | `` write "* [`g`]'s errors.", followed by ", as [`E::V`]" if the errors are mapped explicitly `` | A link followed by other wording than `'s errors`. | Use the wording. |
 | `` "[`tokio::task::JoinHandle`]'s errors" names a type, not a function; name the function whose errors are forwarded, or write "* [`tokio::task::JoinHandle`] if ..." under `## Returned directly` for an error the fn returns `` | The named path's last segment is UpperCamelCase. | Name the function, or move it to `Returned directly`. |
@@ -1667,8 +1685,10 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
 | ------- | ----- | --- |
 | `` a trait method declaration's `# Errors` section is either only a `## Returned directly` subsection or exactly "Implementations document their errors." `` | A declaration's section with other prose, or empty. | Use one of the two forms. |
 | `` ... is either only a `## Returned directly` subsection or exactly "Implementations document their errors.", not both; remove one `` | The sentence and a subsection. | Keep one. |
+| `` ... is either only a `## Returned directly` subsection or exactly "Implementations document their errors."; remove the prose before the subsections `` | Other prose before a declaration's subsections. | Remove the prose. |
 | `` a trait method declaration's contract has only a `## Returned directly` subsection; remove `## Forwarded from calls` `` | Another subsection in a declaration. | Remove it. |
 | `` a trait method declaration's contract lists errors, not forwarded calls; replace "[`g`]'s errors" with the errors it returns `` | A forwarded call under a declaration's `Returned directly`. | List the errors. |
+| `` a trait method declaration's contract lists errors, not forwarded calls; replace this bullet with the errors the method returns `` | An old `Forwards [`g`]'s ..` bullet in a declaration. | List the errors. |
 | `` this `# Errors` section uses the old format; a trait method declaration's `# Errors` section is either only a `## Returned directly` subsection or exactly "Implementations document their errors." `` | A declaration's section in the old format. | Use one of the two forms. |
 
 ### Other diagnostics

@@ -928,7 +928,9 @@ and C](rules/errors-doc.md#pending-phases-b-and-c).
    finding.
 6. A trait method declaration (`FnItem::is_declaration`) gets `contract_findings`: its section is
    a contract, either only a `Returned directly` subsection, whose heads aren't compared with any
-   body, or exactly `IMPLEMENTATIONS_SENTENCE`.
+   body, or exactly `IMPLEMENTATIONS_SENTENCE`. Prose before the subsections other than the old
+   intro, which has its own format finding, is reported, as are a call bullet and an old
+   `Forwards` bullet, whose format message names the contract instead of `Forwarded from calls`.
 7. A fn without a scanned block, such as an `impl Future` fn without an async tail, and a section in
    the old format get only the section's format findings. So an old-format section gets exactly one
    finding until it is migrated.
@@ -969,9 +971,9 @@ Each `FnItem` records:
   without an async tail has no block either, but isn't a declaration.
 * `own_error_type`: the `Result`'s second generic argument (`CacheError` in
   `Result<Vec<Publication>, CacheError>`), or `anyhow::Error` for a one-argument `anyhow::Result`,
-  and for a one-argument `Result` in a file that imports `anyhow::Result` under its own name. The
-  import is found once per file, by `imports_anyhow_result`, in the `use` trees of the file and of
-  its inline modules; a rename, a glob and a type alias don't count.
+  and for a one-argument `Result` where `anyhow::Result` is imported under its own name. The import
+  is found by `imports_anyhow_result` in the `use` trees of the file and of the inline modules
+  around the fn; a rename, a glob and a type alias don't count.
 * `is_anyhow`: whether `own_error_type` is exactly `anyhow::Error`.
 * `param_names`: the parameters that are plain identifiers.
 * `callable_params`: those whose type is a fn pointer, an `impl` or `dyn` type bounded by a trait of
@@ -1067,8 +1069,9 @@ The [parameter sections](#parameter-sections) split their lists at `follows_pros
 The section's `SectionShape`:
 
 * `OldFormat`, when no part has a known title and the preamble starts with `Returns an error if:`
-  or has a top-level bullet. It gets one `OldFormat` format finding at its first line, and no
-  bullets.
+  or has a top-level bullet. It gets one `OldFormat { has_intro }` format finding at its first
+  line, and no bullets. `has_intro` tells whether the section starts with the exact intro, which
+  the message then says to replace.
 * `Subsections`, when the split found a subsection, known or not.
 * `ProseOnly { is_contract_sentence }`, for prose only, and whether it is exactly
   `IMPLEMENTATIONS_SENTENCE`.
@@ -1185,10 +1188,10 @@ A conversion comes from either of two declarations:
   variants are unknown. An impl whose `S` is a type parameter is ignored.
 * A variant `V` of an enum `T` with a `#[from]` field of type `S` converts `S` into `T::V`.
 
-`convert(source_type, target)` looks them up: the variants that converting an error of
-`source_type` into `target` builds. Sources match by last segment, and by qualifier when both are
-qualified, so `std::io::Error` matches a `#[from] io::Error`. It is `None` when no conversion matches
-or the match has unknown variants.
+`convert(source_type, target)` looks them up: the variants that converting an error of `source_type`
+into `target` builds. Sources match by last segment, and by qualifier when both are qualified, so
+`std::io::Error` matches a `#[from] io::Error`. It is `None` when no conversion matches or the match
+has unknown variants.
 
 ### Body scan
 
@@ -1373,15 +1376,22 @@ earlier bindings:
   `Handle::new`.
 * Any other call or method call (`let result = run().await;`), unless the `let` has an `else`, keeps
   its callee, so `result` or `result?` in a return position forwards `run`. The callee comes from
-  `callee_of` too, so `let result = run().context(..);` keeps `run`. A type annotation
-  (`let result: Result<u8, Error> = run();`) keeps it the same way, except for a sink call such as
-  `.collect()`, whose errors come from its items, which stays unbound and so an opaque site. An
-  alias of a call binding (`let other = result;`) keeps the call's callee too. A binding of a sink
-  call without an annotation keeps the sink's callee, but `sink_bindings` records it, so neither an
-  alias of it nor a `match` or `if let` on it (`forwarding_scrutinee`) takes the binding over.
+  `callee_of` too, so `let result = run().context(..);` keeps `run`. The binding (a `CallBinding`)
+  also keeps the call's outermost error adaptor after the pass-through methods (`bound_adaptor`):
+  a `.map_err(f)` with its `Mapper`, or a context. A use of the binding records the forward mapped
+  as the adaptor maps it (`record_bound_forward`), so `let r = run().map_err(Error::Io); r?` needs
+  ``as [`Error::Io`]``, as `run().map_err(Error::Io)?` does. So do the `match` and `if let`
+  bindings below, `err_binding_callees` entries included. An adaptor at the use, as in
+  `r.map_err(Error::Io)?` or `r.context(..)?` on a call binding `r`, maps the bound call. A type
+  annotation (`let result: Result<u8, Error> = run();`) keeps it the same way, except for a sink
+  call such as `.collect()`, whose errors come from its items, which stays unbound and so an opaque
+  site. An alias of a call binding (`let other = result;`) keeps the call's binding too. A binding
+  of a sink call without an annotation keeps the sink's callee, but `sink_bindings` records it, so
+  neither an alias of it nor a `match` or `if let` on it (`forwarding_scrutinee`) takes the binding
+  over.
 * A `match` on a call whose arms all diverge (`return`, `break`, `continue`, a `panic!`-like macro
   or `bail!`, or a block that ends with one) but those that return their binding unchanged
-  (`kept_binding_match_callee`): a catch-all `r => r` arm keeps the call's callee as a call
+  (`kept_binding_match_call`): a catch-all `r => r` arm keeps the call's callee as a call
   binding, and an `Err(e) => e` arm keeps it as an `err_binding_callees` entry of the name. An
   earlier arm without a guard that takes every error (`catches_every_error`: `Err(_)`, `Err(..)`,
   `Err(e)` or `Err(e @ _)`) leaves only `Ok` values to the kept arm, so the `match` keeps nothing.
@@ -1528,7 +1538,9 @@ or sets no flag:
    site.
 8. `.and_then(f)`: classify the receiver and `f`, since both errors leave the fn. `f = Ok` or
    `f = Some` builds no error, so it is no site, but still an opaque source, as any path that
-   isn't a fn is.
+   isn't a fn is. A `.map_err(..)` or a context on the chain maps both sides
+   (`and_then_callees`): the receiver's callees, found the same way, and the callee of `f`'s value
+   or of the fn path `f`.
 9. `.or_else(f)`: classify `f` only, since it replaces the receiver's error. The parameter of a
    closure `f` binds the receiver's error (`err_param_bindings`), like the binding of an
    `Err(binding)` arm of a `match` on the receiver, when the receiver is a call or a call binding

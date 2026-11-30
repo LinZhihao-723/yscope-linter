@@ -35,8 +35,8 @@ example.rs:13:22: DOC005 errors-doc-opaque: `res?` forwards an item of `cursor`,
 ```
 
 The `pending?` site sends its error to the fn's caller, so the reviewer checks that `# Errors`
-documents it, here under `## Forwarded from values`, and confirms the site. The `res?` site sends its
-error to an item of the returned iterator, so its confirmation says where that error goes:
+documents it, here under `## Forwarded from values`, and confirms the site. The `res?` site sends
+its error to an item of the returned iterator, so its confirmation says where that error goes:
 
 ```rust
 /// Streams the messages.
