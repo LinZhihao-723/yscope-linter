@@ -86,7 +86,7 @@ impl Checker {
             let findings = match errors_section::parse(&doc_lines) {
                 Some(section) if fn_item.is_declaration => contract_findings(&fn_item, &section),
                 Some(section) if fn_item.block.is_none() => {
-                    format_findings(&fn_item, &section).collect()
+                    format_findings(&fn_item, &section, false).collect()
                 }
                 Some(section) => {
                     let facts = body::scan(&fn_item, &file_index);
@@ -275,7 +275,11 @@ impl FnCheck<'_, '_> {
                 ),
             });
         }
-        findings.extend(format_findings(self.fn_item, self.section));
+        findings.extend(format_findings(
+            self.fn_item,
+            self.section,
+            self.facts.has_own_depth_opaque_site(),
+        ));
         findings
     }
 
@@ -1792,7 +1796,7 @@ fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Findi
         "either only a `{}` subsection or exactly \"{IMPLEMENTATIONS_SENTENCE}\"",
         SubsectionKind::ReturnedDirectly.heading(level)
     );
-    let mut findings: Vec<Finding> = format_findings(fn_item, section).collect();
+    let mut findings: Vec<Finding> = format_findings(fn_item, section, false).collect();
     match section.shape {
         SectionShape::NoSubsections {
             is_contract_sentence: true,
@@ -1862,17 +1866,24 @@ fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Findi
 ///
 /// # Returns
 ///
-/// The format findings of `section`, the section of `fn_item`, as findings.
+/// The format findings of `section`, the section of `fn_item`, as findings, worded as
+/// [`format_message`] words them given `has_own_depth_opaque_site`.
 fn format_findings<'section>(
     fn_item: &'section FnItem<'_>,
     section: &'section ErrorsSection,
+    has_own_depth_opaque_site: bool,
 ) -> impl Iterator<Item = Finding> + 'section {
     section
         .format_findings
         .iter()
         .map(move |format_finding| Finding {
             position: format_finding.position,
-            message: format_message(&format_finding.kind, fn_item, section.level),
+            message: format_message(
+                &format_finding.kind,
+                fn_item,
+                section.level,
+                has_own_depth_opaque_site,
+            ),
         })
 }
 
@@ -2027,8 +2038,15 @@ fn direct_suggestion(head: &SymbolPath, requirement: &AsRequirement) -> String {
 ///
 /// The message of a format finding of `kind`, in the `Errors` section at `level` of `fn_item`. A
 /// bullet that names no function but names a parameter of the fn in a bare code span is told to
-/// forward that parameter, as [`unnamed_call_message`] words it.
-fn format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level: usize) -> String {
+/// forward that parameter, as [`unnamed_call_message`] words it. An empty `Forwarded from values`
+/// subsection of a fn that has an opaque site at its own depth, which `errors-doc-opaque` requires
+/// the subsection for once the site is confirmed, isn't told that it may be removed.
+fn format_message(
+    kind: &FormatFindingKind,
+    fn_item: &FnItem<'_>,
+    level: usize,
+    has_own_depth_opaque_site: bool,
+) -> String {
     let directs = SubsectionKind::ReturnedDirectly.heading(level);
     let calls = SubsectionKind::ForwardedFromCalls.heading(level);
     let values = SubsectionKind::ForwardedFromValues.heading(level);
@@ -2060,6 +2078,12 @@ fn format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level: usize) 
         FormatFindingKind::DuplicateSubsection { kind } => format!(
             "the section has a second `{}` subsection; merge them",
             kind.heading(level)
+        ),
+        FormatFindingKind::EmptySubsection {
+            kind: SubsectionKind::ForwardedFromValues,
+        } if has_own_depth_opaque_site => format!(
+            "`{values}` documents nothing; describe the errors of the values that `{}` forwards",
+            fn_item.name
         ),
         FormatFindingKind::EmptySubsection { kind } => format!(
             "`{}` documents nothing; add its bullets or remove the subsection",
@@ -3521,6 +3545,31 @@ mod tests {
             [
                 "8:1: start the bullet with a link to the error it documents, such as \"* \
                  [`Error::NotFound`] if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_values_subsection_is_told_to_stay_only_beside_an_own_depth_opaque_site() {
+        let source_text = |body: &str| {
+            format!(
+                "/// Does things.\n///\n/// # Errors\n///\n/// ## Forwarded from calls\n///\n/// \
+                 * [`load`]'s errors.\n///\n/// ## Forwarded from values\nfn subject(r: \
+                 Result<(), Error>) -> Result<(), Error> {{\n    load()?;\n{body}    Ok(())\n}}\n"
+            )
+        };
+        assert_eq!(
+            checked(&source_text("    r?;\n")),
+            [
+                "9:1: `## Forwarded from values` documents nothing; describe the errors of the \
+                 values that `subject` forwards"
+            ]
+        );
+        assert_eq!(
+            checked(&source_text("    let f = move || r;\n")),
+            [
+                "9:1: `## Forwarded from values` documents nothing; add its bullets or remove the \
+                 subsection"
             ]
         );
     }
