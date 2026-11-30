@@ -1092,7 +1092,8 @@ that `split` takes for a subsection because its title resembles a known one, suc
 status, position }`:
 
 * A bullet that starts with the word `Forwards` or `Forward` gets an `OldForwardsBullet` finding,
-  and documents its first possessive reference as a call.
+  and documents its first possessive reference as a call. The finding keeps the reference as a
+  `CalleeReference`, so its suggestion writes a parameter as a code span and a function as a link.
 * A link or a one-segment code span at the bullet's start followed by `'` documents a call, which
   `read_call_bullet` reads as misplaced.
 * The head is a link at the bullet's start, or the bullet gets `UnlinkedHead`.
@@ -1106,11 +1107,11 @@ status, position }`:
 `read_call_bullet` reads a `Forwarded from calls` bullet into a `CallBullet { callee, as_targets,
 status, position }`: a link, or a one-segment code span, at the start (else `UnnamedCall`, with the
 bullet's one-segment code spans for a parameter suggestion), followed by `'s errors` (else
-`MalformedCallBullet`), an optional `as` clause, and the end, a `.` or a comma with free text.
-Several callees get `MultipleCallees`, a type-like callee gets `ForwardNamesType`, and a link
-followed by a condition marker, a `:`, an `as` clause or nothing documents an error, which
-`read_direct_bullet` reads as misplaced. `read_call_bullets` reports a plain bullet after an `as`
-bullet with `CallBulletOrder`.
+`MalformedCallBullet`, whose `CalleeReference` keeps the code span), an optional `as` clause, and
+the end, a `.` or a comma with free text. Several callees get `MultipleCallees`, a type-like callee
+gets `ForwardNamesType`, and a link followed by a condition marker, a `:`, an `as` clause or nothing
+documents an error, which `read_direct_bullet` reads as misplaced. `read_call_bullets` reports a
+plain bullet after an `as` bullet with `CallBulletOrder`.
 
 A bullet's `BulletStatus` is `Placed`, `Misplaced` (in the other subsection, which the comparison
 reports) or `Malformed` (with a format finding). Misplaced and malformed bullets document what they
@@ -1182,6 +1183,13 @@ call bullets. So the callers never align parallel vectors by index.
 * `is_called(name)`: whether the file calls `name`, as the last segment of a call path, a method
   name, or an identifier followed by a parenthesized group inside a macro body.
 * The trait names, `use` imports and aliases of `qualifier_links()`.
+* `names_same_type(scope, left, right)`: whether two type paths name the same type. A one-segment
+  path that names no struct or enum of the file is resolved through the file's `use` items first,
+  and then both must be unqualified or have the same qualifier, or both be names of `Self`. Unlike
+  an exact match, an unqualified path never matches a qualified one, so a declared `Error` isn't
+  `anyhow::Error` or `db::Error`. It decides whether an explicit conversion's error is of the target
+  type already, and whether an `as` target or a head names a conversion's target type, a helper's
+  error type or `anyhow::Error`.
 * The `From` conversions between error types.
 
 A conversion comes from either of two declarations:
@@ -1938,12 +1946,12 @@ any paired bullet that is misplaced or malformed:
 
 Every paired bullet that fits documents the obligation. When paired bullets exist but none fits,
 the first one that documents no other obligation and has no finding gets an `as` finding; if there
-is none, the obligation is missing. When no call bullet exists for an `Either`, a placed head that
-names one of its errors and no `Direct` error is a mapped placement: one finding per head, naming
-each call whose errors it stands for, with the bullet that replaces it. When no call bullet exists
-for a `Forward`, an `Either` or an `EitherUnknown`, a placed head that pairs with its callee in
-`callee_heads` and with no error is a callee placement (`record_callee_placement`), with the call
-bullet that replaces it.
+is none, the obligation is missing. When no call bullet exists for an `Either`, a well-formed head
+in either subsection that names one of its errors and no `Direct` error is a mapped placement: one
+finding per head, naming each call whose errors it stands for, with the bullet that replaces it.
+When no call bullet exists for a `Forward`, an `Either` or an `EitherUnknown`, a well-formed head
+in either subsection that pairs with its callee in `callee_heads` and with no error is a callee
+placement (`record_callee_placement`), with the call bullet that replaces it.
 
 After the mismatches, `extra_bullet_findings` reports each placed bullet that is paired, a direct
 bullet with a `Direct` error or a call bullet with a callee, but documents no obligation and has no
@@ -1980,7 +1988,10 @@ Reverse checks find stale documentation, for placed bullets only:
 Messages quote a call bullet's reference as written, a link or a code span
 (`CallBullet::reference`).
 
-Misplaced bullets are reported at the bullet with the subsection they belong to. A `ProseOnly` or
+Misplaced bullets are reported at the bullet with the subsection they belong to, unless a placement
+reported them. A misplaced head under `Forwarded from calls` that pairs with no error but names a
+callee in `callee_heads`, or an error a call's error is mapped into (`mapped_call_of`), beside the
+call's bullet, is reported for removal instead (`misplaced_direct_finding`). A `ProseOnly` or
 `Empty` section in a fn whose body isn't infallible gets a no-subsection finding, and the comparison
 still runs, so each missing finding names its bullet.
 
@@ -1988,7 +1999,7 @@ Positions: missing findings are at the obligation's position. Stale, misplacemen
 findings are at the bullet's first doc line and column. Section findings are at the header or the
 section's first line. The messages are built in `check.rs` (`missing_direct_finding`,
 `missing_call_finding`, `mismatch_finding`, `mapped_placement_finding`, `extra_bullet_findings`,
-`record_callee_placement`, `stale_findings`,
+`record_callee_placement`, `misplaced_direct_finding`, `stale_findings`,
 `contract_findings` and `format_message`), and name callees as the body writes them (`Self::load`,
 `Type::func` or a bare method name).
 

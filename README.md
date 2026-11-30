@@ -75,9 +75,9 @@ its name or code.
 >   finding is replaced by its stale and missing findings, and every `errors-doc` message is
 >   reworded, so a parser of the messages needs updating.
 >
-> Phases B and C of [#23](https://github.com/y-scope/yscope-linter/issues/23) follow: the presence rule of `## Forwarded from values` and the removal of
-> the relaxations beside opaque sites, then closures passed to calls, spawned tasks and pass-through
-> helpers.
+> Phases B and C of [#23](https://github.com/y-scope/yscope-linter/issues/23) follow: the
+> presence rule of `## Forwarded from values` and the removal of the relaxations beside opaque
+> sites, then closures passed to calls, spawned tasks and pass-through helpers.
 
 > [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources

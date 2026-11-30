@@ -499,7 +499,8 @@ statement-level `allow` confirms them.
 ```
 
 Whether the subsection must be present is [pending](#pending-phases-b-and-c): today it is neither
-required nor reported.
+required nor reported, except as the fix that the no-subsection finding suggests for a prose-only
+section of a fn whose only error sources are opaque.
 
 ## Errors returned directly
 
@@ -1307,7 +1308,39 @@ So:
 * In a method chain such as `collection.find(filter).with_options(options).await?`, the last method
   and the earlier methods of the chain all match. The call at the root of the chain doesn't.
 
-The same rules match the targets of an `as` clause with the errors of the mapping.
+The same rules match the targets of an `as` clause with the errors of the mapping, but types are
+matched strictly. An error counts as already of a conversion's target type, an `as` target counts as
+naming that type or one of its variants, and an `as` target counts as naming `anyhow::Error`, only
+when both paths name the same type: after a one-segment name that the file doesn't declare is
+resolved through the file's `use` items, both are unqualified or both have the same qualifier. So a
+local `Error` converted into `anyhow::Error`, or `db::Error::Corrupted` converted into a local
+`Error`, needs its `as` clause, and ``, as [`Error`]`` doesn't document a conversion into
+`anyhow::Error`.
+
+```rust
+/// The errors of a run.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("not found")]
+    NotFound,
+}
+
+/// Runs the job.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Error::NotFound`] if the job doesn't exist.
+pub fn run() -> anyhow::Result<()> {
+    Err(Error::NotFound.into())
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:14:1: DOC002 errors-doc: `run` returns [`Error::NotFound`] directly, converted into [`anyhow::Error`], but its bullet has no `as` clause; write "* [`Error::NotFound`], as [`anyhow::Error`], if ..."
+```
 
 ```rust
 /// Runs the job.
@@ -1503,13 +1536,15 @@ belongs to, and documents what it names, so the body's error isn't reported as m
 
 * ``[`f`]'s errors`` under `Returned directly` documents a forwarded call.
 * A head such as ``[`E::V`] if ..`` under `Forwarded from calls` documents an error.
-* A head under `Returned directly` that names what the body maps a call's error into, when the call
-  has no bullet, such as ``[`Error::Sql`]`` for `.map_err(Error::Sql)`, documents the mapped call.
-  The finding says which bullet replaces it, and a head for the errors of several calls gets one
+* A head in either subsection that names what the body maps a call's error into, when the call has
+  no bullet, such as ``[`Error::Sql`]`` for `.map_err(Error::Sql)`, documents the mapped call. The
+  finding says which bullet replaces it, and a head for the errors of several calls gets one
   finding.
-* A head under `Returned directly` that names a function the body forwards, when the call has no
+* A head in either subsection that names a function the body forwards, when the call has no
   bullet, such as ``[`load`] if loading fails``, documents the call. The finding says which bullet
   replaces it.
+* Beside the call's bullet, such a head under `Forwarded from calls` is reported for removal, as
+  under [`Returned directly`](#stale-returned-directly-bullets).
 
 ```rust
 /// Runs the job.
@@ -1645,13 +1680,13 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` start the bullet with a link to the error it documents, such as "* [`Error::NotFound`] if ..." `` | A `Returned directly` bullet without a linked head. | Link the error. |
 | `` a bullet documents one error; write a bullet for each of [`E::A`] and [`E::B`] `` | Several heads in one bullet. | Split the bullet. |
 | `` write the converted error as "* [`X::V`], as [`E`], if ..." `` | An old converted head: `converted from`, `wrapping`, `(wrapped in ..)` or `(as ..)`. | Use the `as` clause. |
-| `` write "* [`g`]'s errors." under `## Forwarded from calls` `` | A bullet in the old `Forwards ..` wording. | Use the new wording. |
+| `` write "* [`g`]'s errors." under `## Forwarded from calls` `` | A bullet in the old `Forwards ..` wording. A parameter keeps its code span, as "* `tx`'s errors.". | Use the new wording. |
 | `` name the function whose errors are forwarded, as "* [`path::to::func`]'s errors." under `## Forwarded from calls` `` | An old `Forwards ..` bullet without a possessive link. | Name the function. |
 | `` this bullet names no function; write "* [`path::to::func`]'s errors." `` | A `Forwarded from calls` bullet that doesn't start with a link or a code span. | Name the function. |
 | `` this bullet names no function; write "* `decode`'s errors." `` | The same, when a code span in the bullet names a parameter of the fn. | Forward the parameter with a code span. |
 | `` a code span names a parameter, but `f` has no parameter `load`; link the function, as "* [`load`]'s errors." `` | A `Forwarded from calls` bullet that starts with a code span naming no parameter of the fn. | Link the function. |
 | `` a bullet documents one call; write a bullet for each of [`a`] and [`b`] `` | Several functions in one bullet. | Split the bullet. |
-| `` write "* [`g`]'s errors.", followed by ", as [`E::V`]" if the errors are mapped explicitly `` | A link followed by other wording than `'s errors`. | Use the wording. |
+| `` write "* [`g`]'s errors.", followed by ", as [`E::V`]" if the errors are mapped explicitly `` | A link, or a code span naming a parameter, followed by other wording than `'s errors`. The suggestion keeps the code span. | Use the wording. |
 | `` "[`tokio::task::JoinHandle`]'s errors" names a type, not a function; name the function whose errors are forwarded, or write "* [`tokio::task::JoinHandle`] if ..." under `## Returned directly` for an error the fn returns `` | The named path's last segment is UpperCamelCase. | Name the function, or move it to `Returned directly`. |
 | `` name each `as` target with an intra-doc link, such as ", as [`Error::Sql`]" `` | An `as` target that isn't a link, such as `[..]`. | Link the target. |
 | `` list the bullets without `as` before the bullets with `as`; move this bullet up `` | A bullet without `as` after one with `as`. | Reorder the bullets. |
