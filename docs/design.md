@@ -1257,7 +1257,10 @@ initializer there, records the `let` in `in_place_lets`, and puts `r` in `in_pla
 that `classify_fallible` records nothing for `r`, under the same adaptors, such as `r.context(..)`.
 A binding whose value doesn't leave, such as one only logged, keeps the scope nested, and so does
 one whose value leaves only through `r.map_err(f)`, which maps the scope's errors: `r.map_err(f)?`
-is then classified like the inline `async { .. }.await.map_err(f)?`. Visiting a body twice records
+is then classified like the inline `async { .. }.await.map_err(f)?`. A `let` closure's call whose
+value leaves under `.context(..)` or `.with_context(..)` (`has_context_adaptor`) keeps the closure
+nested too, and `r` stays a call binding of its `tail_callee`, like the inline
+`inner(1).context(..)?`. Visiting a body twice records
 nothing twice that matters: the comparison dedups obligations by `ObligationKey`, the facts other
 than `obligations` are sets, `forwarded_sites` is checked before an anyhow macro is recorded, the
 opaque sites are merged by position, and the bindings are recomputed. They come out the same unless
@@ -1698,10 +1701,13 @@ parentheses, then takes the first case that applies. An opaque site below is rec
     enclosing one is set, as for a closure passed by name, and adds the closure to `unwrapping`, so
     a shadowed binding that names the closure in its own body falls back to the `tail_callee`. It
     records the closure's exits once per `LetClosureExit` in `unwrapped_let_closures`: the closure's
-    position with the `exit_adaptor`, `binding_mapping` and conversion in effect, so a later call of
-    the same closure records nothing unless it maps or converts the errors in another way.
-    `binding_mapping` is kept, as for any in-place closure, so match-forwarding maps the body's
-    calls. `visit_stmts` takes a `let` of such a call as an in-place scope bound with `let`.
+    position with the `exit_adaptor`, `binding_mapping` and conversion in effect, and whether the
+    call leaves at `unwrapped_value_site`, so a later call of the same closure records nothing
+    unless it maps or converts the errors in another way, or may record an opaque site for a plain
+    value that the earlier call dropped. `binding_mapping` is kept, as for any in-place closure, so
+    match-forwarding maps the body's calls. `visit_stmts` takes a `let` of such a call as an
+    in-place scope bound with `let`, unless its value leaves under `.context(..)` or
+    `.with_context(..)`.
 17. Any other call or method call: `Forward(callee_of(expr))`, whose passed scopes are unwrapped as
     [Closures passed to calls](#closures-passed-to-calls) describes. A call whose callee can't be
     named, such as `(self.callback)(..)`, is an opaque site. A call of a `let` binding of a fn path
@@ -1743,7 +1749,8 @@ spellings of callable arguments:
   each such call, at any depth, in `fn_path_binding_calls`, which the check reports, and the fn path
   among `nested_callees`, so that a bullet for it isn't stale. `fn_path_binding` takes a path whose
   last segment starts with a lowercase letter or `_`, and that is qualified or names no parameter,
-  `value_origins` entry or `let` closure, and an alias of such a binding.
+  name bound by a parameter's pattern (`pattern_param_names`), `value_origins` entry or `let`
+  closure, and an alias of such a binding.
 * A closure or `async` block passed to a call is one of the call's `passed_scopes`
   (`with_callable_args`), unless `runs_passed_scopes` excludes the call, and a fn path or a callable
   parameter passed to it is one of its first spellings, as [Closures passed to

@@ -534,7 +534,7 @@ struct ClosureBinding {
 
 /// A `let` closure that a call by name in a return position unwrapped, with how the errors that
 /// leave it were mapped and converted, as [`BodyScanner::unwrapped_let_closures`] keeps it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct LetClosureExit {
     /// The position of the closure's first `|`, which identifies it.
     position: Position,
@@ -547,6 +547,10 @@ struct LetClosureExit {
 
     /// Whether the call is the operand of a `?`, which converts the closure's errors.
     converts: bool,
+
+    /// Whether the call's value leaves at [`BodyScanner::unwrapped_value_site`], where a plain
+    /// value of the closure is no opaque site.
+    is_unwrapped_value_site: bool,
 }
 
 /// What the scan knows about a fn path bound with `let name = path;`, such as
@@ -1039,8 +1043,9 @@ struct BodyScanner<'context, 'ast> {
     /// The closure, and how its exits are mapped and converted, for each `let` closure that a call
     /// by name in a return position unwrapped. A later call with an equal key records nothing, so
     /// the closure's errors are recorded once, at the first such call. A later call that maps or
-    /// converts its errors in another way runs the closure again, and the check keeps the first
-    /// position of each obligation.
+    /// converts its errors in another way, or whose plain value may be an opaque site where the
+    /// earlier call's wasn't, runs the closure again, and the check keeps the first position of
+    /// each obligation.
     unwrapped_let_closures: HashSet<LetClosureExit>,
 
     /// The site where the value of the closure passed to a call being unwrapped leaves the fn, if
@@ -2373,8 +2378,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// describes. The closure's obligations are recorded at the call, as [`Self::exit_anchor`]
     /// describes: at the `?` of a [`Site::Try`], or at the closure's name.
     ///
-    /// A closure whose exits an earlier call already recorded with the same mapping and conversion,
-    /// as [`Self::unwrapped_let_closures`] describes, records nothing again. A closure being
+    /// A closure whose exits an earlier call already recorded with an equal [`LetClosureExit`], as
+    /// [`Self::unwrapped_let_closures`] describes, records nothing again. A closure being
     /// unwrapped, which a shadowed `let` binding names in its own body, isn't unwrapped again.
     ///
     /// # Returns
@@ -2395,6 +2400,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             exit_adaptor: self.exit_adaptor.clone(),
             binding_mapping: self.binding_mapping.clone(),
             converts: site.is_try(),
+            is_unwrapped_value_site: self.unwrapped_value_site == Some(site),
         };
         if !self.unwrapped_let_closures.insert(let_closure_exit) {
             return true;
@@ -4800,18 +4806,41 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// nested scopes. The rendering of the operand of a `?` found is recorded in
     /// [`Self::try_operand_texts`].
     ///
+    /// If `rejects_context` is set, a value that leaves under `.context(..)` or
+    /// `.with_context(..)`, as [`has_context_adaptor`] decides, doesn't leave the scope, as for a
+    /// call of a `let` closure whose errors the adaptor keeps to the closure.
+    ///
     /// # Returns
     ///
     /// The site, or [`None`] if the value doesn't leave the scope.
-    fn binding_exit_site(&mut self, name: &str, stmts: &[syn::Stmt]) -> Option<Site> {
+    fn binding_exit_site(
+        &mut self,
+        name: &str,
+        stmts: &[syn::Stmt],
+        rejects_context: bool,
+    ) -> Option<Site> {
         let mut exit_finder = BindingExitFinder {
             name,
             question_position: None,
             question_operand_text: None,
             is_returned: false,
+            is_context_mapped: false,
         };
         for stmt in stmts {
             exit_finder.visit_stmt(stmt);
+        }
+        let tail = match stmts.last() {
+            Some(syn::Stmt::Expr(tail, None))
+                if is_ident_path(peel_forwarding_adaptors(tail), name) =>
+            {
+                Some(tail)
+            }
+            _ => None,
+        };
+        if rejects_context
+            && (exit_finder.is_context_mapped || tail.is_some_and(has_context_adaptor))
+        {
+            return None;
         }
         if let Some(question_position) = exit_finder.question_position {
             if let Some(text) = exit_finder.question_operand_text {
@@ -4819,11 +4848,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             return Some(Site::Try { question_position });
         }
-        let is_tail = matches!(
-            stmts.last(),
-            Some(syn::Stmt::Expr(tail, None)) if is_ident_path(peel_forwarding_adaptors(tail), name)
-        );
-        (exit_finder.is_returned || is_tail).then(|| self.return_site())
+        (exit_finder.is_returned || tail.is_some()).then(|| self.return_site())
     }
 
     /// # Returns
@@ -4930,6 +4955,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let is_qualified = expr_path.qself.is_some() || path.segments.len() > 1;
         let is_local_name = last == "self"
             || self.fn_item.param_names.contains(&last)
+            || self.fn_item.pattern_param_names.contains(&last)
             || self.value_origins.contains_key(&last)
             || self.closure_bindings.contains_key(&last);
         if !is_qualified && is_local_name {
@@ -5102,14 +5128,27 @@ impl<'ast> BodyScanner<'_, 'ast> {
         awaited_async_block(expr).is_some()
             || matches!(
                 peel_parens(expr),
-                syn::Expr::Call(call)
-                    if in_place_closure(call).is_some() || self.called_let_closure(call).is_some()
+                syn::Expr::Call(call) if in_place_closure(call).is_some()
             )
+            || self.is_let_closure_call(expr)
+    }
+
+    /// # Returns
+    ///
+    /// Whether `expr` calls a `let` closure by name, as [`Self::called_let_closure`] finds it.
+    fn is_let_closure_call(&self, expr: &syn::Expr) -> bool {
+        matches!(
+            peel_parens(expr),
+            syn::Expr::Call(call) if self.called_let_closure(call).is_some()
+        )
     }
 
     /// Visits a sequence of statements, after finding the site where the value of each `let`
     /// binding of an in-place scope, such as `let x = async { .. }.await;` or `let x = inner(1);`
-    /// of a `let` closure `inner`, as [`Self::is_in_place_scope`] decides, leaves the sequence.
+    /// of a `let` closure `inner`, as [`Self::is_in_place_scope`] decides, leaves the sequence. The
+    /// value of a `let` closure's call that leaves under `.context(..)` or `.with_context(..)`
+    /// doesn't leave it, as [`Self::binding_exit_site`] describes, so the binding stays bound to
+    /// the call.
     fn visit_stmts(&mut self, stmts: &[syn::Stmt]) {
         for (index, stmt) in stmts.iter().enumerate() {
             if let syn::Stmt::Local(local) = stmt
@@ -5120,6 +5159,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 && let Some(site) = self.binding_exit_site(
                     &pat_ident.ident.to_string(),
                     stmts.get(index + 1..).unwrap_or_default(),
+                    self.is_let_closure_call(&local_init.expr),
                 )
             {
                 if let Site::Try { question_position } = site {
@@ -5514,6 +5554,10 @@ struct BindingExitFinder<'name> {
     /// Whether a `return` returns the binding, also under the adaptors that
     /// [`peel_forwarding_adaptors`] peels.
     is_returned: bool,
+
+    /// Whether that `?` or a `return` of the binding is under `.context(..)` or
+    /// `.with_context(..)`, as [`has_context_adaptor`] decides.
+    is_context_mapped: bool,
 }
 
 impl<'node> Visit<'node> for BindingExitFinder<'_> {
@@ -5531,15 +5575,18 @@ impl<'node> Visit<'node> for BindingExitFinder<'_> {
         {
             self.question_position = Some(span::start_position(expr_try.question_token.span));
             self.question_operand_text = expr_text::render_or_last_method(&expr_try.expr);
+            self.is_context_mapped |= has_context_adaptor(&expr_try.expr);
         }
         syn::visit::visit_expr_try(self, expr_try);
     }
 
     fn visit_expr_return(&mut self, expr_return: &'node syn::ExprReturn) {
-        self.is_returned |= expr_return
-            .expr
-            .as_ref()
-            .is_some_and(|returned| is_ident_path(peel_forwarding_adaptors(returned), self.name));
+        if let Some(returned) = &expr_return.expr
+            && is_ident_path(peel_forwarding_adaptors(returned), self.name)
+        {
+            self.is_returned = true;
+            self.is_context_mapped |= has_context_adaptor(returned);
+        }
         syn::visit::visit_expr_return(self, expr_return);
     }
 }
@@ -5601,6 +5648,27 @@ fn peel_forwarding_adaptors(mut expr: &syn::Expr) -> &syn::Expr {
                 &method_call.receiver
             }
             peeled => return peeled,
+        };
+    }
+}
+
+/// # Returns
+///
+/// Whether `expr` passes its receiver on under `.context(..)` or `.with_context(..)`, among the
+/// adaptors that [`peel_forwarding_adaptors`] peels.
+fn has_context_adaptor(mut expr: &syn::Expr) -> bool {
+    loop {
+        expr = match peel_await_and_parens(expr) {
+            syn::Expr::MethodCall(method_call) if is_context_method(&method_call.method) => {
+                return true;
+            }
+            syn::Expr::MethodCall(method_call)
+                if method_call.method != "map_err"
+                    && is_error_adaptor(&method_call.method.to_string()) =>
+            {
+                &method_call.receiver
+            }
+            _ => return false,
         };
     }
 }
@@ -8748,6 +8816,18 @@ mod tests {
             ))),
             ["5:17 forward load", "5:17 forward store"]
         );
+        assert_eq!(
+            obligations_of(&subject(&format!(
+                "{inner}if a {{ return inner(1); }}\nmatch inner(2) {{\n    Ok(()) => Ok(()),\n    \
+                 Err(e) => return Err(e.into()),\n}}"
+            ))),
+            [
+                "forward load",
+                "forward store",
+                "forward load as Error",
+                "forward store as Error"
+            ]
+        );
         let direct = "let inner = |x: u32| { if x == 0 { return Err(Error::A); } Ok(()) };\n";
         assert_eq!(
             positioned_obligations_of(&subject(&format!("{direct}inner(1)?;\nreturn inner(2);"))),
@@ -8790,6 +8870,18 @@ mod tests {
             (
                 "let r = inner(1);\nif let Err(e) = r { warn(e); }\nOk(())",
                 vec![],
+            ),
+            (
+                "let r = inner(1);\nr.context(\"c\")?;\nOk(())",
+                vec!["forward store in context"],
+            ),
+            (
+                "let r = inner(1);\nreturn r.with_context(|| \"c\");",
+                vec!["forward store in context"],
+            ),
+            (
+                "let r = inner(1);\nr.map(drop).context(\"c\")",
+                vec!["forward store in context"],
             ),
         ] {
             let source_text = subject(&format!("{inner}{call}"));
@@ -8912,6 +9004,12 @@ mod tests {
         let facts = facts_of(&subject(&format!("{inner}inner(1).ok();\nOk(())")));
         assert_eq!(sites(&facts), ["2:29 Closure"]);
         assert!(!facts.has_own_depth_opaque_site());
+        let cached = "let inner = || {\nlet r = cached.clone();\nr\n};\n";
+        let facts = facts_of(&subject(&format!(
+            "{cached}retry(|| inner())?;\ninner()?;\nOk(())"
+        )));
+        assert_eq!(sites(&facts), ["7:8"]);
+        assert!(facts.has_own_depth_opaque_site());
     }
 
     #[test]
@@ -9007,6 +9105,11 @@ mod tests {
                 vec!["forward f"],
             ),
             (
+                "fn subject((cb, _x): (Cb, u32)) -> Result<(), Error> {\nlet f = cb;\nf()\n}"
+                    .to_owned(),
+                vec!["forward f"],
+            ),
+            (
                 subject("let f = Error::Io;\nreturn Err(f(e));"),
                 vec!["helper-error f ?"],
             ),
@@ -9027,6 +9130,27 @@ mod tests {
             assert_eq!(facts.fn_path_binding_calls, [], "`{source_text}`");
             assert_eq!(obligations_of(&source_text), expected, "`{source_text}`");
         }
+    }
+
+    #[test]
+    fn let_bound_fn_paths_shadowed_in_inner_scopes_return_after_the_scope() {
+        for body in [
+            "let f = fs::read;\n{ let f = |p| load(p); f(1)?; }\nf(p)?;\nOk(())",
+            "let f = fs::read;\nlet g = |f: u32| load(f);\nf(p)?;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(
+                fn_path_binding_calls_of(&source_text),
+                ["4:1 f fs::read"],
+                "`{body}`"
+            );
+        }
+        assert_eq!(
+            obligations_of(&subject(
+                "let f = fs::read;\n{ let f = |p| load(p); f(1)?; }\nf(p)?;\nOk(())"
+            )),
+            ["forward load"]
+        );
     }
 
     #[test]

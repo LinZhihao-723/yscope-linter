@@ -128,9 +128,11 @@ Sites are reported at every depth of the fn's body:
   tasks](errors-doc.md#spawned-tasks) describes. Their errors leave the fn. So do the in-place
   scopes bound with `let`, such as `let r = async { .. }.await;`, `let r = (|| { .. })();` or
   `let r = inner(1);` of a `let` closure `inner`, when a later `r?`, `return r` or tail `r` passes
-  the value on, under error adaptors such as `.context(..)` but not `.map_err(..)`. The binding
-  itself is then no site. A value that leaves only through `r.map_err(f)` has its errors mapped, so
-  the scope stays nested, as in `async { .. }.await.map_err(f)?`.
+  the value on, under error adaptors such as `.context(..)` but not `.map_err(..)`, and for a `let`
+  closure's call, not `.context(..)` or `.with_context(..)` either. The binding itself is then no
+  site. A value that leaves only through `r.map_err(f)` has its errors mapped, so the scope stays
+  nested, as in `async { .. }.await.map_err(f)?`, and so does a `let` closure's value that leaves
+  through `r.context(..)`, as in `inner(1).context(..)?`.
 * Other closures, such as the ones passed to iterator and stream adaptors, to a call whose result
   the fn handles itself, or to a `tokio::spawn` whose task the fn doesn't await, the `let` closures
   whose calls the fn handles itself or maps with `.context(..)`, `.with_context(..)` or
@@ -401,6 +403,11 @@ The rule is new and runs by default. To migrate a workspace:
   is `Some(..)` or `None`, or the method it is passed to needs an `Option`, as `.filter_map(..)`
   does. So `.map(|x| { let p = x.parent?; p.checked_add(1) })` reports `x.parent?`. Confirm the
   site, or write the closure's return type.
+* A `let` closure or a closure that runs in place, called under `.context(..)`, `.with_context(..)`
+  or `.map_err(..)`, keeps its sites to itself. When its value isn't a call, such as
+  `|x| { load(x)?; Ok(1) }`, the call `inner(1).context(..)?` is itself an opaque site at the fn's
+  own depth, even if every error in the closure is named. Call it without the adaptor, or confirm
+  the site.
 * A call of a callback in a field, such as `(self.on_archive)(..)?`, is an opaque site.
 * A `let` of an `if` or a `match` whose branches are different calls isn't a binding of the calls,
   so `r` after `let r = if c { a() } else { b() };` is an opaque site. Return the calls from the

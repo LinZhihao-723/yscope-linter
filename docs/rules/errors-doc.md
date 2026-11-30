@@ -1260,8 +1260,11 @@ These calls keep the closure's errors to it, as they keep those of a closure tha
 * A call whose result the fn handles itself, such as `if inner(1).is_err() { .. }` or
   `let r = inner(1); if let Err(e) = r { .. }`.
 * A call under `.context(..)`, `.with_context(..)` or `.map_err(..)`, such as
-  `inner(1).context("..")?`. Only the call in the closure's value is forwarded then, after peeling
-  its own adaptors, and mapped by the adaptor at the call.
+  `inner(1).context("..")?`, or one whose value is bound with `let` and leaves the fn under one,
+  such as `let r = inner(1); r.context("..")?`. Only the call in the closure's value is forwarded
+  then, after peeling its own adaptors, and mapped by the adaptor at the call. When the closure's
+  value isn't a call, the call is an opaque site, as [Known limits and when to
+  suppress](errors-doc-opaque.md#known-limits-and-when-to-suppress) describes.
 
 The second differs from a `let` closure passed by name to a call under an adaptor, such as
 `retry(attempt).map_err(Error::Retry)?`, which [Closures passed to a
@@ -2102,9 +2105,10 @@ example.rs:12:1: DOC002 errors-doc: [`Error::Closed`] documents an error rather 
 ## Diagnostics
 
 Every diagnostic has the code `errors-doc`. Each one is reported once per error or callee, at its
-first site:
+first site, except an unfollowed binding, which is reported at each call:
 
 * Missing errors point at the site: the `?`, the `Err`, the `ok_or` method, or the callee's name.
+* Unfollowed bindings point at the binding's name in the call.
 * Stale, wrong-placement, `as` and format findings point at the bullet.
 * Section and subsection findings point at the header or the section's first line.
 
@@ -2278,6 +2282,12 @@ example.rs:7:1: DOC002 errors-doc: this bullet names no function; write "* `deco
 example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`, but `Forwarded from calls` has no bullet for it; add "* `decode`'s errors."
 ```
 
+### Unfollowed bindings
+
+| Message | Cause | Fix |
+| ------- | ----- | --- |
+| `` `f` calls `p` through `b`, a `let` binding that `errors-doc` doesn't follow; call `p` directly `` | The body calls `b`, a `let` binding of the fn path `p`, such as `fetch(self, a)` after `let fetch = Self::load;`. The call forwards nothing. See [Closures called by name](#closures-called-by-name). | Call `p` directly, as in `Self::load(self, a)`, and document its errors. |
+
 ### Contract findings
 
 | Message | Cause | Fix |
@@ -2297,11 +2307,6 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
 * `` parse-error: can't tell whether this file is a `#[cfg(test)]` module: ... ``: the rule skips
   test code, and the parent file can't be read or parsed. See [Which fns are
   checked](#which-fns-are-checked).
-* `` `f` calls `Self::load` through `fetch`, a `let` binding that `errors-doc` doesn't follow; call `Self::load` directly ``:
-  the body calls a `let` binding of a fn path, such as `fetch(self, a)` after
-  `let fetch = Self::load;`, which the rule doesn't follow to the fn. Call the fn path directly, as
-  in `Self::load(self, a)`, and document its errors. See [Closures called by
-  name](#closures-called-by-name).
 
 ## Migrating
 
@@ -2429,11 +2434,12 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   * Its result is bound with `let` and handled:
     `let result = (|| ..)(); if let Err(e) = result { .. }`.
   * Its call is under `.context(..)`, `.with_context(..)` or `.map_err(..)`, as in
-    `(|| ..)().context(..)?` or `inner(1).context(..)?`. Only the call in the closure's value is
-    required. A `let` closure passed by name to a call under such an adaptor is unwrapped instead,
-    as [Closures passed to a call](#closures-passed-to-a-call) describes.
-* An adaptor where the value of `let result = (|| ..)();` or `let result = inner(1);` leaves the fn,
-  as in `return result.context(..)`, is ignored, so the closure's errors are required unmapped.
+    `(|| ..)().context(..)?` or `inner(1).context(..)?`, or the value of `let result = inner(1);`
+    leaves the fn under one, as in `return result.context(..)`. Only the call in the closure's value
+    is required. A `let` closure passed by name to a call under such an adaptor is unwrapped
+    instead, as [Closures passed to a call](#closures-passed-to-a-call) describes.
+* An adaptor where the value of `let result = (|| ..)();` leaves the fn, as in
+  `return result.context(..)`, is ignored, so the closure's errors are required unmapped.
 * An `async` `let` closure, or one whose body is an async block, isn't run by its call, so the call
   forwards only the callee of the closure's value.
 * Any fn whose last segment is `scope` or `block_in_place` and whose only argument is a closure is

@@ -7,6 +7,7 @@ use syn::visit::Visit;
 use crate::line_ranges::LineSpan;
 use crate::rules::errors_doc::known_apis;
 use crate::rules::errors_doc::symbol::SymbolScope;
+use crate::syntax::patterns;
 use crate::syntax::span;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::test_code;
@@ -34,6 +35,10 @@ pub struct FnItem<'ast> {
 
     /// The names of the fn's parameters that are plain identifiers.
     pub param_names: Vec<String>,
+
+    /// The names that the fn's parameters bind with other patterns, such as `cb` of
+    /// `(cb, _x): (Cb, u32)`.
+    pub pattern_param_names: Vec<String>,
 
     /// The names of the parameters among [`Self::param_names`] whose type is callable or a future,
     /// as [`is_callable_type`] decides.
@@ -193,6 +198,17 @@ impl<'ast> ItemWalker<'ast> {
             .map(|(name, _)| name.clone())
             .collect();
         let param_names = typed_params.into_iter().map(|(name, _)| name).collect();
+        let pattern_param_names = sig
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                syn::FnArg::Typed(pat_type) if !matches!(&*pat_type.pat, syn::Pat::Ident(_)) => {
+                    Some(patterns::idents(&pat_type.pat))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
         let imports_anyhow_result = self.module_imports.iter().any(|imports| *imports);
         let own_error_type = own_error_type(result_path, imports_anyhow_result).map(|error_type| {
             match &context.impl_self_type {
@@ -209,6 +225,7 @@ impl<'ast> ItemWalker<'ast> {
             block: scanned_block,
             is_declaration: block.is_none(),
             param_names,
+            pattern_param_names,
             callable_params,
             scope: SymbolScope::new(context.self_names, generic_params),
             is_associated: context.is_associated,
