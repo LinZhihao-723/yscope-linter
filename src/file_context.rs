@@ -151,10 +151,10 @@ impl<'source> FileContext<'source> {
         verdict.is_test_module
     }
 
-    /// Decides whether a statement-level `allow` that names `rule_id`, a rule confirmed per
-    /// statement, by its name or code covers `line`, as [`Self::finish`] decides it for a
-    /// diagnostic without a fn header: an `allow` in a fn's header doesn't count, and an own-line
-    /// `allow` covers the statement below it through its end.
+    /// Decides whether a statement-level `allow` that names `rule_id` by its name or code covers
+    /// `line`, for a rule confirmed per statement, as [`Self::finish`] decides it for a diagnostic
+    /// without a fn header: an `allow` in a fn's header doesn't count, and an own-line `allow`
+    /// covers the statement below it through its end.
     ///
     /// # Returns
     ///
