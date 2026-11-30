@@ -1565,8 +1565,9 @@ A helper given a call's error is a pass-through only at the call sites of the fo
 `match` or an `if let` on the call (`ErrBinding::is_arm`), unconverted and at the error parameter,
 and records the call's bound forward and a `Direct` for each built error. `classify_mapper` gives
 `Mapper::PassThrough { built }` for `.map_err(name)` of a helper without other parameters and for
-`.map_err(|e| name(e, ..))` with `e` at the error parameter, unless a `let` of the closure's body
-binds `e` again (`let_bound_names`), which `record_mapped_forward` records the same way. Any other
+`.map_err(|e| name(e, ..))` with `e` at the error parameter, unless `e` is a `mut` binding or a
+`let` of the closure's body binds it again (`closure_error_parameter`), which
+`record_mapped_forward` records the same way. Any other
 helper given a call's error is a mapper: an `Either` with the errors it builds when `Mapper`
 resolves it, and an `EitherUnknown` otherwise. So
 `Err(e) => return Err(self.classify(chunk, e).await)` in `match insert(..).await` maps `insert` into

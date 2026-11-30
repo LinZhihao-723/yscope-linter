@@ -5422,13 +5422,18 @@ mod tests {
 
         let shadowed = "    insert().map_err(|e| {\n        let e = Error::Other;\n        \
                         classify(e)\n    })";
-        assert_eq!(
-            checked(&source_text(shadowed, &["[`insert`]'s errors."])),
-            [
-                "19:1: `subject` maps errors from `insert` into [`Error::Invalid`], but its \
-                 bullet has no `as` clause; write \"* [`insert`]'s errors, as \
-                 [`Error::Invalid`].\""
-            ]
-        );
+        let mutated = "    insert().map_err(|mut e| {\n        e = Error::Other;\n        \
+                       classify(e)\n    })";
+        for body in [shadowed, mutated] {
+            assert_eq!(
+                checked(&source_text(body, &["[`insert`]'s errors."])),
+                [
+                    "19:1: `subject` maps errors from `insert` into [`Error::Invalid`], but its \
+                     bullet has no `as` clause; write \"* [`insert`]'s errors, as \
+                     [`Error::Invalid`].\""
+                ],
+                "{body}"
+            );
+        }
     }
 }

@@ -1482,7 +1482,8 @@ The rule treats a fn as a pass-through helper only when all of these hold, so it
   a `mut` field of a destructuring or arm.
 * **Call site:** the helper is applied to the callee's error as `Err(name(e))` in an `Err(e)` arm of
   a `match` or an `if let` on the call, as `.map_err(name)` if it has no other parameter, or as
-  `.map_err(|e| name(e, ..))` where no `let` of the closure's body binds `e` again.
+  `.map_err(|e| name(e, ..))` where `e` isn't a `mut` binding and no `let` of the closure's body
+  binds it again.
 
 A helper that fails any of these is a mapper of the call: the errors it builds are the call's `as`
 targets if the rule resolves it, and it is an unresolved mapper otherwise, whose bullet needs an

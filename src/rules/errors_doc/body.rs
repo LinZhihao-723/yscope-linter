@@ -3749,8 +3749,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   qualifies it, passed by name with no other parameter, or called by a closure with the
     ///   closure's parameter as its error parameter, such as `|e| classify(e, &row)`, passes the
     ///   error on or builds its errors.
-    /// * A closure's parameter is no longer the error once a `let` of the closure's body binds its
-    ///   name again.
+    /// * A closure's parameter is the error only as [`closure_error_parameter`] decides.
     /// * A fn path qualified by a module, such as `other::helper`, is a mapper the scan can't
     ///   resolve.
     /// * Any other path or closure value builds the errors that [`Self::classify_error`] finds with
@@ -3794,8 +3793,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             syn::Expr::Closure(closure) => {
                 let body = peel_block_tail(&closure.body);
-                let parameter = closure_parameter(closure)
-                    .filter(|parameter| !let_bound_names(&closure.body).contains(parameter));
+                let parameter = closure_error_parameter(closure);
                 if let Some(parameter) = &parameter
                     && is_conversion_of(body, parameter)
                 {
@@ -5880,6 +5878,23 @@ fn closure_parameter(closure: &syn::ExprClosure) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// # Returns
+///
+/// The name of `closure`'s one parameter while it holds the error that the closure is given
+/// unchanged, or [`None`] if the parameter isn't a plain immutable identifier, since a `mut`
+/// binding may be changed before it is used, or if a `let` of the closure's body binds its name
+/// again.
+fn closure_error_parameter(closure: &syn::ExprClosure) -> Option<String> {
+    let syn::Pat::Ident(pat_ident) = peel_pat_type(closure.inputs.first()?) else {
+        return None;
+    };
+    if pat_ident.mutability.is_some() || pat_ident.by_ref.is_some() {
+        return None;
+    }
+    closure_parameter(closure)
+        .filter(|parameter| !let_bound_names(&closure.body).contains(parameter))
 }
 
 /// # Returns
