@@ -992,10 +992,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let is_of_target = match explicit {
                 Mapping::Converted {
                     target: Some(target),
-                } => error
-                    .error_type
-                    .as_ref()
-                    .is_some_and(|error_type| error_type.matches_type(target)),
+                } => error.error_type.as_ref().is_some_and(|error_type| {
+                    self.file_index
+                        .names_same_type(&self.fn_item.scope, error_type, target)
+                }),
                 _ => false,
             };
             let (error, is_respelled) = self.convert_error(error, converts, false);

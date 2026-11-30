@@ -225,6 +225,29 @@ pub struct FormatFinding {
     pub position: Position,
 }
 
+/// A function that a bullet names: a link, or a parameter in a code span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalleeReference {
+    pub path: SymbolPath,
+
+    /// Whether the bullet names the function in a bare code span rather than a link.
+    pub is_code_span: bool,
+}
+
+impl CalleeReference {
+    /// # Returns
+    ///
+    /// The reference as a bullet writes it: a link, such as ``[`load`]``, or a code span, such as
+    /// `` `tx` ``.
+    pub fn quoted(&self) -> String {
+        if self.is_code_span {
+            format!("`{}`", self.path)
+        } else {
+            format!("[`{}`]", self.path)
+        }
+    }
+}
+
 /// The kinds of [`FormatFinding`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatFindingKind {
@@ -271,7 +294,7 @@ pub enum FormatFindingKind {
     },
 
     /// A bullet in the old `Forwards ..` wording, naming `callee` if it has a possessive reference.
-    OldForwardsBullet { callee: Option<SymbolPath> },
+    OldForwardsBullet { callee: Option<CalleeReference> },
 
     /// A `Forwarded from calls` bullet names no function. `code_names` are the one-segment bare
     /// code spans in it, such as `` `decode` ``, which may name a callable parameter.
@@ -286,7 +309,7 @@ pub enum FormatFindingKind {
 
     /// A `Forwarded from calls` bullet that names `callee` isn't worded ``[`callee`]'s errors``,
     /// optionally followed by an `as` clause and by free text after a comma.
-    MalformedCallBullet { callee: SymbolPath },
+    MalformedCallBullet { callee: CalleeReference },
 
     /// An `as` target isn't a linked path, such as a literal `[..]`.
     UnlinkedAsTarget,
@@ -774,16 +797,26 @@ impl SectionReader<'_> {
         let callee_reference = references
             .iter()
             .find(|reference| text[reference.end..].starts_with('\''));
-        let callee = callee_reference.and_then(|reference| SymbolPath::parse(&reference.path_text));
+        let callee = callee_reference.and_then(|reference| {
+            Some(CalleeReference {
+                path: SymbolPath::parse(&reference.path_text)?,
+                is_code_span: reference.kind == ReferenceKind::BareCode,
+            })
+        });
         self.push_finding(
             FormatFindingKind::OldForwardsBullet {
                 callee: callee.clone(),
             },
             bullet.position,
         );
-        if let (Some(callee), Some(reference)) = (callee, callee_reference) {
-            let is_code_span = reference.kind == ReferenceKind::BareCode;
-            self.push_call(callee, is_code_span, None, BulletStatus::Malformed, bullet);
+        if let Some(callee) = callee {
+            self.push_call(
+                callee.path,
+                callee.is_code_span,
+                None,
+                BulletStatus::Malformed,
+                bullet,
+            );
         }
     }
 
@@ -792,7 +825,10 @@ impl SectionReader<'_> {
     fn push_malformed_call(&mut self, callee: SymbolPath, is_code_span: bool, bullet: &Bullet) {
         self.push_finding(
             FormatFindingKind::MalformedCallBullet {
-                callee: callee.clone(),
+                callee: CalleeReference {
+                    path: callee.clone(),
+                    is_code_span,
+                },
             },
             bullet.position,
         );
@@ -1028,6 +1064,16 @@ mod tests {
 
     /// # Returns
     ///
+    /// A linked callee reference to `text`, parsed as [`path`] parses it.
+    fn link(text: &str) -> CalleeReference {
+        CalleeReference {
+            path: path(text),
+            is_code_span: false,
+        }
+    }
+
+    /// # Returns
+    ///
     /// Each of `texts` parsed as a symbol path, as [`path`] parses it.
     fn paths(texts: &[&str]) -> Vec<SymbolPath> {
         texts.iter().map(|text| path(text)).collect()
@@ -1242,7 +1288,7 @@ mod tests {
                 ),
                 (
                     FormatFindingKind::OldForwardsBullet {
-                        callee: Some(path("f"))
+                        callee: Some(link("f"))
                     },
                     10
                 ),
@@ -1356,12 +1402,12 @@ mod tests {
             [
                 (
                     FormatFindingKind::OldForwardsBullet {
-                        callee: Some(path("f"))
+                        callee: Some(link("f"))
                     },
                     5
                 ),
                 (
-                    FormatFindingKind::MalformedCallBullet { callee: path("g") },
+                    FormatFindingKind::MalformedCallBullet { callee: link("g") },
                     6
                 ),
                 (
@@ -1385,13 +1431,44 @@ mod tests {
                 (FormatFindingKind::CallBulletOrder, 11),
                 (FormatFindingKind::UnlinkedAsTarget, 12),
                 (
-                    FormatFindingKind::MalformedCallBullet { callee: path("h") },
+                    FormatFindingKind::MalformedCallBullet { callee: link("h") },
                     13
                 ),
             ]
         );
         assert_eq!(direct_heads(&section), [("E::V".to_owned(), None)]);
         assert_eq!(section.direct_bullets[0].status, BulletStatus::Misplaced);
+    }
+
+    #[test]
+    fn callee_references_in_format_findings_keep_their_code_span() {
+        let section = section(&under(
+            FORWARDED_FROM_CALLS,
+            &["Forwards `tx`'s return values on failure.", "`rx`' errors."],
+        ));
+        let code_span = |text: &str| CalleeReference {
+            path: path(text),
+            is_code_span: true,
+        };
+        assert_eq!(
+            finding_kinds(&section),
+            [
+                (
+                    FormatFindingKind::OldForwardsBullet {
+                        callee: Some(code_span("tx"))
+                    },
+                    5
+                ),
+                (
+                    FormatFindingKind::MalformedCallBullet {
+                        callee: code_span("rx")
+                    },
+                    6
+                ),
+            ]
+        );
+        assert_eq!(code_span("tx").quoted(), "`tx`");
+        assert_eq!(link("load").quoted(), "[`load`]");
     }
 
     #[test]
