@@ -169,7 +169,8 @@ its name or code.
 >   bullet, where it was an opaque site before, and a handle or a callable parameter shadowed in an
 >   inner scope stays what it was outside it. A variable assigned after its `let`, such as the `r`
 >   of `let mut r = first(); if c { r = second(); } r`, is an opaque site, where it forwarded
->   `first` before.
+>   `first` before, unless each assignment is a call of the same callee with the same error
+>   adaptor, such as the `r = attempt();` of a retry loop.
 > * A pass-through helper needs the location, signature, body and call site that [Pass-through
 >   helpers](docs/rules/errors-doc.md#pass-through-helpers) lists. Any other helper given a call's
 >   error, such as an `async` helper, a `self.` method, a helper given the error of a `let`-`else`,

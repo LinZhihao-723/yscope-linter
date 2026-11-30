@@ -1312,9 +1312,11 @@ The hooks that drive classification:
 * `visit_expr_match` and `visit_expr_if` apply [match-forwarding](#match-forwarding), looking
   through `&&` let-chains.
 * `visit_local` records [`let` bindings](#bindings), and `visit_expr_assign` records an assignment
-  (`record_assignment`): it keeps a query builder binding across `query = query.bind(..)`, and
-  otherwise ends the closure, error, call and sink bindings of the name and untraces a spawned
-  task's handle, so the name's later sites are opaque.
+  (`record_assignment`): it keeps a query builder binding across `query = query.bind(..)`, and a
+  call binding assigned a call of the same callee with an equal adaptor and no passed closure
+  (`CallBinding::is_same_call`), such as the `r = attempt();` of a retry loop, and otherwise ends
+  the closure, error, call and sink bindings of the name and untraces a spawned task's handle, so
+  the name's later sites are opaque.
 * `visit_macro` dispatches to [macro handling](#macros).
 
 These hooks run at every depth, so nested scopes record their nested callees and their opaque sites,

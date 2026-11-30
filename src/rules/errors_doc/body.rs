@@ -563,7 +563,7 @@ struct RecordedSite {
 }
 
 /// How a `map_err` argument transforms an error.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Mapper {
     /// A closure returning its parameter, `|e| e`.
     Identity,
@@ -593,8 +593,21 @@ struct CallBinding {
     adaptor: BoundAdaptor,
 }
 
+impl CallBinding {
+    /// # Returns
+    ///
+    /// Whether `self` and `other` bind the errors of the same callee, mapped by equal adaptors,
+    /// where neither call is given a closure or an async block that is part of the fn.
+    fn is_same_call(&self, other: &Self) -> bool {
+        self.callee.spellings == other.callee.spellings
+            && self.callee.passed_scopes.is_empty()
+            && other.callee.passed_scopes.is_empty()
+            && self.adaptor == other.adaptor
+    }
+}
+
 /// The error adaptor of a bound call, the outermost one after peeling the pass-through adaptors.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum BoundAdaptor {
     /// No `.map_err(..)`, `.context(..)` or `.with_context(..)`: the error is bound unchanged.
     None,
@@ -2198,9 +2211,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Records the assignment `expr_assign` to a local binding. It keeps a query builder binding
-    /// across `query = query.bind(..)`, and a binding assigned another value is untraced from then
-    /// on: it is bound to no closure, error or call, and a spawned task's handle no longer traces
-    /// to its spawn call.
+    /// across `query = query.bind(..)`, and a call binding assigned a call of the same callee with
+    /// the same error adaptor, as [`CallBinding::is_same_call`] decides, such as the
+    /// `result = attempt();` of a retry loop. A binding assigned another value is untraced from
+    /// then on: it is bound to no closure, error or call, and a spawned task's handle no longer
+    /// traces to its spawn call.
     fn record_assignment(&mut self, expr_assign: &syn::ExprAssign) {
         let syn::Expr::Path(expr_path) = peel_parens(&expr_assign.left) else {
             return;
@@ -2209,6 +2224,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         };
         let name = ident.to_string();
+        if is_call(&expr_assign.right)
+            && let Some(call_binding) = self.call_bindings.get(&name)
+            && self
+                .call_binding_of(&expr_assign.right)
+                .is_some_and(|assigned| call_binding.is_same_call(&assigned))
+        {
+            return;
+        }
         if let Some(origin) = self.value_origins.get_mut(&name) {
             UNTRACED_ORIGIN.clone_into(origin);
         }
@@ -9402,6 +9425,50 @@ mod tests {
             ),
             (
                 "let mut r = first();\nif c {\nr = second();\n}\nr",
+                &[],
+                &["`r` returns an error whose source can't be traced"],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(
+                obligations_of(&source_text),
+                expected_obligations,
+                "`{body}`"
+            );
+            assert_eq!(
+                descriptions_of(&source_text),
+                expected_descriptions,
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn call_bindings_reassigned_the_same_call_keep_forwarding_it() {
+        for (body, expected_obligations, expected_descriptions) in [
+            (
+                "let mut r = load();\nfor _ in 0..3 {\nif r.is_ok() {\nbreak;\n}\nr = \
+                 load();\n}\nr",
+                &["forward load"][..],
+                &[][..],
+            ),
+            (
+                "let mut r = fetch(1);\nr = fetch(2);\nr?;\nOk(())",
+                &["forward fetch"],
+                &[],
+            ),
+            (
+                "let mut r = load().map_err(Error::Io);\nr = load().map_err(Error::Io);\nr",
+                &["either load Error::Io"],
+                &[],
+            ),
+            (
+                "let mut r = load();\nr = load().map_err(Error::Io);\nr",
+                &[],
+                &["`r` returns an error whose source can't be traced"],
+            ),
+            (
+                "let mut r = retry(|| load());\nr = retry(|| load());\nr",
                 &[],
                 &["`r` returns an error whose source can't be traced"],
             ),

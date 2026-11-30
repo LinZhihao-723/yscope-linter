@@ -2104,7 +2104,10 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   constructor or a resolved helper builds, are opaque. The rule requires no bullet for them, and
   [`errors-doc-opaque`](errors-doc-opaque.md) reports their sites for confirmation. Examples:
   * A variable reassigned after its `let`, such as the `r` of
-    `let mut r = first(); if c { r = second(); } r`, or a task handle assigned another handle.
+    `let mut r = first(); if c { r = second(); } r`, or a task handle assigned another handle. A
+    call binding assigned a call of the same callee with the same error adaptor, such as the `r`
+    of a retry loop that runs `r = attempt();`, keeps forwarding the callee, unless the call is
+    given a closure or an async block, such as `retry(|| ..)`.
   * An `Err(..)` bound with `let` and returned later, such as `let r = Err(Error::A); r`.
   * A binding of a `select!` arm, such as the `result` of `result = self.scan() => result?`.
   * A binding of an `if` or a `match` whose branches are different calls, such as
