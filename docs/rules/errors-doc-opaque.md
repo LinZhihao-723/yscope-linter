@@ -402,13 +402,6 @@ The rule is new and runs by default. To migrate a workspace:
   is `Some(..)` or `None`, or the method it is passed to needs an `Option`, as `.filter_map(..)`
   does. So `.map(|x| { let p = x.parent?; p.checked_add(1) })` reports `x.parent?`. Confirm the
   site, or write the closure's return type.
-* Name bindings are flat per fn, not scoped to blocks or closures: a `let` inside a nested block or
-  a closure replaces the outer binding of the same name for the rest of the fn. So in
-  `let r = load(); items.iter().map(|x| { let r = x.res.clone(); r }); r?`, the last `r?` is an
-  opaque site instead of a forward of `load`. Rename the inner binding. Only the origins that
-  messages name end with their block: in
-  `let date = load(); if c { let date = other()?; .. } else { date?; .. }`, `date?` is an opaque
-  site, and its message says that `date` is bound from `load()`.
 * A `let` closure that the fn calls, such as `let attempt = |x| { load(x)?; .. }; attempt(1)?`,
   keeps its sites in a closure until
   [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22) checks its body at

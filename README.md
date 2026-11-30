@@ -131,7 +131,7 @@ its name or code.
 > [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). Phase C, in the note below,
 > attributes the join error and the task's errors of a traceable spawned task, which moves them back
 > under `## Returned directly` and `## Forwarded from calls`, and checks the closures passed to
-> calls. The sites of `let` closures stay nested until
+> calls. The sites of a `let` closure that the fn calls stay nested until
 > [#22](https://github.com/y-scope/yscope-linter/issues/22). The bindings of `select!` arms and the
 > outputs of `tokio::join!(..)` stay opaque; attributing them to their futures is a later change,
 > which may move their bullets back under `## Forwarded from calls`.
@@ -144,11 +144,11 @@ its name or code.
 >   `retry(3, || ..)`, is part of the fn when it has an exit. Its calls and the errors it builds
 >   need bullets beside the call's bullet, mapped as the call's adaptor maps the call, and its
 >   opaque sites are at the fn's own depth, so a confirmed one requires `## Forwarded from values`.
->   A `let` closure passed by name and an async block passed to a call count too. The rule assumes
->   that the function passes the closure's errors on unchanged; where it doesn't, suppress the
->   call's findings with a statement-level `allow(errors-doc)` whose reason says what the function
->   does. A bullet for the call no longer stands in for the closure's errors, nor the other way
->   around, and the message "`f` forwards errors from `g`, whose closures return .." is gone. A
+>   A `let` closure passed by name and an async block written in the call count too. The rule
+>   assumes that the function passes the closure's errors on unchanged; where it doesn't, suppress
+>   the call's findings with a statement-level `allow(errors-doc)` whose reason says what the
+>   function does. A bullet for the call no longer stands in for the closure's errors, nor the other
+>   way around, and the message "`f` forwards errors from `g`, whose closures return .." is gone. A
 >   closure's value no longer spells the call, so ``[`Client::start_job`]'s errors.`` no longer
 >   documents `call_with_retry(cfg, || client.start_job(..))`.
 > * A spawned task that the fn awaits or joins in a return position, spawned with one argument
@@ -158,9 +158,14 @@ its name or code.
 >   ``[`tokio::task::JoinError`], as [`Error::TaskJoin`], if ..``. A head that names the mapping's
 >   target, such as ``[`Error::TaskJoin`] if ..``, is reported. The task's own error is forwarded
 >   from what the task runs, so ``[`upload`]'s errors.`` is required for
->   `tokio::spawn(upload(job))`, and its closure or async block is checked as the fn's own. A bullet
->   for the spawn fn is stale. The opaque sites of the `.await` are gone, so their confirmations are
->   reported as unused (`LNT003`), and `## Forwarded from values` may become unneeded.
+>   `tokio::spawn(upload(job))`, also as `tokio::spawn(upload(job).in_current_span())`, and its
+>   closure or async block is checked as the fn's own. A bullet for the spawn fn is stale. The
+>   opaque sites of the `.await` are gone, so their confirmations are reported as unused
+>   (`LNT003`), and `## Forwarded from values` may become unneeded.
+> * A `let` inside a block, a closure or an async block binds its name only until that scope ends.
+>   So after `let r = load(); { let r = other(); .. }`, a later `r?` forwards `load` and needs its
+>   bullet, where it was an opaque site before, and a handle or a callable parameter shadowed in an
+>   inner scope stays what it was outside it.
 > * A pass-through helper needs the location, signature, body and call site that [Pass-through
 >   helpers](docs/rules/errors-doc.md#pass-through-helpers) lists. Any other helper given a call's
 >   error, such as an `async` helper, a `self.` method, a helper given the error of a `let`-`else`,

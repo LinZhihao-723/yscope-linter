@@ -1168,8 +1168,9 @@ The fix adds ``* [`Error::Closed`] if the client is closed.`` under `Returned di
 
 * each closure of a call that takes several, such as `with_both(|| load(), |x| store(x))`;
 * a `let` closure passed by name, such as `retry(3, attempt)` or `retry(3, &attempt)`;
-* an async block passed to a call, such as `self.spawn_body(async move { .. })`, also behind
-  `Box::pin(..)` or `.boxed()`, and a closure whose body is one;
+* an async block written in the call, such as `self.spawn_body(async move { .. })`, also behind
+  `Box::pin(..)` or `.boxed()`, and a closure whose body is one, but not an async block bound with
+  `let` and passed by name;
 * a closure passed to a call inside an unwrapped closure, as in `outer(|| inner(|| load()))`, as
   long as each call is in a return position.
 
@@ -1259,8 +1260,7 @@ are attributed by fixed rules:
 
   | Spawn fn | Failure of the task | Head |
   | --- | --- | --- |
-  | `tokio::spawn`, `tokio::task::spawn_blocking` | `handle.await` | ``[`tokio::task::JoinError`]``
-  |
+  | `tokio::spawn`, `tokio::task::spawn_blocking` | `handle.await` | ``[`tokio::task::JoinError`]`` |
   | `std::thread::spawn` | `handle.join()` | ``[`std::thread::Result`]`` |
 
   For a thread, the error is a panic payload, `Box<dyn Any + Send>`, which can't be linked, so the
@@ -1269,15 +1269,20 @@ are attributed by fixed rules:
   ``[`tokio::spawn`]'s errors.``, is stale.
 * **The task's own error** leaves the fn at the outer `?` of `handle.await??`, or as the value of a
   tail `handle.await?`, and is forwarded from what the task runs: a call, such as
-  `spawn(run_indexer(cfg))`, forwards `run_indexer`, and so does a fn path, such as
-  `spawn_blocking(compute)`, or a variable bound to a call. A closure or an async block, such as
+  `spawn(run_indexer(cfg))`, forwards `run_indexer`, and so does a variable bound to a call, or a fn
+  path that the file declares, that is qualified or that names a callable parameter, such as
+  `spawn_blocking(compute)` with a `compute` of the file. A closure or an async block, such as
   `spawn(async move { .. })` or `spawn_blocking(move || ..)`, is unwrapped like one that runs in
-  place: its exits are documented in the fn's subsections. A task that runs anything else, such as a
-  field, is an opaque site.
+  place: its exits are documented in the fn's subsections. The future wrappers `.instrument(..)`,
+  `.in_current_span()`, `.with_subscriber(..)`, `.with_current_subscriber()`, `.boxed()`,
+  `.boxed_local()` and `Box::pin(..)` around what the task runs don't count, so
+  `spawn(run_indexer(cfg).in_current_span())` forwards `run_indexer` too. A task that runs anything
+  else, such as a field or an imported fn named by an unqualified path, is an opaque site.
 * **Traceable** means: the spawn fn or method is called with one argument, the call is the awaited
   or joined expression itself, as in `tokio::spawn(..).await`, or is bound with `let` and awaited or
-  joined in the same fn, and the `.await` or `.join()` is in a return position, also under error
-  adaptors, as in `handle.await.map_err(Error::Join)??`.
+  joined in the same fn, also through a reference, as in `(&mut handle).await`, and the `.await` or
+  `.join()` is in a return position, also under error adaptors, as in
+  `handle.await.map_err(Error::Join)??`.
 
 ```rust
 /// Uploads the job in a task.
@@ -1413,9 +1418,10 @@ The rule treats a fn as a pass-through helper only when all of these hold, so it
 
 A helper that fails any of these is a mapper of the call: the errors it builds are the call's `as`
 targets if the rule resolves it, and it is an unresolved mapper otherwise, whose bullet needs an
-`as` clause with any targets. An `async` helper, a `self.` method, a helper given the error of a
-`let`-`else`, and a helper whose parameter isn't typed like its return type, such as
-`fn wrap(error: sqlx::Error) -> Error`, are mappers:
+`as` clause with any targets. The errors that a resolved mapper passes on aren't targets, as [Known
+limits](#known-limits-and-when-to-suppress) notes. An `async` helper, a `self.` method, a helper
+given the error of a `let`-`else`, and a helper whose parameter isn't typed like its return type,
+such as `fn wrap(error: sqlx::Error) -> Error`, are mappers:
 
 ```rust
 async fn classify(error: Error) -> Error {
@@ -2054,7 +2060,10 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   isn't traced, and neither is a task result bound before it leaves, as in
   `let r = handle.await?; r?`.
 * A `let` closure passed by name is unwrapped with the bindings in effect at the call, not at its
-  definition, since name bindings are flat per fn.
+  definition.
+* An async block bound with `let` and passed to a call by name, as in
+  `let fut = async { .. }; call(fut)`, isn't unwrapped: its calls are nested callees, and its errors
+  aren't required. Pass the block inline.
 * A closure that runs in place under an adaptor that builds errors, such as
   `std::thread::scope(|_| ..).map_err(Error::Io)?`, keeps its sites nested, as described below,
   while a closure passed to any other call under that adaptor is unwrapped.
@@ -2074,7 +2083,18 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   it is never stale, even beside an opaque site or in a fn that returns no error.
 * Query builder types are known only for the `sqlx` fns listed above.
 * A callable argument named by an unqualified path that the file doesn't declare, such as
-  `execute(cfg, imported_fn)`, isn't a spelling of the call. Forward `execute`.
+  `execute(cfg, imported_fn)`, isn't a spelling of the call. Forward `execute`. In the same way, a
+  spawned task that runs such a path, as in `spawn_blocking(imported_fn)`, is an opaque site, and a
+  bullet for `imported_fn` is stale. Qualify the path, or confirm the site.
+* A call of a closure's own parameter inside a closure that is part of the fn, such as the `cb()` of
+  `let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`, forwards `cb`, which no bullet
+  can link. Call the fn that the passed closure calls directly, or suppress the statement with an
+  `allow(errors-doc)` whose reason names the errors.
+* A mapper helper's `as` targets are only the errors it builds. The errors it passes on unchanged
+  or converted, as `classify` does with `error` in [Pass-through helpers](#pass-through-helpers),
+  aren't targets, so its call's bullet takes exactly the built errors, such as
+  ``[`insert`]'s errors, as [`Error::PayloadRejected`].``, although most of `insert`'s errors may
+  leave unchanged.
 * Return types are recognized by name only. An alias that doesn't end with `Result` isn't checked.
 * A call of a closure bound with `let` forwards only the callee of the closure's value. The `?`
   sites, `return Err(..)`s and anyhow macros of its body aren't required, and a call whose result
@@ -2090,14 +2110,6 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
     `(|| ..)().context(..)?`. Only the call in the closure's value is required.
 * Any fn whose last segment is `scope` or `block_in_place` and whose only argument is a closure is
   treated as running it in place.
-* Name bindings are flat per fn: a `let` inside a closure or a nested block replaces an outer
-  binding of the same name for the rest of the fn. So in
-  `let result = load(); std::thread::scope(|_| { result?; let result = store(); result })` at the
-  fn's tail, `result?` is taken as a forward of `store`, and `load` isn't required. The other way
-  around, after `let r = load(); { let r = self.res; .. }`, a later `r?` is an opaque site instead
-  of a forward of `load`. Rename the inner binding. A pattern binding, such as the `r` of
-  `for r in rx` or of a `match` arm, hides an outer binding of the same name only inside the loop or
-  the arm.
 * When the rule skips test code, out-of-line `#[cfg(test)]` modules declared with `#[path]`, or
   inside an inline module of the parent, are checked as non-test code.
 * A trait impl method's same-name call through `Self::`, its type or `self.` is matched to an
