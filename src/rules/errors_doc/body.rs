@@ -1231,8 +1231,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   it is error-shaped, as [`Self::unwrapped_value_site`] describes. A task's value is the
     ///   `Result` that an outer `?` unwraps.
     /// * A closure that returns an `Option` isn't unwrapped.
-    /// * The value of a closure passed to a call is no forward of a macro, such as the `json!(..)`
-    ///   of `retry(|| json!(..))`, since it need not be a `Result`.
     ///
     /// Nothing is unwrapped inside a nested scope, whose visit records the scope's callees as
     /// nested callees already, nor a scope outside [`Self::scope_index`], nor one being unwrapped.
@@ -1263,35 +1261,22 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let value_site = is_passed_to_call.then_some(site);
         let outer_value_site = std::mem::replace(&mut self.unwrapped_value_site, value_site);
         let outer_return_site = self.in_place_return_site.replace(site);
-        let is_macro_value = is_passed_to_call
-            && match scope {
-                ScopeRef::Closure { closure } => is_macro(closure_result(closure)),
-                ScopeRef::Async { expr_async } => blocks::tail(&expr_async.block)
-                    .map(peel_block_tail)
-                    .is_some_and(is_macro),
-            };
         match scope {
             ScopeRef::Closure { closure } => {
                 let bound_names = closure_bound_names(closure, None);
                 self.with_bound_names(bound_names, |body_scanner| {
                     if let Some(expr_async) = passed_async_block(&closure.body) {
                         body_scanner.visit_block(&expr_async.block);
-                        if !is_macro_value {
-                            body_scanner.classify_block_value(&expr_async.block, site);
-                        }
+                        body_scanner.classify_block_value(&expr_async.block, site);
                     } else {
                         body_scanner.visit_expr(&closure.body);
-                        if !is_macro_value {
-                            body_scanner.classify_fallible(&closure.body, site);
-                        }
+                        body_scanner.classify_fallible(&closure.body, site);
                     }
                 });
             }
             ScopeRef::Async { expr_async } => {
                 self.visit_block(&expr_async.block);
-                if !is_macro_value {
-                    self.classify_block_value(&expr_async.block, site);
-                }
+                self.classify_block_value(&expr_async.block, site);
             }
         }
         self.in_place_return_site = outer_return_site;
@@ -5646,13 +5631,6 @@ fn passed_scope_position(arg: &syn::Expr) -> Option<Position> {
 
 /// # Returns
 ///
-/// Whether `expr` is a macro, after peeling the adaptors that [`peel_error_adaptors`] peels.
-fn is_macro(expr: &syn::Expr) -> bool {
-    matches!(peel_error_adaptors(expr), syn::Expr::Macro(_))
-}
-
-/// # Returns
-///
 /// The position of `expr_async`'s `async`, which identifies it.
 fn async_position(expr_async: &syn::ExprAsync) -> Position {
     span::start_position(expr_async.async_token.span)
@@ -7171,6 +7149,46 @@ mod tests {
     }
 
     #[test]
+    fn macros_in_unwrapped_closures_and_tasks_are_callees_like_calls() {
+        let cases = [
+            (
+                "retry(|| json!(x))?;\nOk(())",
+                vec!["forward retry", "forward json!"],
+            ),
+            (
+                "retry(|| { write!(f, \"x\")?; Ok(()) })?;\nOk(())",
+                vec!["forward retry", "forward write!"],
+            ),
+            ("my_macro!(|| load())?;\nOk(())", vec!["forward my_macro!"]),
+            (
+                "tokio::spawn(async move { emit!(x) }).await??;\nOk(())",
+                vec!["forward emit!", "direct tokio::task::JoinError"],
+            ),
+            (
+                "let f = || write!(out, \"x\");\nf()?;\nOk(())",
+                vec!["forward write!"],
+            ),
+            (
+                "let f = || write!(out, \"x\");\nretry(f)?;\nOk(())",
+                vec!["forward retry", "forward write!"],
+            ),
+        ];
+        for (body, expected) in cases {
+            let source_text = subject(body);
+            assert_eq!(
+                obligations_of(&source_text),
+                expected,
+                "obligations of `{body}`"
+            );
+            assert_eq!(
+                sites_of(&source_text),
+                Vec::<String>::new(),
+                "sites of `{body}`"
+            );
+        }
+    }
+
+    #[test]
     fn handled_macros_are_no_callees() {
         let cases = [
             ("bail!(\"failed\")", vec!["direct anyhow::Error"]),
@@ -7183,7 +7201,6 @@ mod tests {
                 "tokio::select! {\n_ = token.cancelled() => self.stop().await,\n}",
                 vec!["forward stop"],
             ),
-            ("retry(|| json!(x))?;\nOk(())", vec!["forward retry"]),
             ("todo!()", vec![]),
             ("if x { unreachable!() }\nOk(())", vec![]),
             ("Err(format!(\"x\"))", vec![]),

@@ -2024,11 +2024,10 @@ link, the message names the site as "a `?`" or "a returned value" instead, follo
   scanner records only mentions, one per identifier in the tokens, and an opaque site at each
   postfix `?`. A `Result` that the macro evaluates to forwards the macro, as a call's forwards its
   callee: in a return position, at a `?`, or anywhere else `callee_of` is asked for a callee,
-  except as the value of a closure or an async block passed to a call, which `with_callable_args`
-  skips, since it need not be a `Result`, as the `tokio::join!(..)` of
-  `timeout(d, async { tokio::join!(..) })` isn't. The macro's path, with `!` after its last
-  segment, is its spelling and a mention. `SymbolPath::parse` keeps a trailing `!` too, so a bullet
-  for `write!` matches the macro and not a fn `write`, and the other way round.
+  including the value of an unwrapped closure passed to a call, such as the `json!(..)` of
+  `retry(|| json!(x))`, and of a traced task. The macro's path, with `!` after its last segment,
+  is its spelling and a mention. `SymbolPath::parse` keeps a trailing `!` too, so a bullet for
+  `write!` matches the macro and not a fn `write`, and the other way round.
 
 #### Library API tables
 

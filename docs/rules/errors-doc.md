@@ -1131,8 +1131,9 @@ hold:
    a binding of one. The rule reads syntax, not types, so any call that is the closure's value
    counts as a fallible call, whatever it returns, such as the `cmp` of `|a, b| a.cmp(b)` or the
    `len` of `|x| x.len()`, except a method that returns its receiver's value, such as `.clone()` or
-   `.unwrap_or(..)`. A closure whose value is `Ok(..)` or a plain value, such as `|| 1` or
-   `|| self.cached.clone()`, adds nothing.
+   `.unwrap_or(..)`. A macro that is the closure's value counts too, as a callee like a fn, such as
+   the `json!(..)` of `|| json!(x)`. A closure whose value is `Ok(..)` or a plain value, such as
+   `|| 1` or `|| self.cached.clone()`, adds nothing.
 2. **The call's result leaves the fn:** the call is in a return position, after peeling `.await` and
    error adaptors, also through a binding that is returned later or a `match` or `if let` arm that
    passes its error on. A call whose result the fn handles itself, such as

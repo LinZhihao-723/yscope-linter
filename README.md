@@ -147,9 +147,9 @@ its name or code.
 >   A `let` closure passed by name and an async block written in the call count too. The rule
 >   assumes that the function passes the closure's errors on unchanged; where it doesn't, suppress
 >   the call's findings with a statement-level `allow(errors-doc)` whose reason says what the
->   function does. Any call that is the closure's value counts as an exit, whatever it returns, so
->   `run(|x| x.len())` in a return position requires ``[`len`]'s errors.``; suppress such a call the
->   same way. A bullet for the call no longer stands in for the closure's errors, nor the other way
+>   function does. Any call or macro that is the closure's value counts as an exit, whatever it
+>   returns, so `run(|x| x.len())` in a return position requires ``[`len`]'s errors.``, and
+>   `run(|| json!(x))` requires ``[`json!`]'s errors.``; suppress such a call the same way. A bullet for the call no longer stands in for the closure's errors, nor the other way
 >   around, and the message "`f` forwards errors from `g`, whose closures return .." is gone. A
 >   closure's value no longer spells the call, so ``[`Client::start_job`]'s errors.`` no longer
 >   documents `call_with_retry(cfg, || client.start_job(..))`.
@@ -192,8 +192,7 @@ its name or code.
 > give each traced task's join error its fixed head, with the mapping's target in an `as` clause,
 > move the bullets of the task's calls back under `## Forwarded from calls`, and remove the unused
 > confirmations; and turn the plain bullets of calls whose helper is now a mapper into bullets with
-> `as` targets. See [Migrating from the old
-> format](docs/rules/errors-doc.md#migrating-from-the-old-format).
+> `as` targets. See [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
