@@ -28,9 +28,6 @@ pub const FORWARDED_FROM_VALUES: &str = "Forwarded from values";
 /// implementations document their errors.
 pub const IMPLEMENTATIONS_SENTENCE: &str = "Implementations document their errors.";
 
-/// The intro line of the old format.
-pub const OLD_INTRO: &str = "Returns an error if:";
-
 /// What a fn's `# Errors` section documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorsSection {
@@ -67,13 +64,9 @@ pub enum SectionShape {
     /// The section has subsection headers.
     Subsections,
 
-    /// The section has no known subsection title, and starts with "Returns an error if:" or has
-    /// bullets: the format before the subsections.
-    OldFormat,
-
-    /// The section has only prose. `is_contract_sentence` tells whether the prose is exactly
-    /// [`IMPLEMENTATIONS_SENTENCE`].
-    ProseOnly { is_contract_sentence: bool },
+    /// The section has prose or bullets, but no subsection header. `is_contract_sentence` tells
+    /// whether its content is exactly [`IMPLEMENTATIONS_SENTENCE`].
+    NoSubsections { is_contract_sentence: bool },
 
     /// The section has no content.
     Empty,
@@ -251,13 +244,6 @@ impl CalleeReference {
 /// The kinds of [`FormatFinding`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatFindingKind {
-    /// The section has no subsection with a known title, and starts with "Returns an error if:",
-    /// which `has_intro` tells, or has bullets.
-    OldFormat { has_intro: bool },
-
-    /// "Returns an error if:" comes before the subsections.
-    ObsoleteIntro,
-
     /// A subsection's `title` isn't one of the three. `suggestion` is the title it differs from
     /// only in case or by a trailing `:`, if any.
     UnknownSubsection {
@@ -328,13 +314,11 @@ pub enum FormatFindingKind {
 ///
 /// The section's shape decides how it is read:
 ///
-/// * Without a known subsection title, a section that starts with "Returns an error if:" or has
-///   bullets is in the old format. It gets one format finding, and its bullets document nothing.
-/// * With subsections, each one is read by its kind. "Returns an error if:" and bullets before the
-///   first subsection get a format finding, and other prose there is kept but documents nothing. A
-///   header deeper than a `Forwarded from values` header whose title is none of the three exactly
-///   is part of that subsection's content.
-/// * Prose without subsections, or no content at all, documents nothing.
+/// * Bullets before the first subsection, or in a section without subsections, get a format finding
+///   and document nothing. Prose there is kept but documents nothing.
+/// * With subsections, each one is read by its kind. A header deeper than a `Forwarded from values`
+///   header whose title is none of the three exactly is part of that subsection's content.
+/// * A section without subsections, or without content at all, documents nothing.
 ///
 /// # Returns
 ///
@@ -347,17 +331,6 @@ pub fn parse(doc_lines: &[DocLine]) -> Option<ErrorsSection> {
         SubsectionKind::resembling(title).is_some()
     });
     let preamble = &split.preamble;
-    let starts_with_intro = preamble
-        .first_content
-        .is_some_and(|first_content| first_content.is_prose)
-        && preamble
-            .prose
-            .first()
-            .is_some_and(|intro| intro == OLD_INTRO);
-    let has_known_title = split
-        .subsections
-        .iter()
-        .any(|subsection| SubsectionKind::resembling(&subsection.title).is_some());
     let first_content = preamble
         .first_content
         .map(|first_content| first_content.position)
@@ -367,13 +340,12 @@ pub fn parse(doc_lines: &[DocLine]) -> Option<ErrorsSection> {
                 .first()
                 .map(|subsection| subsection.header)
         });
-    let shape = if (starts_with_intro || !preamble.bullets.is_empty()) && !has_known_title {
-        SectionShape::OldFormat
-    } else if !split.subsections.is_empty() {
+    let shape = if !split.subsections.is_empty() {
         SectionShape::Subsections
-    } else if !preamble.prose.is_empty() {
-        SectionShape::ProseOnly {
-            is_contract_sentence: preamble.prose == [IMPLEMENTATIONS_SENTENCE],
+    } else if !preamble.prose.is_empty() || !preamble.bullets.is_empty() {
+        SectionShape::NoSubsections {
+            is_contract_sentence: preamble.prose == [IMPLEMENTATIONS_SENTENCE]
+                && preamble.bullets.is_empty(),
         }
     } else {
         SectionShape::Empty
@@ -399,20 +371,11 @@ pub fn parse(doc_lines: &[DocLine]) -> Option<ErrorsSection> {
                 .collect(),
         },
     };
+    for bullet in &preamble.bullets {
+        reader.push_finding(FormatFindingKind::BulletOutsideSubsection, bullet.position);
+    }
     match shape {
-        SectionShape::OldFormat => reader.push_finding(
-            FormatFindingKind::OldFormat {
-                has_intro: starts_with_intro,
-            },
-            first_content.unwrap_or(doc_section.header),
-        ),
         SectionShape::Subsections => {
-            if starts_with_intro && let Some(position) = first_content {
-                reader.push_finding(FormatFindingKind::ObsoleteIntro, position);
-            }
-            for bullet in &preamble.bullets {
-                reader.push_finding(FormatFindingKind::BulletOutsideSubsection, bullet.position);
-            }
             let subsections = &split.subsections;
             let mut index = 0;
             while let Some(subsection) = subsections.get(index) {
@@ -431,7 +394,7 @@ pub fn parse(doc_lines: &[DocLine]) -> Option<ErrorsSection> {
                 index = end;
             }
         }
-        SectionShape::ProseOnly { .. } | SectionShape::Empty => {}
+        SectionShape::NoSubsections { .. } | SectionShape::Empty => {}
     }
     Some(reader.section)
 }
@@ -1472,35 +1435,45 @@ mod tests {
     }
 
     #[test]
-    fn sections_are_shaped_by_their_known_subsection_titles() {
-        let old = section("# Errors\n\nReturns an error if:\n\n* [`E::A`] if a.");
-        assert_eq!(old.shape, SectionShape::OldFormat);
+    fn sections_are_shaped_by_their_subsections_and_content() {
+        let intro = section("# Errors\n\nReturns an error if:\n\n* [`E::A`] if a.");
         assert_eq!(
-            finding_kinds(&old),
-            [(FormatFindingKind::OldFormat { has_intro: true }, 3)]
+            intro.shape,
+            SectionShape::NoSubsections {
+                is_contract_sentence: false
+            }
         );
-        assert_eq!(old.direct_bullets, []);
+        assert_eq!(
+            finding_kinds(&intro),
+            [(FormatFindingKind::BulletOutsideSubsection, 5)]
+        );
+        assert_eq!(intro.preamble_prose, ["Returns an error if:"]);
+        assert_eq!(intro.direct_bullets, []);
         let bullets_only = section("# Errors\n\n* Forwards [`f`]'s return values on failure.");
         assert_eq!(
             finding_kinds(&bullets_only),
-            [(FormatFindingKind::OldFormat { has_intro: false }, 3)]
-        );
-        let other_intro = section("# Errors\n\nReturns an [`Error`] if:\n\n* [`E::A`] if a.");
-        assert_eq!(
-            finding_kinds(&other_intro),
-            [(FormatFindingKind::OldFormat { has_intro: false }, 3)]
+            [(FormatFindingKind::BulletOutsideSubsection, 3)]
         );
         assert_eq!(bullets_only.call_bullets, []);
         assert_eq!(
             section("# Errors\n\nNever fails.").shape,
-            SectionShape::ProseOnly {
+            SectionShape::NoSubsections {
                 is_contract_sentence: false
             }
         );
         assert_eq!(
             section(&format!("# Errors\n\n{IMPLEMENTATIONS_SENTENCE}")).shape,
-            SectionShape::ProseOnly {
+            SectionShape::NoSubsections {
                 is_contract_sentence: true
+            }
+        );
+        assert_eq!(
+            section(&format!(
+                "# Errors\n\n{IMPLEMENTATIONS_SENTENCE}\n\n* [`E::A`] if a."
+            ))
+            .shape,
+            SectionShape::NoSubsections {
+                is_contract_sentence: false
             }
         );
         let empty = section("# Errors\n\n# Panics\n\nNever.");
@@ -1584,10 +1557,7 @@ mod tests {
                 "# Errors\n\nReturns an error if:\n\n* [`E::B`] if b.\n\n## Returned \
                  directly\n\n* [`E::A`] if a."
             ),
-            [
-                (FormatFindingKind::ObsoleteIntro, 3),
-                (FormatFindingKind::BulletOutsideSubsection, 5),
-            ]
+            [(FormatFindingKind::BulletOutsideSubsection, 5)]
         );
         assert_eq!(
             kind_findings(

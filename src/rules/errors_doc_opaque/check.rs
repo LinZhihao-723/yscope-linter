@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn old_format_and_prose_only_sections_still_gate_opaque_sites() {
+    fn sections_without_subsections_still_gate_opaque_sites() {
         for (doc, position) in [
             (
                 "/// Returns an error if:\n///\n/// * Forwards [`Store::open`]'s return values on \

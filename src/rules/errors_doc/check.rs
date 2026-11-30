@@ -21,7 +21,6 @@ use crate::rules::errors_doc::errors_section::DirectBullet;
 use crate::rules::errors_doc::errors_section::ErrorsSection;
 use crate::rules::errors_doc::errors_section::FormatFindingKind;
 use crate::rules::errors_doc::errors_section::IMPLEMENTATIONS_SENTENCE;
-use crate::rules::errors_doc::errors_section::OLD_INTRO;
 use crate::rules::errors_doc::errors_section::SectionShape;
 use crate::rules::errors_doc::errors_section::SubsectionKind;
 use crate::rules::errors_doc::file_index::FileIndex;
@@ -55,7 +54,7 @@ impl Checker {
     ///   gets a finding.
     /// * A trait method declaration's section is a contract, which `contract_findings` checks.
     /// * A fn whose body isn't scanned, such as one that returns an `impl Future` without an async
-    ///   tail, and a section in the old format get only the section's format findings.
+    ///   tail, gets only the section's format findings.
     /// * Any other fn's section is compared with its body, as `FnCheck::findings` describes.
     ///
     /// The file is skipped in these cases:
@@ -85,9 +84,7 @@ impl Checker {
             let doc_lines = doc_lines::collect(fn_item.attrs);
             let findings = match errors_section::parse(&doc_lines) {
                 Some(section) if fn_item.is_declaration => contract_findings(&fn_item, &section),
-                Some(section)
-                    if fn_item.block.is_none() || section.shape == SectionShape::OldFormat =>
-                {
+                Some(section) if fn_item.block.is_none() => {
                     format_findings(&fn_item, &section).collect()
                 }
                 Some(section) => {
@@ -251,7 +248,7 @@ impl FnCheck<'_, '_> {
         findings.extend(self.stale_findings(&obligations, &coverage, &state));
         if matches!(
             self.section.shape,
-            SectionShape::ProseOnly { .. } | SectionShape::Empty
+            SectionShape::NoSubsections { .. } | SectionShape::Empty
         ) && !self.facts.is_infallible()
         {
             let subsections = if obligations.is_empty() && !self.facts.has_literal_error {
@@ -1777,8 +1774,7 @@ impl<'check> ObligationKey<'check> {
 
 /// Checks the `# Errors` section of a trait method declaration, which is a contract in one of two
 /// forms: only a `Returned directly` subsection, whose heads aren't compared with any body, or
-/// exactly [`IMPLEMENTATIONS_SENTENCE`]. Other prose before the subsection, apart from the old
-/// intro, is reported.
+/// exactly [`IMPLEMENTATIONS_SENTENCE`]. Other prose before the subsection is reported.
 ///
 /// # Returns
 ///
@@ -1793,11 +1789,10 @@ fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Findi
     );
     let mut findings: Vec<Finding> = format_findings(fn_item, section).collect();
     match section.shape {
-        SectionShape::OldFormat
-        | SectionShape::ProseOnly {
+        SectionShape::NoSubsections {
             is_contract_sentence: true,
         } => {}
-        SectionShape::ProseOnly {
+        SectionShape::NoSubsections {
             is_contract_sentence: false,
         }
         | SectionShape::Empty => findings.push(Finding {
@@ -1805,11 +1800,7 @@ fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Findi
             message: format!("a trait method declaration's `# Errors` section is {contract_forms}"),
         }),
         SectionShape::Subsections => {
-            let mut prose = section
-                .preamble_prose
-                .iter()
-                .filter(|paragraph| *paragraph != OLD_INTRO)
-                .peekable();
+            let mut prose = section.preamble_prose.iter().peekable();
             if prose
                 .clone()
                 .any(|paragraph| paragraph == IMPLEMENTATIONS_SENTENCE)
@@ -2050,20 +2041,13 @@ fn subsection_heading(level: usize, kind: SubsectionKind) -> String {
 ///
 /// The message of a format finding of `kind`, in the `Errors` section at `level` of `fn_item`. A
 /// bullet that names no function but names a parameter of the fn in a bare code span is told to
-/// forward that parameter, as [`unnamed_call_message`] words it. An old-format section, as
-/// [`old_format_message`] words it, and an old `Forwards` bullet of a trait method declaration are
-/// told the forms of a contract.
+/// forward that parameter, as [`unnamed_call_message`] words it. A `Forwards` bullet of a trait
+/// method declaration is told that a contract lists errors.
 fn format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level: usize) -> String {
     let directs = subsection_heading(level, SubsectionKind::ReturnedDirectly);
     let calls = subsection_heading(level, SubsectionKind::ForwardedFromCalls);
     let values = subsection_heading(level, SubsectionKind::ForwardedFromValues);
     match kind {
-        FormatFindingKind::OldFormat { has_intro } => {
-            old_format_message(*has_intro, fn_item, level)
-        }
-        FormatFindingKind::ObsoleteIntro => {
-            format!("remove \"{OLD_INTRO}\": the subsection headings replace it")
-        }
         FormatFindingKind::UnknownSubsection {
             title,
             suggestion: Some(suggestion),
@@ -2163,36 +2147,6 @@ fn unnamed_call_message(code_names: &[String], fn_item: &FnItem<'_>) -> String {
             |param_name| format!("`{param_name}`"),
         );
     format!("this bullet names no function; write \"* {callee}'s errors.\"")
-}
-
-/// # Returns
-///
-/// The message of the old-format finding of the `Errors` section at `level` of `fn_item`. The
-/// section starts with "Returns an error if:" if `has_intro` is set. A trait method declaration is
-/// told the forms of a contract.
-fn old_format_message(has_intro: bool, fn_item: &FnItem<'_>, level: usize) -> String {
-    let directs = subsection_heading(level, SubsectionKind::ReturnedDirectly);
-    let calls = subsection_heading(level, SubsectionKind::ForwardedFromCalls);
-    if fn_item.is_declaration {
-        return format!(
-            "this `# Errors` section uses the old format; a trait method declaration's `# Errors` \
-             section is either only a `{directs}` subsection or exactly \
-             \"{IMPLEMENTATIONS_SENTENCE}\""
-        );
-    }
-    let subsections = format!(
-        "a `{directs}` subsection (\"* [`E::V`] if ...\" for each error the fn builds) and a \
-         `{calls}` subsection (\"* [`f`]'s errors.\" for each forwarded call, with \", as \
-         [`E::V`]\" when it is mapped explicitly)"
-    );
-    if has_intro {
-        format!(
-            "this `# Errors` section uses the old format; replace \"{OLD_INTRO}\" with \
-             {subsections}"
-        )
-    } else {
-        format!("this `# Errors` section uses the old format; document its errors in {subsections}")
-    }
 }
 
 #[cfg(test)]
@@ -3555,7 +3509,6 @@ mod tests {
                  [`Error::B`] if b.\n"
             )),
             [
-                "5:1: remove \"Returns an error if:\": the subsection headings replace it",
                 "7:1: this bullet is outside the subsections and documents nothing; move it to \
                  `## Returned directly` or `## Forwarded from calls`",
                 "13:1: write `### Returned directly` one level below the `Errors` header, as `## \
@@ -4134,17 +4087,23 @@ mod tests {
 
     #[test]
     fn sections_without_subsections_get_one_section_finding() {
-        let old_format = "/// Loads.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n/// \
-                          * Forwards [`load`]'s return values on failure.\n/// * [`E::A`] if \
-                          a.\nfn subject() -> Result<(), E> {\n    store()?;\n    Ok(())\n}\n";
+        let intro_and_bullets =
+            "/// Loads.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n/// * [`E::A`] if \
+             a.\n/// * Forwards [`load`]'s return values on failure.\nfn subject() -> Result<(), \
+             E> {\n    if a {\n        return Err(E::A);\n    }\n    load()?;\n    Ok(())\n}\n";
         assert_eq!(
-            all_findings(old_format),
+            all_findings(intro_and_bullets),
             [
-                "5:1: this `# Errors` section uses the old format; replace \"Returns an error \
-                 if:\" with a `## Returned directly` subsection (\"* [`E::V`] if ...\" for each \
-                 error the fn builds) and a `## Forwarded from calls` subsection (\"* [`f`]'s \
-                 errors.\" for each forwarded call, with \", as [`E::V`]\" when it is mapped \
-                 explicitly)"
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 its errors under `## Returned directly` and `## Forwarded from calls`",
+                "7:1: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`",
+                "8:1: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`",
+                "11:16: `subject` returns [`E::A`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`E::A`] if ...\"",
+                "13:11: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\""
             ]
         );
         let bullets_only =
@@ -4153,10 +4112,12 @@ mod tests {
         assert_eq!(
             all_findings(bullets_only),
             [
-                "5:1: this `# Errors` section uses the old format; document its errors in a `## \
-                 Returned directly` subsection (\"* [`E::V`] if ...\" for each error the fn \
-                 builds) and a `## Forwarded from calls` subsection (\"* [`f`]'s errors.\" for \
-                 each forwarded call, with \", as [`E::V`]\" when it is mapped explicitly)"
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 its errors under `## Returned directly` and `## Forwarded from calls`",
+                "5:1: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`",
+                "7:12: `subject` forwards errors from `store`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`store`]'s errors.\""
             ]
         );
         let infallible = "/// Beats.\n///\n/// # Errors\n///\n/// This method does not currently \
@@ -4383,7 +4344,7 @@ mod tests {
     }
 
     #[test]
-    fn trait_declarations_in_the_old_format_are_told_the_contract_forms() {
+    fn trait_declarations_with_forwards_or_stray_bullets_are_told_the_contract_forms() {
         let declaration = |doc: &str| {
             format!(
                 "trait Store {{\n    /// Loads.\n    ///\n{doc}    fn load(&self) -> Result<(), \
@@ -4393,24 +4354,36 @@ mod tests {
         let contract_forms = "a trait method declaration's `# Errors` section is either only a \
                               `## Returned directly` subsection or exactly \"Implementations \
                               document their errors.\"";
-        let old_forwards = errors_doc(
+        let forwards = errors_doc(
             "    ",
             &["Forwards [`sqlx::query`]'s return values on failure."],
             &[],
         );
         assert_eq!(
-            all_findings(&declaration(&old_forwards)),
+            all_findings(&declaration(&forwards)),
             [
                 "8:5: a trait method declaration's contract lists errors, not forwarded calls; \
                  replace this bullet with the errors the method returns"
             ]
         );
-        let old_format = "    /// # Errors\n    ///\n    /// Returns an error if:\n    ///\n    \
-                          /// * [`DbError::Sql`] if a DB operation fails.\n";
+        let intro_and_bullets = "    /// # Errors\n    ///\n    /// Returns an error if:\n    \
+                                 ///\n    /// * [`DbError::Sql`] if a DB operation fails.\n";
         assert_eq!(
-            all_findings(&declaration(old_format)),
+            all_findings(&declaration(intro_and_bullets)),
+            [
+                format!("6:5: {contract_forms}"),
+                "8:5: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`"
+                    .to_owned(),
+            ]
+        );
+        let intro_before_subsection =
+            "    /// # Errors\n    ///\n    /// Returns an error if:\n    ///\n    /// ## \
+             Returned directly\n    ///\n    /// * [`DbError::Sql`] if a DB operation fails.\n";
+        assert_eq!(
+            all_findings(&declaration(intro_before_subsection)),
             [format!(
-                "6:5: this `# Errors` section uses the old format; {contract_forms}"
+                "6:5: {contract_forms}; remove the prose before the subsections"
             )]
         );
     }

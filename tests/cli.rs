@@ -204,8 +204,8 @@ fn test_fns_are_checked_unless_tests_are_skipped() {
 }
 
 #[test]
-fn old_format_section_reports_one_migration_finding() {
-    let directory = test_directory("old_format_section_reports_one_migration_finding");
+fn returns_an_error_if_sections_get_only_generic_findings() {
+    let directory = test_directory("returns_an_error_if_sections_get_only_generic_findings");
     write_file(
         &directory,
         "a.rs",
@@ -254,20 +254,26 @@ fn old_format_section_reports_one_migration_finding() {
     assert_eq!(
         stdout_lines(&output),
         [
-            "a.rs:5:1: DOC002 errors-doc: this `# Errors` section uses the old format; replace \
-             \"Returns an error if:\" with a `## Returned directly` subsection (\"* [`E::V`] if \
-             ...\" for each error the fn builds) and a `## Forwarded from calls` subsection (\"* \
-             [`f`]'s errors.\" for each forwarded call, with \", as [`E::V`]\" when it is mapped \
-             explicitly)",
+            "a.rs:5:1: DOC002 errors-doc: `load` can fail, but its `# Errors` section has no \
+             subsection; document its errors under `## Returned directly` and `## Forwarded from \
+             calls`",
+            "a.rs:7:1: DOC002 errors-doc: this bullet is outside the subsections and documents \
+             nothing; move it to `## Returned directly` or `## Forwarded from calls`",
+            "a.rs:8:1: DOC002 errors-doc: this bullet is outside the subsections and documents \
+             nothing; move it to `## Returned directly` or `## Forwarded from calls`",
+            "a.rs:10:11: DOC002 errors-doc: `load` forwards errors from `open`, but `Forwarded \
+             from calls` has no bullet for it; add \"* [`open`]'s errors.\"",
+            "a.rs:11:11: DOC002 errors-doc: `load` forwards errors from `read`, but `Forwarded \
+             from calls` has no bullet for it; add \"* [`read`]'s errors.\"",
             "a.rs:24:12: DOC002 errors-doc: `save` forwards errors from `write`, but `Forwarded \
              from calls` has no bullet for it; add \"* [`write`]'s errors.\"",
-            "a.rs:32:1: DOC002 errors-doc: this `# Errors` section uses the old format; document \
-             its errors in a `## Returned directly` subsection (\"* [`E::V`] if ...\" for each \
-             error the fn builds) and a `## Forwarded from calls` subsection (\"* [`f`]'s \
-             errors.\" for each forwarded call, with \", as [`E::V`]\" when it is mapped \
-             explicitly)",
-            "a.rs:34:5: LNT003 unused-suppression: this suppression of errors-doc covers no \
-             finding on line 35; remove it",
+            "a.rs:32:1: DOC002 errors-doc: `copy` can fail, but its `# Errors` section has no \
+             subsection; document its errors under `## Returned directly` and `## Forwarded from \
+             calls`",
+            "a.rs:32:1: DOC002 errors-doc: this bullet is outside the subsections and documents \
+             nothing; move it to `## Returned directly` or `## Forwarded from calls`",
+            "a.rs:36:5: DOC002 errors-doc: `copy` forwards errors from `open`, but `Forwarded \
+             from calls` has no bullet for it; add \"* [`open`]'s errors.\"",
         ]
     );
 }
