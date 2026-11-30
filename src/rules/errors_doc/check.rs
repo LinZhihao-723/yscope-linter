@@ -153,6 +153,9 @@ impl FnCheck<'_, '_> {
     ///   own error type is stale.
     /// * A bullet that names an error the body maps a call's error into, or a function the body
     ///   forwards, documents the call, and is reported for removal beside the call's bullet.
+    /// * A well-formed bullet that names an error a `Direct` error is mapped into, and pairs with
+    ///   no error, is reported with the bullet that replaces it, as [`Self::mapped_target_finding`]
+    ///   describes.
     ///
     /// `Forwarded from calls`, whose bullets are paired by their callees:
     ///
@@ -5387,6 +5390,45 @@ mod tests {
                 "[`insert`]'s errors, as [`Error::Invalid`]."
             ])),
             Vec::<String>::new()
+        );
+    }
+    #[test]
+    fn helpers_changing_their_error_parameter_are_mappers() {
+        let source_text = |body: &str, calls: &[&str]| {
+            format!(
+                "fn classify(error: Error) -> Error {{\n    if invalid(&error) {{\n        return \
+                 Error::Invalid;\n    }}\n    error\n}}\nfn reassign(mut error: Error) -> Error \
+                 {{\n    if invalid(&error) {{\n        error = Error::Invalid;\n    }}\n    \
+                 error\n}}\n{}",
+                subject(&[], calls, body)
+            )
+        };
+        let reassigned = "    insert().map_err(reassign)";
+        assert_eq!(
+            checked(&source_text(reassigned, &["[`insert`]'s errors."])),
+            [
+                "19:1: `subject` maps errors from `insert` with `reassign`, which `errors-doc` \
+                 can't resolve, but its bullet has no `as` clause; write \"* [`insert`]'s errors, \
+                 as [..].\", naming what the errors become in place of `[..]`"
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(
+                reassigned,
+                &["[`insert`]'s errors, as [`Error::Invalid`]."]
+            )),
+            Vec::<String>::new()
+        );
+
+        let shadowed = "    insert().map_err(|e| {\n        let e = Error::Other;\n        \
+                        classify(e)\n    })";
+        assert_eq!(
+            checked(&source_text(shadowed, &["[`insert`]'s errors."])),
+            [
+                "19:1: `subject` maps errors from `insert` into [`Error::Invalid`], but its \
+                 bullet has no `as` clause; write \"* [`insert`]'s errors, as \
+                 [`Error::Invalid`].\""
+            ]
         );
     }
 }

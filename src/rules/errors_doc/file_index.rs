@@ -452,6 +452,7 @@ pub struct HelperFn<'ast> {
     /// The last segment of the impl's self type, or the trait's name, or [`None`] for a free fn.
     pub owner: Option<&'ast syn::Ident>,
 
+    /// The kind of item the fn is declared in.
     pub kind: HelperKind,
     pub sig: &'ast syn::Signature,
     pub block: &'ast syn::Block,
@@ -482,7 +483,10 @@ pub enum HelperKind {
     /// No impl or trait, such as a free fn, also in an inline module or inside another fn.
     Free,
 
+    /// A fn of an inherent impl.
     Inherent,
+
+    /// A fn of a trait impl.
     TraitImpl,
 
     /// A trait's default method.

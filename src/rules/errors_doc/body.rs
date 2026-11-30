@@ -324,6 +324,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         binding_mapping: Mapping::Unchanged,
         scope_index: fn_item.block.map_or_else(HashMap::new, ScopeIndexer::index),
         exit_adaptor: BoundAdaptor::None,
+        exit_anchor: None,
         unwrapping: HashSet::new(),
         unwrapped_value_site: None,
         opaque_sites: BTreeMap::new(),
@@ -455,7 +456,18 @@ struct Callee {
     /// The positions of the closures and async blocks passed to the call that are part of the fn
     /// when the call's error leaves it, such as the closure of `retry(|| ..)`, as
     /// [`BodyScanner::unwrap_scope`] describes.
-    passed_scopes: Vec<Position>,
+    passed_scopes: Vec<PassedScope>,
+}
+
+/// A closure or async block passed to a call, as [`Callee::passed_scopes`] keeps it.
+#[derive(Debug, Clone, Copy)]
+struct PassedScope {
+    /// The position of a closure's first `|` or of an async block's `async`.
+    position: Position,
+
+    /// Whether the scope is a `let` closure binding passed by name, such as the `attempt` of
+    /// `retry(attempt)`.
+    is_named: bool,
 }
 
 /// How certainly a call calls the scanned fn.
@@ -647,7 +659,7 @@ impl From<&Mapping> for BoundAdaptor {
 }
 
 /// Where a fallible expression leaves the fn.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Site {
     /// The operand of a `?`.
     Try { question_position: Position },
@@ -672,22 +684,6 @@ impl Site {
     /// Whether the site is the operand of a `?`.
     const fn is_try(self) -> bool {
         matches!(self, Self::Try { .. })
-    }
-
-    /// # Returns
-    ///
-    /// Whether the site and `other` are the same: both tail sites, or the operands of the same `?`.
-    fn is_same(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Tail, Self::Tail) => true,
-            (
-                Self::Try { question_position },
-                Self::Try {
-                    question_position: other_position,
-                },
-            ) => question_position == other_position,
-            _ => false,
-        }
     }
 }
 
@@ -952,6 +948,12 @@ struct BodyScanner<'context, 'ast> {
     /// [`Self::map_exit`] describes.
     exit_adaptor: BoundAdaptor,
 
+    /// The position of the obligation of the outermost call that a closure being unwrapped is
+    /// passed to by name, if any, where the obligations of the closure are recorded, so that a
+    /// statement-level `allow` on the call covers them, as it does for a closure written in the
+    /// call.
+    exit_anchor: Option<Position>,
+
     /// The positions of the scopes being unwrapped, so that a closure that names itself through a
     /// shadowed `let` binding is unwrapped once.
     unwrapping: HashSet<Position>,
@@ -981,11 +983,13 @@ struct BodyScanner<'context, 'ast> {
 }
 
 impl<'ast> BodyScanner<'_, 'ast> {
-    /// Records an obligation, mapped by [`Self::exit_adaptor`] as [`Self::map_exit`] describes.
-    /// Inside a nested scope, only the obligation's callee is recorded, as a nested callee.
+    /// Records an obligation, mapped by [`Self::exit_adaptor`] as [`Self::map_exit`] describes, at
+    /// `position`, or at [`Self::exit_anchor`] if it is set. Inside a nested scope, only the
+    /// obligation's callee is recorded, as a nested callee.
     fn record(&mut self, kind: ObligationKind, position: Position) {
         if self.nested_scopes.is_empty() {
             let kind = self.map_exit(kind);
+            let position = self.exit_anchor.unwrap_or(position);
             self.facts.obligations.push(Obligation { kind, position });
         } else if let Some(callee) = kind.callee() {
             self.facts
@@ -1161,14 +1165,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Records `kind`, the obligation at `position` of a call whose error leaves the fn at `site`,
-    /// and unwraps the closures and async blocks at `passed_scopes` that the call is passed, as
+    /// and unwraps the closures and async blocks of `passed_scopes` that the call is passed, as
     /// [`Self::unwrap_scope`] describes, with the adaptor that maps the call's error as `kind`
-    /// tells.
+    /// tells. The obligations of a closure passed by name are recorded at `position`, as
+    /// [`Self::exit_anchor`] describes.
     fn record_call(
         &mut self,
         kind: ObligationKind,
         position: Position,
-        passed_scopes: &[Position],
+        passed_scopes: &[PassedScope],
         site: Site,
     ) {
         let adaptor = match &kind {
@@ -1188,8 +1193,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
         };
         self.record(kind, position);
-        for scope_position in passed_scopes {
-            self.unwrap_scope(*scope_position, site, adaptor.clone(), true);
+        for passed_scope in passed_scopes {
+            let outer_anchor = self.exit_anchor;
+            if passed_scope.is_named {
+                self.exit_anchor = outer_anchor.or(Some(position));
+            }
+            self.unwrap_scope(passed_scope.position, site, adaptor.clone(), true);
+            self.exit_anchor = outer_anchor;
         }
     }
 
@@ -1199,9 +1209,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// fn's depth, so its `?`, `return` and anyhow-macro sites leave the fn too, and its value and
     /// `return` values are classified at `site`, as for a closure that runs in place.
     ///
-    /// * `adaptor` is composed with the adaptor of an enclosing unwrapped scope, as [`compose`]
-    ///   describes. The scope's own calls don't take the [`Self::binding_mapping`] of the call it
-    ///   is passed to.
+    /// * `adaptor` is composed with the adaptor of an enclosing unwrapped scope, as
+    ///   [`BoundAdaptor::compose`] describes. The scope's own calls don't take the
+    ///   [`Self::binding_mapping`] of the call it is passed to.
     /// * A closure passed to a call may return a plain value, so its value is no opaque site unless
     ///   it is error-shaped, as [`Self::unwrapped_value_site`] describes. A task's value is the
     ///   `Result` that an outer `?` unwraps.
@@ -1309,9 +1319,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         if !is_error_shaped
             && self.nested_scopes.is_empty()
-            && self
-                .unwrapped_value_site
-                .is_some_and(|value_site| value_site.is_same(site))
+            && self.unwrapped_value_site == Some(site)
         {
             return;
         }
@@ -3075,11 +3083,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
         for arg in args {
             if let Some(position) = passed_scope_position(arg) {
                 if runs_scopes {
-                    callee.passed_scopes.push(position);
+                    callee.passed_scopes.push(PassedScope {
+                        position,
+                        is_named: false,
+                    });
                 }
             } else if let Some(closure_binding) = self.named_closure_binding(arg) {
                 if runs_scopes {
-                    callee.passed_scopes.push(closure_binding.position);
+                    callee.passed_scopes.push(PassedScope {
+                        position: closure_binding.position,
+                        is_named: true,
+                    });
                 }
             } else if let Some(arg_callee) = self.callable_path(arg) {
                 leading_paths.extend(arg_callee.spellings.paths);
@@ -3735,6 +3749,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   qualifies it, passed by name with no other parameter, or called by a closure with the
     ///   closure's parameter as its error parameter, such as `|e| classify(e, &row)`, passes the
     ///   error on or builds its errors.
+    /// * A closure's parameter is no longer the error once a `let` of the closure's body binds its
+    ///   name again.
     /// * A fn path qualified by a module, such as `other::helper`, is a mapper the scan can't
     ///   resolve.
     /// * Any other path or closure value builds the errors that [`Self::classify_error`] finds with
@@ -3778,8 +3794,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             syn::Expr::Closure(closure) => {
                 let body = peel_block_tail(&closure.body);
-                if let Some(parameter) = closure_parameter(closure)
-                    && is_conversion_of(body, &parameter)
+                let parameter = closure_parameter(closure)
+                    .filter(|parameter| !let_bound_names(&closure.body).contains(parameter));
+                if let Some(parameter) = &parameter
+                    && is_conversion_of(body, parameter)
                 {
                     return match self.explicit_conversion(body) {
                         Some(Mapping::Converted { target }) => Mapper::Conversion { target },
@@ -3787,8 +3805,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     };
                 }
                 if mode == HelperMode::Mapper
-                    && let Some(parameter) = closure_parameter(closure)
-                    && let Some(helper) = self.passing_helper_call(body, &parameter)
+                    && let Some(parameter) = &parameter
+                    && let Some(helper) = self.passing_helper_call(body, parameter)
                 {
                     return Mapper::PassThrough {
                         built: helper.built,
@@ -9591,6 +9609,71 @@ mod tests {
         assert_eq!(
             obligations_of(&shadowed),
             ["forward retry", "forward retry"]
+        );
+    }
+
+    #[test]
+    fn obligations_of_let_closures_passed_by_name_are_at_the_outermost_such_call() {
+        let positioned_obligations_of = |body: &str| -> Vec<String> {
+            let source_text = subject(body);
+            facts_of(&source_text)
+                .obligations
+                .iter()
+                .zip(obligations_of(&source_text))
+                .map(|(obligation, described)| {
+                    format!(
+                        "{}:{} {described}",
+                        obligation.position.line, obligation.position.column
+                    )
+                })
+                .collect()
+        };
+        let attempt = "let attempt = || {\nif c { return Err(Error::Closed); }\nping()\n};\n";
+        assert_eq!(
+            positioned_obligations_of(&format!("{attempt}retry(attempt)")),
+            [
+                "6:1 forward retry",
+                "6:1 direct Error::Closed",
+                "6:1 forward ping"
+            ]
+        );
+        assert_eq!(
+            positioned_obligations_of(&format!("{attempt}retry(attempt)?;\nOk(())")),
+            [
+                "6:15 forward retry",
+                "6:15 direct Error::Closed",
+                "6:15 forward ping"
+            ]
+        );
+        assert_eq!(
+            positioned_obligations_of(&format!(
+                "{attempt}let outer = || retry(attempt);\nretry(outer)"
+            )),
+            [
+                "7:1 forward retry",
+                "7:1 forward retry",
+                "7:1 direct Error::Closed",
+                "7:1 forward ping"
+            ]
+        );
+        assert_eq!(
+            positioned_obligations_of(&format!("{attempt}retry(|| retry(attempt))")),
+            [
+                "6:1 forward retry",
+                "6:10 forward retry",
+                "6:10 direct Error::Closed",
+                "6:10 forward ping"
+            ]
+        );
+        assert_eq!(
+            positioned_obligations_of(
+                "retry(|| {\nif c { return Err(Error::Closed); }\nping()\n})"
+            ),
+            [
+                "2:1 forward retry",
+                "3:15 direct Error::Closed",
+                "4:1 forward ping"
+            ]
         );
     }
 

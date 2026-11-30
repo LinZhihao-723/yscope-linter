@@ -1575,6 +1575,86 @@ fn statement_allow_covers_findings_inside_an_unwrapped_closure() {
 }
 
 #[test]
+fn statement_allow_on_the_call_covers_a_let_closure_passed_by_name() {
+    let directory =
+        test_directory("statement_allow_on_the_call_covers_a_let_closure_passed_by_name");
+    let allow =
+        "    // yscope-linter: allow(errors-doc): it replaces the attempts' errors with its own\n";
+    let allowed = concat!(
+        "/// Starts the job.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`retry_with_backoff`]'s errors, which replace the attempts' errors.\n",
+        "fn start(&self) -> Result<(), Error> {\n",
+        "    let attempt = || {\n",
+        "        if self.closed {\n",
+        "            return Err(Error::Closed);\n",
+        "        }\n",
+        "        let job = self.client.create_job()?;\n",
+        "        self.client.start_job(job)\n",
+        "    };\n",
+        "    // yscope-linter: allow(errors-doc): it replaces the attempts' errors with its own\n",
+        "    retry_with_backoff(attempt)\n",
+        "}\n",
+    );
+    let tried = allowed.replace(
+        "    retry_with_backoff(attempt)\n",
+        "    let started = retry_with_backoff(attempt)?;\n    Ok(started)\n",
+    );
+    let findings_at = |position: &str| {
+        [
+            format!(
+                "a.rs:{position}: DOC002 errors-doc: `start` forwards errors from `create_job`, \
+                 but `Forwarded from calls` has no bullet for it; add \"* [`create_job`]'s \
+                 errors.\""
+            ),
+            format!(
+                "a.rs:{position}: DOC002 errors-doc: `start` forwards errors from `start_job`, \
+                 but `Forwarded from calls` has no bullet for it; add \"* [`start_job`]'s \
+                 errors.\""
+            ),
+            format!(
+                "a.rs:{position}: DOC002 errors-doc: `start` returns [`Error::Closed`] directly, \
+                 but `Returned directly` has no bullet for it; add \"* [`Error::Closed`] if ...\""
+            ),
+        ]
+    };
+    for (source_text, position) in [(allowed, "16:5"), (tried.as_str(), "16:46")] {
+        write_file(&directory, "a.rs", source_text);
+        let output = run(&directory, &["a.rs"], "");
+        assert_eq!(output.status.code(), Some(0), "`{source_text}`");
+        assert_eq!(
+            stdout_lines(&output),
+            Vec::<String>::new(),
+            "`{source_text}`"
+        );
+
+        write_file(&directory, "a.rs", &source_text.replace(allow, ""));
+        assert_eq!(
+            stdout_lines(&run(&directory, &["a.rs"], "")),
+            findings_at(position),
+            "`{source_text}`"
+        );
+    }
+
+    let allowed_let = allowed.replace(allow, "").replace(
+        "    let attempt = || {\n",
+        &format!("{allow}    let attempt = || {{\n"),
+    );
+    write_file(&directory, "a.rs", &allowed_let);
+    let mut expected = vec![
+        "a.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc covers no finding on \
+         lines 10-16; remove it"
+            .to_owned(),
+    ];
+    expected.extend(findings_at("17:5"));
+    assert_eq!(stdout_lines(&run(&directory, &["a.rs"], "")), expected);
+}
+
+#[test]
 fn traced_spawns_leave_their_confirmations_and_values_subsection_unused() {
     let directory =
         test_directory("traced_spawns_leave_their_confirmations_and_values_subsection_unused");

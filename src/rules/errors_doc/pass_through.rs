@@ -14,7 +14,8 @@ use crate::syntax::types::peel_type_parens;
 /// What a helper fn's signature and the bindings of its body say about the errors it is given.
 pub struct PassThrough {
     /// The name of each input of the helper's signature, by input index, or [`None`] for the
-    /// receiver and for a pattern that isn't a plain identifier.
+    /// receiver and for a pattern that isn't a plain immutable identifier, since a `mut` parameter
+    /// may be changed before it is returned.
     param_names: Vec<Option<String>>,
 
     rebindings: Vec<Rebinding>,
@@ -32,7 +33,9 @@ impl PassThrough {
             .iter()
             .map(|input| match input {
                 syn::FnArg::Typed(pat_type) => match &*pat_type.pat {
-                    syn::Pat::Ident(pat_ident) => Some(pat_ident.ident.to_string()),
+                    syn::Pat::Ident(pat_ident) if is_plain_binding(pat_ident) => {
+                        Some(pat_ident.ident.to_string())
+                    }
                     _ => None,
                 },
                 syn::FnArg::Receiver(_) => None,
@@ -57,7 +60,8 @@ impl PassThrough {
     /// * The parameter itself passes it on, unless another binding of its name is in scope, and so
     ///   does a name that a top-level `let alias = param;` or a catch-all arm of a `match` on the
     ///   parameter, such as `other => other`, binds to it. A name that another pattern of an
-    ///   enclosing arm binds is no parameter.
+    ///   enclosing arm binds is no parameter, and neither is a `mut` binding, such as `mut error`,
+    ///   which may be changed before it is returned.
     /// * A tuple variant built around the binding of a destructuring passes the parameter on when
     ///   the variant is the one the destructuring matched, such as `DbError::Sql(error)` after `let
     ///   DbError::Sql(error) = error else { .. };`.
@@ -291,6 +295,9 @@ impl RebindingKind {
                 else {
                     return None;
                 };
+                if !is_plain_binding(pat_ident) {
+                    return None;
+                }
                 let kind = Self::Destructuring {
                     variant: segment_names(&pat_tuple_struct.path),
                     param_index,
@@ -298,7 +305,7 @@ impl RebindingKind {
                 Some((kind, pat_ident.ident.to_string()))
             }
             syn::Pat::Ident(pat_ident)
-                if pat_ident.subpat.is_none() && local.init.as_ref()?.diverge.is_none() =>
+                if is_plain_binding(pat_ident) && local.init.as_ref()?.diverge.is_none() =>
             {
                 Some((Self::Alias { param_index }, pat_ident.ident.to_string()))
             }
@@ -402,7 +409,7 @@ impl<'ast> Visit<'ast> for RebindingCollector<'_> {
         };
         for arm in &expr_match.arms {
             if let syn::Pat::Ident(pat_ident) = &arm.pat
-                && pat_ident.subpat.is_none()
+                && is_plain_binding(pat_ident)
                 && scrutinee.is_some_and(|scrutinee| *scrutinee == pat_ident.ident)
             {
                 continue;
@@ -468,7 +475,7 @@ impl<'ast> LeafCollector<'ast> {
                 for arm in &expr_match.arms {
                     let arm_binding = match (&arm.pat, &scrutinee) {
                         (syn::Pat::Ident(pat_ident), Some(scrutinee))
-                            if pat_ident.subpat.is_none() =>
+                            if is_plain_binding(pat_ident) =>
                         {
                             ArmBinding::Alias {
                                 binding: pat_ident.ident.to_string(),
@@ -514,6 +521,13 @@ impl<'ast> Visit<'ast> for IdentCollector {
         self.names.push(pat_ident.ident.to_string());
         syn::visit::visit_pat_ident(self, pat_ident);
     }
+}
+
+/// # Returns
+///
+/// Whether `pat_ident` binds its value as it is: not `mut`, by reference or with a subpattern.
+const fn is_plain_binding(pat_ident: &syn::PatIdent) -> bool {
+    pat_ident.by_ref.is_none() && pat_ident.mutability.is_none() && pat_ident.subpat.is_none()
 }
 
 /// # Returns
@@ -680,6 +694,48 @@ mod tests {
         for (body, expected) in cases {
             let source_text = format!("fn classify(error: Error) -> Error {{\n{body}\n}}");
             assert_eq!(passed_params(&source_text), expected, "`{body}`");
+        }
+    }
+
+    #[test]
+    fn mutable_bindings_of_the_parameter_do_not_pass_it_on() {
+        let cases = [
+            (
+                "fn classify(mut error: Error) -> Error {\nerror\n}",
+                &[None][..],
+            ),
+            (
+                "fn classify(mut error: Error) -> Error {\nif big(&error) {\nerror = \
+                 Error::Other;\n}\nerror\n}",
+                &[None],
+            ),
+            (
+                "fn classify(mut error: Error) -> Error {\nlet _ = std::mem::replace(&mut error, \
+                 Error::Other);\nerror\n}",
+                &[None],
+            ),
+            (
+                "fn classify(error: Error) -> Error {\nlet mut alias = error;\nalias = \
+                 Error::Other;\nalias\n}",
+                &[None],
+            ),
+            (
+                "fn classify(error: Error) -> Error {\nlet Error::Sql(mut inner) = error else \
+                 {\nreturn error;\n};\ninner.touch();\nError::Sql(inner)\n}",
+                &[None, Some(0)],
+            ),
+            (
+                "fn classify(error: Error) -> Error {\nmatch error {\nmut other => other,\n}\n}",
+                &[None],
+            ),
+            (
+                "fn classify(error: Error) -> Error {\nmatch error {\nmut error => return \
+                 error,\n}\n}",
+                &[None],
+            ),
+        ];
+        for (source_text, expected) in cases {
+            assert_eq!(passed_params(source_text), expected, "`{source_text}`");
         }
     }
 
