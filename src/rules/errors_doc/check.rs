@@ -3696,6 +3696,116 @@ mod tests {
     }
 
     #[test]
+    fn macros_whose_result_leaves_the_fn_are_callees() {
+        let forwarded = "    write!(f, \"x\")?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &[], forwarded)),
+            [
+                "5:19: `subject` forwards errors from `write!`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`write!`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            mismatch("[`write!`]'s errors.", forwarded),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`write`]'s errors.", forwarded),
+            [
+                "7:1: \"[`write`]'s errors\" names a function whose errors `subject` never \
+                 forwards",
+                "9:19: `subject` forwards errors from `write!`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`write!`]'s errors.\""
+            ]
+        );
+        let fn_call = "    write(f)?;\n    Ok(())";
+        assert_eq!(
+            mismatch("[`write!`]'s errors.", fn_call),
+            [
+                "7:1: \"[`write!`]'s errors\" names a function whose errors `subject` never \
+                 forwards",
+                "9:13: `subject` forwards errors from `write`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`write`]'s errors.\""
+            ]
+        );
+        let tail = "    writeln!(out, \"x\")";
+        assert_eq!(
+            checked(&subject(&[], &[], tail)),
+            [
+                "5:5: `subject` forwards errors from `writeln!`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`writeln!`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            mismatch("[`writeln!`]'s errors.", tail),
+            Vec::<String>::new()
+        );
+        let path_macro = "    tokio::task::yield_now!()?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &[], path_macro)),
+            [
+                "5:30: `subject` forwards errors from `tokio::task::yield_now!`, but `Forwarded \
+                 from calls` has no bullet for it; add \"* [`tokio::task::yield_now!`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            mismatch("[`tokio::task::yield_now!`]'s errors.", path_macro),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`emit!`]'s errors.", "    Ok(())"),
+            [
+                "7:1: \"[`emit!`]'s errors\" names a function whose errors `subject` never \
+                 forwards"
+            ]
+        );
+    }
+
+    #[test]
+    fn macro_callees_take_as_clauses_like_fn_callees() {
+        let mapped = "    write!(f, \"x\").map_err(Error::Fmt)?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &[], mapped)),
+            [
+                "5:39: `subject` maps errors from `write!` into [`Error::Fmt`], but `Forwarded \
+                 from calls` has no bullet for it; add \"* [`write!`]'s errors, as \
+                 [`Error::Fmt`].\""
+            ]
+        );
+        assert_eq!(
+            mismatch("[`write!`]'s errors, as [`Error::Fmt`].", mapped),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`write!`]'s errors.", mapped),
+            [
+                "7:1: `subject` maps errors from `write!` into [`Error::Fmt`], but its bullet has \
+                 no `as` clause; write \"* [`write!`]'s errors, as [`Error::Fmt`].\""
+            ]
+        );
+        let implicit = "    write!(f, \"x\")?;\n    Ok(())";
+        assert_eq!(
+            mismatch("[`write!`]'s errors, as [`Error::Fmt`].", implicit),
+            [
+                "7:1: `subject` forwards errors from `write!` without mapping them explicitly, \
+                 but its bullet says \", as [`Error::Fmt`]\"; write \"* [`write!`]'s errors.\""
+            ]
+        );
+        let context = "    write!(f, \"x\").context(\"c\")?;\n    Ok(())";
+        let anyhow_fn = |bullet: &str| {
+            checked(
+                &subject(&[], &[bullet], context)
+                    .replace("Result<(), Error>", "anyhow::Result<()>"),
+            )
+        };
+        assert_eq!(anyhow_fn("[`write!`]'s errors."), Vec::<String>::new());
+        assert_eq!(
+            mismatch("[`write!`]'s errors, as [`anyhow::Error`].", context),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn malformed_bullets_get_only_their_format_findings() {
         let source_text = subject(
             &["[`Error::A`] or [`Error::B`] if it fails."],
@@ -4667,8 +4777,12 @@ mod tests {
             ] {
                 let source_text = format!(
                     "{conversion}{}",
-                    subject(&[], &[&format!("[`load`]'s errors, as [`{target}`].")], body)
-                        .replace("Result<(), Error>", "Result<(), Outer>")
+                    subject(
+                        &[],
+                        &[&format!("[`load`]'s errors, as [`{target}`].")],
+                        body
+                    )
+                    .replace("Result<(), Error>", "Result<(), Outer>")
                 );
                 assert_eq!(checked(&source_text), Vec::<String>::new(), "`{body}`");
             }

@@ -261,6 +261,18 @@ mod tests {
     }
 
     #[test]
+    fn macros_whose_result_leaves_the_fn_are_no_sites() {
+        for body in [
+            "    write!(f, \"x\")?;\n    Ok(())\n",
+            "    write!(f, \"x\").map_err(Error::Fmt)?;\n    Ok(())\n",
+            "    writeln!(f, \"x\")\n",
+        ] {
+            let source_text = subject(&["[`write!`]'s errors."], body);
+            assert_eq!(positions(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
     fn returned_question_mark_values_are_sites_at_the_start_of_the_returned_expression() {
         for (body, site) in [
             ("    handle.await.map_err(Error::Join)?\n", "9:5"),

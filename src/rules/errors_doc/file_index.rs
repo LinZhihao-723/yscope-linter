@@ -34,7 +34,8 @@ pub struct FileIndex<'ast> {
 
     /// The last path segments and method names of the calls anywhere in the file, including the
     /// calls inside macro invocations, such as `run` for `tokio::spawn(run(..))` or `send` for
-    /// `client.send(..)`.
+    /// `client.send(..)`, and the last path segments of the macros it invokes, with `!`, such as
+    /// `write!`.
     called_names: HashSet<String>,
 
     /// The traits the file declares or implements.
@@ -92,7 +93,8 @@ impl<'ast> FileIndex<'ast> {
 
     /// # Returns
     ///
-    /// Whether some call anywhere in the file calls a fn or method named `name`.
+    /// Whether some call anywhere in the file calls a fn or method named `name`, or invokes a macro
+    /// named `name` if it ends with `!`.
     pub fn is_called(&self, name: &str) -> bool {
         self.called_names.contains(name)
     }
@@ -459,6 +461,9 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if let Some(segment) = mac.path.segments.last() {
+            self.called_names.insert(format!("{}!", segment.ident));
+        }
         self.add_token_identifiers(&mac.tokens);
         syn::visit::visit_macro(self, mac);
     }
@@ -651,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn called_names_come_from_calls_method_calls_and_macro_tokens() {
+    fn called_names_come_from_calls_method_calls_macros_and_macro_tokens() {
         let syntax_tree = syn::parse_file(
             "fn run() {}\nfn f(client: Client) {\n    spawn(move || run_indexer(1));\n    \
              client.poll_ready();\n    assert!(check(2), \"{}\", label);\n}",
@@ -665,11 +670,13 @@ mod tests {
             "check",
             "run",
             "label",
+            "assert!",
+            "assert",
         ]
         .iter()
         .map(|name| file_index.is_called(name))
         .collect();
-        assert_eq!(called, [true, true, true, true, false, false]);
+        assert_eq!(called, [true, true, true, true, false, false, true, false]);
     }
 
     #[test]

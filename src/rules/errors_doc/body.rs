@@ -1642,17 +1642,20 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * The futures of a `try_join!` are classified as the calls whose errors leave the fn. The
     ///   macro awaits an async block among them in place, as [`Self::classify_in_place_async`]
     ///   describes.
-    /// * An anyhow macro gives nothing here, since [`Visit::visit_macro`] records it.
-    /// * Any other macro is an opaque site and an opaque source at a `?` site, and nothing at a
-    ///   tail site.
+    /// * A `select!` or a `try_join!` whose tokens don't parse is an opaque site and an opaque
+    ///   source at a `?` site, and nothing at a tail site.
+    /// * A macro that [`Self::macro_callee`] names forwards the macro.
+    /// * An anyhow macro gives nothing here, since [`Visit::visit_macro`] records it, and neither
+    ///   does any other macro.
     fn classify_macro_value(&mut self, mac: &syn::Macro, site: Site) {
         let macro_kind = macros::kind(mac);
-        let macro_body = match macro_kind {
-            MacroKind::Anyhow => return,
-            MacroKind::Select | MacroKind::TryJoin => macros::parse_body(mac, macro_kind),
-            MacroKind::Generator | MacroKind::PatternTaking | MacroKind::Other => None,
-        };
-        let Some(macro_body) = macro_body else {
+        if !matches!(macro_kind, MacroKind::Select | MacroKind::TryJoin) {
+            if let Some(callee) = self.macro_callee(mac) {
+                self.record_forward(callee, site, Mapping::Unchanged);
+            }
+            return;
+        }
+        let Some(macro_body) = macros::parse_body(mac, macro_kind) else {
             if let Site::Try { question_position } = site {
                 self.record_opaque_source();
                 let name = expr_text::path_text(&mac.path);
@@ -2287,8 +2290,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.record_opaque(position, site, false, self.describe(expr, site, &origin));
     }
 
-    /// Finds the callee of a call or method call, after peeling `.await`, parentheses and the
-    /// adaptors that [`peel_error_adaptors`] peels.
+    /// Finds the callee of a call, a method call or a macro, after peeling `.await`, parentheses
+    /// and the adaptors that [`peel_error_adaptors`] peels.
     ///
     /// * The receiver of an adaptor gives the callee, so `load(key).context(..)` and
     ///   `load(key).map_err(Error::Wrap)` give the callee of `load`.
@@ -2307,12 +2310,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A call that runs a closure in place, as [`in_place_closure`] finds it, gives the callee of
     ///   the closure's value, so `std::thread::scope(|_| load())` gives the callee of `load`.
     /// * A call that passes callables is completed by [`Self::with_callable_args`].
+    /// * A macro gives the callee of [`Self::macro_callee`].
     ///
     /// # Returns
     ///
     /// The callee, or [`None`] if `expr` isn't a call, calls something other than a path (such as a
-    /// field), calls a value method such as `.expect(..)`, or runs a closure in place whose value
-    /// has no callee.
+    /// field), calls a value method such as `.expect(..)`, runs a closure in place whose value has
+    /// no callee, or is a macro that [`Self::macro_callee`] doesn't name.
     fn callee_of(&self, expr: &syn::Expr) -> Option<Callee> {
         match peel_error_adaptors(expr) {
             syn::Expr::Call(call) => {
@@ -2337,6 +2341,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 let callee = self.path_callee(&expr_path.path)?;
                 Some(self.with_callable_args(callee, &call.args))
             }
+            syn::Expr::Macro(expr_macro) => self.macro_callee(&expr_macro.mac),
             syn::Expr::MethodCall(method_call) => {
                 let method = method_call.method.to_string();
                 if method == "block_on" && method_call.args.len() == 1 {
@@ -2375,6 +2380,26 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             _ => None,
         }
+    }
+
+    /// # Returns
+    ///
+    /// The callee of the macro `mac`, spelled as its path with `!`, such as `write!`, or [`None`]
+    /// if `mac` is a macro that the scan handles in its own way: an anyhow macro, `select!`,
+    /// `try_join!`, a generator macro, a pattern-taking macro or a diverging macro.
+    fn macro_callee(&self, mac: &syn::Macro) -> Option<Callee> {
+        if macros::kind(mac) != MacroKind::Other {
+            return None;
+        }
+        let symbol_path = SymbolPath::from_macro_path(&mac.path)?;
+        let last_segment = mac.path.segments.last()?;
+        Some(Callee {
+            spellings: Spellings::new(self.fn_item.scope.normalize(symbol_path)),
+            position: span::start_position(last_segment.ident.span()),
+            recursion: Recursion::No,
+            closure_error_set: ErrorSet::default(),
+            value_adaptor: BoundAdaptor::None,
+        })
     }
 
     /// # Returns
@@ -4246,6 +4271,11 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
 
     fn visit_macro(&mut self, mac: &'node syn::Macro) {
         let macro_kind = macros::kind(mac);
+        if let Some(callee) = self.macro_callee(mac) {
+            self.facts
+                .mentions
+                .extend(callee.spellings.paths().iter().cloned());
+        }
         if macro_kind == MacroKind::Anyhow {
             self.facts.mentions.insert(SymbolPath::anyhow_error());
             let position = macro_position(mac);
@@ -4502,12 +4532,12 @@ fn peel_block_tail(mut expr: &syn::Expr) -> &syn::Expr {
 /// `bail!` macro, or a block that ends with one.
 fn is_diverging(expr: &syn::Expr) -> bool {
     let is_diverging_macro = |mac: &syn::Macro| {
-        mac.path.segments.last().is_some_and(|segment| {
-            matches!(
-                segment.ident.to_string().as_str(),
-                "panic" | "unreachable" | "todo" | "unimplemented" | "bail"
-            )
-        })
+        macros::kind(mac) == MacroKind::Diverging
+            || mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "bail")
     };
     match peel_parens(expr) {
         syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => true,
@@ -5165,11 +5195,11 @@ fn upper_camel_case(snake_case: &str) -> String {
 
 /// # Returns
 ///
-/// Whether `expr` is a call or a method call, after peeling `.await` and parentheses.
+/// Whether `expr` is a call, a method call or a macro, after peeling `.await` and parentheses.
 fn is_call(expr: &syn::Expr) -> bool {
     matches!(
         peel_await_and_parens(expr),
-        syn::Expr::Call(_) | syn::Expr::MethodCall(_)
+        syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Macro(_)
     )
 }
 
@@ -5893,7 +5923,6 @@ mod tests {
             "self.field?;\nOk(())",
             "handle.await??;\nOk(())",
             "(self.callback)(x)?;\nOk(())",
-            "some_macro!(x)?;\nOk(())",
             "r.into()",
             "items.collect::<Result<Vec<_>, _>>()?;\nOk(())",
             "futures::future::try_join_all(futures).await?;\nOk(())",
@@ -6084,6 +6113,60 @@ mod tests {
         assert_eq!(obligations_of(&source_text), ["forward a", "forward b"]);
         assert!(!facts_of(&source_text).has_opaque_source);
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn macros_whose_result_leaves_the_fn_forward_the_macro() {
+        let source_text = subject(
+            "write!(f, \"a\")?;\nwrite!(f, \
+             \"b\").map_err(Error::Fmt)?;\nformat::render!(x).await?;\nlet r = emit!(x);\nr?;\nif \
+             done { return writeln!(out); }\nwriteln!(out, \"x\")",
+        );
+        assert_eq!(
+            obligations_of(&source_text),
+            [
+                "forward write!",
+                "either write! Error::Fmt",
+                "forward format::render!",
+                "forward emit!",
+                "forward writeln!",
+                "forward writeln!",
+            ]
+        );
+        let facts = facts_of(&source_text);
+        assert!(!facts.has_opaque_source);
+        assert_eq!(sites(&facts), Vec::<String>::new());
+        let write_macro = SymbolPath::parse("write!").expect("valid path");
+        assert!(facts.mentions.contains(&write_macro));
+    }
+
+    #[test]
+    fn handled_macros_are_no_callees() {
+        let cases = [
+            ("bail!(\"failed\")", vec!["direct anyhow::Error"]),
+            ("Err(anyhow!(\"failed\"))", vec!["direct anyhow::Error"]),
+            (
+                "tokio::try_join!(a(), b())?;\nOk(())",
+                vec!["forward a", "forward b"],
+            ),
+            (
+                "tokio::select! {\n_ = token.cancelled() => self.stop().await,\n}",
+                vec!["forward stop"],
+            ),
+            ("todo!()", vec![]),
+            ("if x { unreachable!() }\nOk(())", vec![]),
+            ("Err(format!(\"x\"))", vec![]),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(
+                obligations_of(&subject(body)),
+                expected,
+                "obligations of `{body}`"
+            );
+        }
+        let source_text = subject("let (a, b) = tokio::join!(x(), y());\na?;\nOk(())");
+        assert_eq!(obligations_of(&source_text), Vec::<String>::new());
+        assert_eq!(sites_of(&source_text), ["3:2"]);
     }
 
     #[test]
@@ -6846,7 +6929,6 @@ mod tests {
             ("self.field?;\nOk(())", vec!["2:11"]),
             ("handle.await??;\nOk(())", vec!["2:13", "2:14"]),
             ("(self.callback)(x)?;\nOk(())", vec!["2:19"]),
-            ("some_macro!(x)?;\nOk(())", vec!["2:15"]),
             ("r.into()", vec!["2:1"]),
             (
                 "items.collect::<Result<Vec<_>, _>>()?;\nOk(())",
