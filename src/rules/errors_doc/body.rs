@@ -2525,8 +2525,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   callees of both of its sides, as [`Self::and_then_callees`] finds them.
     /// * Without a callee (the receiver is any other variable), constructed errors are returned
     ///   directly, and a conversion or an unknown mapper is an opaque site of the method call
-    ///   `operand`. A conversion of an `Err(..)` value, as in `Err(e).map_err(Into::into)?`,
-    ///   returns the errors of the `Err(..)` as [`Self::classify_fallible`] finds them.
+    ///   `operand`. A pass-through helper returns the errors it builds directly, and its error
+    ///   parameter passed on is an opaque site too. A conversion of an `Err(..)` value, as in
+    ///   `Err(e).map_err(Into::into)?`, returns the errors of the `Err(..)` as
+    ///   [`Self::classify_fallible`] finds them.
     fn classify_map_err(
         &mut self,
         method_call: &syn::ExprMethodCall,
