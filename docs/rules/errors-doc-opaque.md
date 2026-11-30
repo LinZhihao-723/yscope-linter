@@ -116,7 +116,8 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 
 Sites are reported at every depth of the fn's body:
 
-* The body itself, the closures it runs in place, and the async blocks it awaits directly, such as
+* The body itself, including the tail async block of a fn that returns an `impl Future`, the
+  closures it runs in place, and the async blocks it awaits directly, such as
   `async { .. }.await?`, the future of `timeout(d, async { .. }).await??`, or an async block that
   `try_join!` awaits. Their errors leave the fn. So do the in-place scopes bound with `let`, such
   as `let r = async { .. }.await;` or `let r = (|| { .. })();`, when a later `r?`, `return r` or
@@ -301,7 +302,7 @@ example.rs:3:1: DOC005 errors-doc-opaque: `messages` forwards errors from values
 ```
 
 With the subsection of the second example, the fn is clean. If `pending?` is then rewritten as
-`pending.map_err(Error::Pending)?`, the subsection documents nothing that leaves the fn, and
+`pending.map_err(Error::Pending)?` and its `allow` removed, the subsection documents nothing that leaves the fn, and
 `errors-doc` asks for a bullet for `Error::Pending` instead:
 
 ```console

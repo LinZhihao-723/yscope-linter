@@ -481,7 +481,7 @@ fn submit(&self, request: Request) -> Result<(), Error> {
 
 ### `Forwarded from values`
 
-This subsection documents the errors of [opaque sites](#spawned-tasks-and-other-opaque-sources):
+This subsection documents the errors of [opaque sites](#spawned-tasks-and-other-opaque-sites):
 values whose source the rule can't name, such as `res?` on a variable. Its bullets can't be matched
 to sites without types, so `errors-doc` doesn't read them: any content is accepted, and a reviewer
 checks it. The sites themselves are reported by [`errors-doc-opaque`](errors-doc-opaque.md) until a
@@ -1138,7 +1138,7 @@ example.rs:14:7: DOC002 errors-doc: `run` forwards errors from `store`, but `For
 example.rs:23:23: DOC002 errors-doc: `run` forwards errors from `compress`, but `Forwarded from calls` has no bullet for it; add "* [`compress`]'s errors."
 ```
 
-### Spawned tasks and other opaque sources
+### Spawned tasks and other opaque sites
 
 Some errors leave the fn from a source the rule can't name. Each place where one does is an opaque
 site:
@@ -1566,9 +1566,10 @@ A bullet is kept in these cases:
   and the file has no inherent fn of that name. See [Recursion](#recursion).
 
 A function that the body only mentions is stale even beside an opaque site, such as a function whose
-task another fn spawns, or a future of `select!` or `tokio::join!(..)`, whose result reaches the fn
-as a value: its errors go under [`Forwarded from values`](#forwarded-from-values). Beside an opaque
-site at the fn's own depth, the finding says so.
+task another fn spawns, a future of `select!` or `tokio::join!(..)`, whose result reaches the fn as
+a value, or a call inside a macro whose arguments the rule can't parse, such as the `load` of
+`sqlx::query!(.. load()?)`: its errors go under [`Forwarded from values`](#forwarded-from-values).
+Beside an opaque site at the fn's own depth, the finding says so.
 
 A bullet that names a type rather than a function gets a format finding instead.
 
@@ -1648,7 +1649,7 @@ documented.
 | `` `f` returns the [`E`] that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds, or "* [`E`] if ..." `` | `Err(h(..))` returns an error that the helper `h` builds, and the scan can't resolve which. `E` is `h`'s return type. | Add a bullet for the error `h` builds. |
 | `` `f` returns an error that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds `` | The same, when `h`'s return type isn't known, such as for a helper in another file. | Add a bullet for the error `h` builds. |
 | `` `f` can fail, but its `# Errors` section has no subsection; document its errors under `## Returned directly` and `## Forwarded from calls` `` | A section without subsections, in a fn whose body has an error source. | Add the subsections. |
-| `` `f` can fail, but its `# Errors` section has no subsection; document the errors of the values it forwards under `## Forwarded from values` `` | The same, in a fn whose only error sources are [opaque sites](#spawned-tasks-and-other-opaque-sources) at its own depth. A fn whose only opaque sites are in nested scopes, such as closures, gets no finding. | Add the subsection. |
+| `` `f` can fail, but its `# Errors` section has no subsection; document the errors of the values it forwards under `## Forwarded from values` `` | The same, in a fn whose only error sources are [opaque sites](#spawned-tasks-and-other-opaque-sites) at its own depth. A fn whose only opaque sites are in nested scopes, such as closures, gets no finding. | Add the subsection. |
 
 ### `as` clauses
 

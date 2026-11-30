@@ -1541,8 +1541,8 @@ parentheses, then takes the first case that applies. An opaque site below is rec
    documenting `anyhow::Error` alone is accepted. Without a callee, it is an error-shaped opaque
    site.
 8. `.and_then(f)`: classify the receiver and `f`, since both errors leave the fn. `f = Ok` or
-   `f = Some` builds no error, so it is no site, but still an opaque source, as any path that
-   isn't a fn is. A `.map_err(..)` or a context on the chain maps both sides
+   `f = Some` builds no error, so it records nothing and doesn't make the body fallible. A
+   `.map_err(..)` or a context on the chain maps both sides
    (`and_then_callees`): the receiver's callees, found the same way, and the callee of `f`'s value
    or of the fn path `f`.
 9. `.or_else(f)`: classify `f` only, since it replaces the receiver's error. The parameter of a
@@ -1578,8 +1578,8 @@ parentheses, then takes the first case that applies. An opaque site below is rec
     * `ARGUMENT_VALUE_METHODS` (`map_or`, `unwrap_or_else`, ...) may return an argument: each
       argument, or a closure's body, is classified at the same site. The parameter of the first
       closure of `.map_or_else(..)` binds the receiver's error, and a first argument `Err` passes
-      it on, as for `.or_else(f)` in case 9. An argument `Ok` or `Some` is no site, but an opaque
-      source, as in case 8.
+      it on, as for `.or_else(f)` in case 9. An argument `Ok` or `Some` records nothing, as in case
+      8.
 13. An inner `?`, the outer `?` of `y??`, or a `y?` at a `Tail` site, such as a tail or `return`
     value `handle.await.map_err(Error::Join)?`, whose value is the `Result` inside `y`: when the
     call at the root of `y`'s chain ends in `timeout` or `timeout_at`, `Forward` of its future's
@@ -2677,9 +2677,10 @@ What `errors-doc` checks:
 Errors the scan can't attribute:
 
 * Macros whose tokens parse neither as expressions, statements nor the `select!` grammar
-  (`sqlx::query!` with SQL) hide their `?` and `Err(..)`. Their identifiers are mentions, and a
-  postfix `?` is an opaque source, so a call bullet naming a call inside is kept. Each postfix
-  `?` is also an opaque site, which `errors-doc-opaque` reports.
+  (`sqlx::query!` with SQL) hide their `?` and `Err(..)`. Their identifiers are only mentions, so a
+  call bullet naming a call inside is stale. Each postfix `?` is an opaque site, which
+  `errors-doc-opaque` reports, and its errors go under `Forwarded from values` beside the site's
+  confirmation.
 * Errors flowing through variables other than call and error bindings (`Err(error)` outside
   match-forwarding, `self.reply.await?`, `x??` through a `JoinHandle`, `commit?` on a tuple binding,
   a variable reassigned after its `let`, a `select!` arm's binding) are opaque sites, not

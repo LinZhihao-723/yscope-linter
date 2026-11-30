@@ -2139,9 +2139,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// the operand of an outer `?`, or a tail or `return` value, such as `return x?`, whose value
     /// is the `Result` inside `x`. It forwards the timed-out call when `inner`'s chain starts with
     /// `timeout(_, x)` or `timeout_at(_, x)`, and runs `x` in place when it is an async block, as
-    /// [`Self::classify_in_place_async`] describes. It is an opaque site otherwise, and an opaque
-    /// source at a `?` site, unless `inner` is an `Err(..)` value, which diverges at the inner `?`
-    /// and so leaves no `Result` to return.
+    /// [`Self::classify_in_place_async`] describes. It is an opaque site otherwise, unless `inner`
+    /// is an `Err(..)` value, which diverges at the inner `?` and so leaves no `Result` to return.
     fn classify_inner_try(&mut self, expr: &syn::Expr, inner_try: &syn::ExprTry, site: Site) {
         let timed_out_call = match chain_root(&inner_try.expr) {
             syn::Expr::Call(call)

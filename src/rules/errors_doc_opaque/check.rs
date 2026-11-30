@@ -821,10 +821,10 @@ mod tests {
             )]
         );
         let let_closure = format!(
-                "    let attempt = || {{\n        store.pending?; {ALLOW}\n        open()\n    \
-                 }};\n    let spawned = tokio::spawn(async move {{\n        store.other?; \
-                 {ALLOW}\n        Ok(())\n    }});\n    attempt()\n"
-            );
+            "    let attempt = || {{\n        store.pending?; {ALLOW}\n        open()\n    \
+             }};\n    let spawned = tokio::spawn(async move {{\n        store.other?; \
+             {ALLOW}\n        Ok(())\n    }});\n    attempt()\n"
+        );
         assert_eq!(
             finished(&values_subject(true, &let_closure)),
             [format!(

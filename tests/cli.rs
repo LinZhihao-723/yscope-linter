@@ -1204,8 +1204,8 @@ fn diff_that_changes_a_line_of_a_fn_reports_its_missing_forwarded_from_values() 
 }
 
 #[test]
-fn opaque_sites_no_longer_keep_errors_doc_bullets() {
-    let directory = test_directory("opaque_sites_no_longer_keep_errors_doc_bullets");
+fn opaque_sites_keep_no_errors_doc_bullets() {
+    let directory = test_directory("opaque_sites_keep_no_errors_doc_bullets");
     let finish = concat!(
         "/// Finishes the archive.\n",
         "///\n",

@@ -104,7 +104,8 @@ its name or code.
 >     `handle.await??`, is stale;
 >   * a `## Forwarded from calls` bullet for a function that the body only mentions, or that
 >     another fn of the file calls, such as the task fn of a handle the fn receives, or the future
->     of a `select!` arm or of `tokio::join!(..)`, is stale.
+>     of a `select!` arm or of `tokio::join!(..)`, or a call inside a macro whose arguments the
+>     rule can't parse, such as the `load` of `sqlx::query!(.. load()?)`, is stale.
 >
 >   Beside an opaque site at the fn's own depth, these findings say that the bullet may move under
 >   `## Forwarded from values`.

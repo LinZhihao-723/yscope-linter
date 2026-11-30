@@ -3893,7 +3893,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_errors_no_longer_disable_the_stale_direct_check() {
+    fn opaque_errors_leave_the_stale_direct_check_on() {
         for body in [
             "    handle.await?;\n    Ok(())",
             "    x.map_err(to_status)?;\n    Ok(())",
