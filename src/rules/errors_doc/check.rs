@@ -4861,12 +4861,13 @@ mod tests {
             "        tracing::warn!(\"first attempt failed\");\n",
             "    }\n",
         );
+        let load_bullet = "[`load`]'s errors.";
         let store_bullet = "[`store`]'s errors.";
         let other_bullet = "[`other`]'s errors.";
         assert_eq!(
             checked(&subject(
                 &[],
-                &[store_bullet],
+                &[load_bullet, store_bullet],
                 &format!("{handled_closure}    inner(2)?;\n    Ok(())")
             )),
             Vec::<String>::new()
@@ -4878,8 +4879,10 @@ mod tests {
                 &format!("{handled_closure}    inner(2)?;\n    other()")
             )),
             [
+                "16:13: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\"",
                 "16:13: `subject` forwards errors from `store`, but `Forwarded from calls` has no \
-                 bullet for it; add \"* [`store`]'s errors.\""
+                 bullet for it; add \"* [`store`]'s errors.\"",
             ]
         );
         assert_eq!(
@@ -4889,6 +4892,74 @@ mod tests {
                 &format!("{handled_closure}    other()")
             )),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn let_closures_called_by_name_need_their_body_errors_at_the_call() {
+        let source_text = |bullets: &str| {
+            format!(
+                "/// Loads and stores the record.\n///\n/// # Errors\n///\n/// ## Forwarded from \
+                 calls\n///\n{bullets}fn run() -> anyhow::Result<()> {{\n    let inner = |x: u32| \
+                 -> anyhow::Result<()> {{\n        load(x)?;\n        store(x)\n    }};\n    \
+                 inner(1)?;\n    other()\n}}\n\n/// Loads and stores the record through nested \
+                 closures.\n///\n/// # Errors\n///\n/// ## Forwarded from calls\n///\n{bullets}fn \
+                 run_nested() -> anyhow::Result<()> {{\n    let outer = |x: u32| -> \
+                 anyhow::Result<()> {{\n        let inner = |y: u32| -> anyhow::Result<()> {{\n    \
+                 load(y)?;\n            store(y)\n        }};\n        inner(x)?;\n        \
+                 Ok(())\n    }};\n    outer(1)?;\n    other()\n}}\n"
+            )
+        };
+        assert_eq!(
+            checked(&source_text("/// * [`other`]'s errors.\n")),
+            [
+                "13:13: `run` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\"",
+                "13:13: `run` forwards errors from `store`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`store`]'s errors.\"",
+                "33:13: `run_nested` forwards errors from `load`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`load`]'s errors.\"",
+                "33:13: `run_nested` forwards errors from `store`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`store`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(
+                "/// * [`load`]'s errors.\n/// * [`store`]'s errors.\n/// * [`other`]'s errors.\n"
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn let_closure_errors_convert_at_the_call_site() {
+        let source_text = |bullet: &str| {
+            format!(
+                "pub enum Error {{\n    Sql(Inner),\n}}\n\nimpl From<Inner> for Error {{\n    fn \
+                 from(e: Inner) -> Self {{\n        Error::Sql(e)\n    }}\n}}\n\n/// Does \
+                 things.\n///\n/// # Errors\n///\n/// ## Returned directly\n///\n/// * \
+                 {bullet}\nfn subject() -> Result<(), Error> {{\n    let inner = |x: u32| -> \
+                 Result<(), Inner> {{\n        if x == 0 {{\n            return \
+                 Err(Inner::X);\n        }}\n        Ok(())\n    }};\n    inner(1)?;\n    \
+                 Ok(())\n}}\n"
+            )
+        };
+        for bullet in ["[`Error::Sql`] if x.", "[`Inner::X`] if x."] {
+            assert_eq!(
+                checked(&source_text(bullet)),
+                Vec::<String>::new(),
+                "`{bullet}`"
+            );
+        }
+        assert_eq!(
+            checked(&source_text("[`Inner::Y`] if y.")),
+            [
+                "17:1: [`Inner::Y`] is documented under `Returned directly`, but `subject` never \
+                 returns it directly; remove the bullet, or document the call that returns it \
+                 under `Forwarded from calls`",
+                "25:13: `subject` returns [`Error::Sql`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Error::Sql`] if ...\"",
+            ]
         );
     }
 
