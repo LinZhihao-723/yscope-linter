@@ -2041,8 +2041,7 @@ fn subsection_heading(level: usize, kind: SubsectionKind) -> String {
 ///
 /// The message of a format finding of `kind`, in the `Errors` section at `level` of `fn_item`. A
 /// bullet that names no function but names a parameter of the fn in a bare code span is told to
-/// forward that parameter, as [`unnamed_call_message`] words it. A `Forwards` bullet of a trait
-/// method declaration is told that a contract lists errors.
+/// forward that parameter, as [`unnamed_call_message`] words it.
 fn format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level: usize) -> String {
     let directs = subsection_heading(level, SubsectionKind::ReturnedDirectly);
     let calls = subsection_heading(level, SubsectionKind::ForwardedFromCalls);
@@ -2093,21 +2092,6 @@ fn format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level: usize) 
         FormatFindingKind::MultipleHeads { heads } => format!(
             "a bullet documents one error; write a bullet for each of {}",
             join_links(heads, " and ")
-        ),
-        FormatFindingKind::OldConvertedHead { inner, outer } => {
-            format!("write the converted error as \"* [`{inner}`], as [`{outer}`], if ...\"")
-        }
-        FormatFindingKind::OldForwardsBullet { .. } if fn_item.is_declaration => {
-            "a trait method declaration's contract lists errors, not forwarded calls; replace this \
-             bullet with the errors the method returns"
-                .to_owned()
-        }
-        FormatFindingKind::OldForwardsBullet {
-            callee: Some(callee),
-        } => format!("write \"* {}'s errors.\" under `{calls}`", callee.quoted()),
-        FormatFindingKind::OldForwardsBullet { callee: None } => format!(
-            "name the function whose errors are forwarded, as \"* [`path::to::func`]'s errors.\" \
-             under `{calls}`"
         ),
         FormatFindingKind::UnnamedCall { code_names } => unnamed_call_message(code_names, fn_item),
         FormatFindingKind::ForwardNamesType { path } => format!(
@@ -3328,7 +3312,7 @@ mod tests {
                 calls_back
             )),
             [
-                "7:1: write \"* `callback`'s errors.\" under `## Forwarded from calls`",
+                "7:1: this bullet names no function; write \"* `callback`'s errors.\"",
                 "8:1: write \"* `callback`'s errors.\", followed by \", as [`E::V`]\" if the \
                  errors are mapped explicitly",
             ]
@@ -3547,8 +3531,7 @@ mod tests {
             )),
             [
                 "8:1: start the bullet with a link to the error it documents, such as \"* \
-                 [`Error::NotFound`] if ...\"",
-                "9:1: write the converted error as \"* [`X::V`], as [`Error`], if ...\"",
+                 [`Error::NotFound`] if ...\""
             ]
         );
     }
@@ -3759,7 +3742,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_bullets_get_only_their_format_findings() {
+    fn malformed_bullets_that_name_a_callee_document_it() {
         let source_text = subject(
             &["[`Error::A`] or [`Error::B`] if it fails."],
             &[
@@ -3778,12 +3761,13 @@ mod tests {
             [
                 "7:1: a bullet documents one error; write a bullet for each of [`Error::A`] and \
                  [`Error::B`]",
-                "11:1: name the function whose errors are forwarded, as \"* [`path::to::func`]'s \
-                 errors.\" under `## Forwarded from calls`",
-                "12:1: write \"* [`a`]'s errors.\" under `## Forwarded from calls`",
+                "11:1: this bullet names no function; write \"* [`path::to::func`]'s errors.\"",
+                "12:1: this bullet names no function; write \"* [`path::to::func`]'s errors.\"",
                 "13:1: write \"* [`b`]'s errors.\", followed by \", as [`E::V`]\" if the errors \
                  are mapped explicitly",
                 "15:1: the docstring has a second `# Errors` section at the same level; merge them",
+                "19:8: `subject` forwards errors from `a`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`a`]'s errors.\"",
             ]
         );
     }
@@ -4344,7 +4328,7 @@ mod tests {
     }
 
     #[test]
-    fn trait_declarations_with_forwards_or_stray_bullets_are_told_the_contract_forms() {
+    fn trait_declarations_with_unlinked_or_stray_bullets_get_generic_findings() {
         let declaration = |doc: &str| {
             format!(
                 "trait Store {{\n    /// Loads.\n    ///\n{doc}    fn load(&self) -> Result<(), \
@@ -4362,8 +4346,8 @@ mod tests {
         assert_eq!(
             all_findings(&declaration(&forwards)),
             [
-                "8:5: a trait method declaration's contract lists errors, not forwarded calls; \
-                 replace this bullet with the errors the method returns"
+                "8:5: start the bullet with a link to the error it documents, such as \"* \
+                 [`Error::NotFound`] if ...\""
             ]
         );
         let intro_and_bullets = "    /// # Errors\n    ///\n    /// Returns an error if:\n    \
@@ -4409,7 +4393,7 @@ mod tests {
                              Result<(), E>> {\n    ready(Ok(()))\n}\n";
         assert_eq!(
             all_findings(opaque_future),
-            ["9:1: write \"* [`load`]'s errors.\" under `## Forwarded from calls`"]
+            ["9:1: this bullet names no function; write \"* [`path::to::func`]'s errors.\""]
         );
     }
 

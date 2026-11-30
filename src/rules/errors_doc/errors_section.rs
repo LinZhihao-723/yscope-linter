@@ -272,16 +272,6 @@ pub enum FormatFindingKind {
     /// A `Returned directly` bullet names several errors, such as ``[`A`] or [`B`] if ...``.
     MultipleHeads { heads: Vec<SymbolPath> },
 
-    /// A head in the old converted form, such as ``[`Error`] converted from [`X::V`]``, which is
-    /// now ``[`inner`], as [`outer`]``.
-    OldConvertedHead {
-        inner: SymbolPath,
-        outer: SymbolPath,
-    },
-
-    /// A bullet in the old `Forwards ..` wording, naming `callee` if it has a possessive reference.
-    OldForwardsBullet { callee: Option<CalleeReference> },
-
     /// A `Forwarded from calls` bullet names no function. `code_names` are the one-segment bare
     /// code spans in it, such as `` `decode` ``, which may name a callable parameter.
     UnnamedCall { code_names: Vec<String> },
@@ -571,24 +561,16 @@ impl SectionReader<'_> {
 
     /// Reads a bullet written under `Returned directly`, with `status` if it is well formed:
     ///
-    /// * A bullet in the old `Forwards ..` wording gets a format finding, and documents the
-    ///   function it names, if any.
     /// * A bullet that starts with a link or a one-segment code span followed by a possessive `'`
     ///   documents a call, as ``[`f`]'s errors.`` and `` `tx`'s errors. `` do. It is read by
     ///   [`Self::read_call_bullet`] and is misplaced.
     /// * Any other bullet that doesn't start with a link to a path gets a format finding.
-    /// * A head in an old converted form gets a format finding, and documents the inner error as
-    ///   converted into the outer one, as [`old_converted_head`] finds them.
     /// * Several heads joined by `or`, `and` or commas get a format finding, and document each
     ///   head.
     /// * Otherwise the link is the head, optionally followed by an `as` clause. What follows is
     ///   free text, which isn't read, nor are the sub-bullets.
     fn read_direct_bullet(&mut self, bullet: &Bullet, status: BulletStatus) {
         let text = bullet.text.as_str();
-        if starts_with_forwards(text) {
-            self.read_old_forwards_bullet(bullet);
-            return;
-        }
         let references = links::references(text, self.definitions);
         let is_possessive =
             path_at(&references, 0, true).is_some() && text[references[0].end..].starts_with('\'');
@@ -606,17 +588,6 @@ impl SectionReader<'_> {
             return;
         };
         let head_end = references[0].end;
-        if let Some((inner, outer)) = old_converted_head(text, &references, &head) {
-            self.push_finding(
-                FormatFindingKind::OldConvertedHead {
-                    inner: inner.clone(),
-                    outer: outer.clone(),
-                },
-                bullet.position,
-            );
-            self.push_direct(inner, Some(vec![outer]), BulletStatus::Malformed, bullet);
-            return;
-        }
         let heads = joined_paths(text, &references, false);
         if heads.len() > 1 {
             self.push_finding(
@@ -643,8 +614,6 @@ impl SectionReader<'_> {
 
     /// Reads a bullet written under `Forwarded from calls`, with `status` if it is well formed:
     ///
-    /// * A bullet in the old `Forwards ..` wording gets a format finding, and documents the
-    ///   function it names, if any.
     /// * A bullet that starts with neither a link to a path nor a one-segment code span gets a
     ///   format finding.
     /// * Several functions joined by `or`, `and` or commas get a format finding, and are each
@@ -658,10 +627,6 @@ impl SectionReader<'_> {
     ///   finding.
     fn read_call_bullet(&mut self, bullet: &Bullet, status: BulletStatus) {
         let text = bullet.text.as_str();
-        if starts_with_forwards(text) {
-            self.read_old_forwards_bullet(bullet);
-            return;
-        }
         let references = links::references(text, self.definitions);
         let Some(callee) = path_at(&references, 0, true) else {
             let code_names = references
@@ -752,37 +717,6 @@ impl SectionReader<'_> {
         );
     }
 
-    /// Reads a bullet in the old `Forwards ..` wording: it gets a format finding, and documents the
-    /// first function followed by a possessive `'`, if any.
-    fn read_old_forwards_bullet(&mut self, bullet: &Bullet) {
-        let text = bullet.text.as_str();
-        let references = links::references(text, self.definitions);
-        let callee_reference = references
-            .iter()
-            .find(|reference| text[reference.end..].starts_with('\''));
-        let callee = callee_reference.and_then(|reference| {
-            Some(CalleeReference {
-                path: SymbolPath::parse(&reference.path_text)?,
-                is_code_span: reference.kind == ReferenceKind::BareCode,
-            })
-        });
-        self.push_finding(
-            FormatFindingKind::OldForwardsBullet {
-                callee: callee.clone(),
-            },
-            bullet.position,
-        );
-        if let Some(callee) = callee {
-            self.push_call(
-                callee.path,
-                callee.is_code_span,
-                None,
-                BulletStatus::Malformed,
-                bullet,
-            );
-        }
-    }
-
     /// Records a format finding for a `Forwarded from calls` bullet that names `callee`, in a code
     /// span if `is_code_span` is set, with another wording, and the call it documents.
     fn push_malformed_call(&mut self, callee: SymbolPath, is_code_span: bool, bullet: &Bullet) {
@@ -839,16 +773,6 @@ impl SectionReader<'_> {
             .format_findings
             .push(FormatFinding { kind, position });
     }
-}
-
-/// # Returns
-///
-/// Whether `text` starts with the word `Forwards` or `Forward`.
-fn starts_with_forwards(text: &str) -> bool {
-    ["Forwards", "Forward"].into_iter().any(|word| {
-        text.strip_prefix(word)
-            .is_some_and(|rest| !rest.starts_with(|character: char| character.is_alphanumeric()))
-    })
 }
 
 /// # Returns
@@ -949,41 +873,6 @@ fn as_clause(text: &str, references: &[Reference], start: usize) -> Option<AsCla
         }
     }
     Some(clause)
-}
-
-/// Recognizes a head in the old converted form, where `head` is the path of the link that `text`
-/// starts with:
-///
-/// * ``[`outer`] converted from [`inner`]`` and ``[`outer`] wrapping [`inner`]``.
-/// * ``[`inner`] (wrapped in [`outer`])`` and ``[`inner`] (as [`outer`])``.
-///
-/// # Returns
-///
-/// The inner and the outer error, or [`None`] if the head isn't in that form.
-fn old_converted_head(
-    text: &str,
-    references: &[Reference],
-    head: &SymbolPath,
-) -> Option<(SymbolPath, SymbolPath)> {
-    let head_end = references.first()?.end;
-    let rest = &text[head_end..];
-    let (link_start, is_head_outer) = [
-        (" converted from ", true),
-        (" wrapping ", true),
-        (" (wrapped in ", false),
-        (" (as ", false),
-    ]
-    .into_iter()
-    .find_map(|(wording, is_head_outer)| {
-        rest.starts_with(wording)
-            .then_some((head_end + wording.len(), is_head_outer))
-    })?;
-    let other = path_at(references, link_start, false)?;
-    Some(if is_head_outer {
-        (other, head.clone())
-    } else {
-        (head.clone(), other)
-    })
 }
 
 #[cfg(test)]
@@ -1211,9 +1100,6 @@ mod tests {
             &[
                 "The thing fails.",
                 "[`A`] or [`B`] if c.",
-                "[`Error`] converted from [`DbError::Corrupted`] if c.",
-                "[`E::P`] wrapping [`P::X`] if c.",
-                "[`Q::X`] (wrapped in [`E::Q`]) if c.",
                 "Forwards [`f`]'s return values on failure.",
                 "[`E::G`], as [..], if c.",
             ],
@@ -1228,34 +1114,8 @@ mod tests {
                     },
                     6
                 ),
-                (
-                    FormatFindingKind::OldConvertedHead {
-                        inner: path("DbError::Corrupted"),
-                        outer: path("Error")
-                    },
-                    7
-                ),
-                (
-                    FormatFindingKind::OldConvertedHead {
-                        inner: path("P::X"),
-                        outer: path("E::P")
-                    },
-                    8
-                ),
-                (
-                    FormatFindingKind::OldConvertedHead {
-                        inner: path("Q::X"),
-                        outer: path("E::Q")
-                    },
-                    9
-                ),
-                (
-                    FormatFindingKind::OldForwardsBullet {
-                        callee: Some(link("f"))
-                    },
-                    10
-                ),
-                (FormatFindingKind::UnlinkedAsTarget, 11),
+                (FormatFindingKind::UnlinkedHead, 7),
+                (FormatFindingKind::UnlinkedAsTarget, 8),
             ]
         );
         assert_eq!(
@@ -1263,9 +1123,6 @@ mod tests {
             [
                 ("A".to_owned(), None),
                 ("B".to_owned(), None),
-                ("DbError::Corrupted".to_owned(), Some(paths(&["Error"]))),
-                ("P::X".to_owned(), Some(paths(&["E::P"]))),
-                ("Q::X".to_owned(), Some(paths(&["E::Q"]))),
                 ("E::G".to_owned(), Some(Vec::new())),
             ]
         );
@@ -1275,7 +1132,34 @@ mod tests {
                 .iter()
                 .all(|bullet| bullet.status == BulletStatus::Malformed)
         );
-        assert_eq!(call_callees(&section), [("f".to_owned(), None)]);
+        assert_eq!(section.call_bullets, []);
+    }
+
+    #[test]
+    fn wordings_after_a_head_other_than_an_as_clause_are_free_text() {
+        let section = section(&under(
+            RETURNED_DIRECTLY,
+            &[
+                "[`Error`] converted from [`DbError::Corrupted`] if c.",
+                "[`E::P`] wrapping [`P::X`] if c.",
+                "[`Q::X`] (wrapped in [`E::Q`]) if c.",
+            ],
+        ));
+        assert_eq!(section.format_findings, []);
+        assert_eq!(
+            direct_heads(&section),
+            [
+                ("Error".to_owned(), None),
+                ("E::P".to_owned(), None),
+                ("Q::X".to_owned(), None),
+            ]
+        );
+        assert!(
+            section
+                .direct_bullets
+                .iter()
+                .all(|bullet| bullet.status == BulletStatus::Placed)
+        );
     }
 
     #[test]
@@ -1364,8 +1248,8 @@ mod tests {
             finding_kinds(&section),
             [
                 (
-                    FormatFindingKind::OldForwardsBullet {
-                        callee: Some(link("f"))
+                    FormatFindingKind::UnnamedCall {
+                        code_names: Vec::new()
                     },
                     5
                 ),
@@ -1417,8 +1301,8 @@ mod tests {
             finding_kinds(&section),
             [
                 (
-                    FormatFindingKind::OldForwardsBullet {
-                        callee: Some(code_span("tx"))
+                    FormatFindingKind::UnnamedCall {
+                        code_names: vec!["tx".to_owned()]
                     },
                     5
                 ),
