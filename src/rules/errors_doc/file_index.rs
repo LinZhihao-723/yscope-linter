@@ -47,9 +47,6 @@ pub struct FileIndex<'ast> {
     /// The conversions of the file's `impl From<S> for T` items and `#[from]` variant fields.
     conversions: Vec<Conversion>,
 
-    /// The enums the file declares.
-    enum_names: HashSet<String>,
-
     /// The names of the fns of the file's inherent impls, by the last segment of the impl's self
     /// type.
     inherent_fns: HashMap<String, HashSet<String>>,
@@ -134,30 +131,6 @@ impl<'ast> FileIndex<'ast> {
             }
         }
         (!variants.is_empty()).then_some(variants)
-    }
-
-    /// # Returns
-    ///
-    /// The variants that some `From` conversion into the type named `target` produces, or [`None`]
-    /// if the file doesn't declare `target` as an enum or a conversion into it has variants the
-    /// index can't name.
-    pub fn conversion_variants_into(&self, target: &str) -> Option<Vec<SymbolPath>> {
-        if !self.enum_names.contains(target) {
-            return None;
-        }
-        let mut variants: Vec<SymbolPath> = Vec::new();
-        for conversion in self
-            .conversions
-            .iter()
-            .filter(|conversion| conversion.target == target)
-        {
-            for variant in conversion.variants.as_ref()? {
-                if !variants.contains(variant) {
-                    variants.push(variant.clone());
-                }
-            }
-        }
-        Some(variants)
     }
 
     /// Records the conversion of an `impl From<S> for T` item, unless `S` is a type parameter of
@@ -252,7 +225,6 @@ impl<'ast> FileIndex<'ast> {
                 variants: Some(vec![variant_path]),
             });
         }
-        self.enum_names.insert(target);
     }
 
     /// Records a fn body under its name, owned by the innermost impl or trait.
@@ -680,12 +652,6 @@ mod tests {
             Some(vec!["InternalError::Creation".to_owned()])
         );
         assert_eq!(converted("fmt::Error", "InternalError"), None);
-        assert_eq!(file_index.conversion_variants_into("DecodeError"), None);
-        assert_eq!(
-            file_index.conversion_variants_into("InternalError"),
-            Some(vec![path("InternalError::Creation")])
-        );
-        assert_eq!(file_index.conversion_variants_into("Undeclared"), None);
     }
 
     #[test]

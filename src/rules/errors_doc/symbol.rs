@@ -105,7 +105,8 @@ impl SymbolScope {
     ///
     /// # Returns
     ///
-    /// The keys of the facts and of the documented paths that were paired.
+    /// The keys of the documented paths that were paired, and the pairs of keys of the facts and
+    /// the documented paths that were paired with each other.
     pub fn pair<FactKeyType: Copy + Eq + Hash, DocKeyType: Copy + Eq + Hash>(
         &self,
         facts: &[KeyedPath<'_, FactKeyType>],
@@ -114,11 +115,13 @@ impl SymbolScope {
     ) -> Pairing<FactKeyType, DocKeyType> {
         let mut paired_facts = HashSet::new();
         let mut paired_docs = HashSet::new();
+        let mut pairs = HashSet::new();
         for (fact_index, fact) in facts.iter().enumerate() {
             for (doc_index, doc) in documented.iter().enumerate() {
                 if self.matches_exactly(fact.path, doc.path) {
                     paired_facts.insert(fact_index);
                     paired_docs.insert(doc_index);
+                    pairs.insert((fact.key, doc.key));
                 }
             }
         }
@@ -138,18 +141,16 @@ impl SymbolScope {
                 {
                     paired_facts.insert(fact_index);
                     paired_docs.insert(*doc_index);
+                    pairs.insert((fact.key, documented[*doc_index].key));
                 }
             }
         }
         Pairing {
-            paired_facts: paired_facts
-                .into_iter()
-                .map(|index| facts[index].key)
-                .collect(),
             paired_docs: paired_docs
                 .into_iter()
                 .map(|index| documented[index].key)
                 .collect(),
+            pairs,
         }
     }
 }
@@ -220,11 +221,11 @@ pub struct KeyedPath<'path, KeyType> {
 /// * `DocKeyType` - The type of the documented paths' keys.
 #[derive(Debug, Clone)]
 pub struct Pairing<FactKeyType, DocKeyType> {
-    /// The keys of the facts paired with a documented path.
-    pub paired_facts: HashSet<FactKeyType>,
-
     /// The keys of the documented paths paired with a fact.
     pub paired_docs: HashSet<DocKeyType>,
+
+    /// The keys of each fact and documented path that were paired with each other.
+    pub pairs: HashSet<(FactKeyType, DocKeyType)>,
 }
 
 #[cfg(test)]
@@ -299,9 +300,10 @@ mod tests {
             &keyed_by_index(&doc_paths),
             qualifier_links,
         );
-        let mut paired_facts: Vec<usize> = pairing.paired_facts.into_iter().collect();
+        let mut paired_facts: Vec<usize> = pairing.pairs.iter().map(|(fact, _)| *fact).collect();
         let mut paired_docs: Vec<usize> = pairing.paired_docs.into_iter().collect();
         paired_facts.sort_unstable();
+        paired_facts.dedup();
         paired_docs.sort_unstable();
         (paired_facts, paired_docs)
     }

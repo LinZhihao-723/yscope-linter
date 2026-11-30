@@ -28,6 +28,10 @@ pub struct FnItem<'ast> {
     /// has none.
     pub block: Option<&'ast syn::Block>,
 
+    /// Whether the fn is a trait method declaration without a default body, whose `# Errors`
+    /// section is a contract.
+    pub is_declaration: bool,
+
     /// The names of the fn's parameters that are plain identifiers.
     pub param_names: Vec<String>,
 
@@ -46,9 +50,11 @@ pub struct FnItem<'ast> {
     /// parameter of the impl.
     pub trait_impl_self_type: Option<String>,
 
-    /// The second generic argument of the returned `Result`, such as `CacheError` in
-    /// `Result<Vec<Publication>, CacheError>`, or `anyhow::Error` for `anyhow::Result`.
+    /// The error type of the returned `Result`, as [`own_error_type`] finds it.
     pub own_error_type: Option<SymbolPath>,
+
+    /// Whether the fn is an `anyhow` fn: its own error type is `anyhow::Error`.
+    pub is_anyhow: bool,
 
     /// The lines from the fn's first attribute or doc line to its closing brace.
     pub anchor: LineSpan,
@@ -72,6 +78,7 @@ pub struct FnItem<'ast> {
 pub fn collect(syntax_tree: &syn::File, skip_tests: bool) -> Vec<FnItem<'_>> {
     let mut item_walker = ItemWalker {
         skip_tests,
+        imports_anyhow_result: imports_anyhow_result(&syntax_tree.items),
         context_stack: Vec::new(),
         fn_items: Vec::new(),
     };
@@ -95,6 +102,10 @@ struct ItemContext {
 /// * `'ast` - The lifetime of the syntax tree being walked.
 struct ItemWalker<'ast> {
     skip_tests: bool,
+
+    /// Whether the file imports `anyhow::Result` with a `use` item, without renaming it.
+    imports_anyhow_result: bool,
+
     context_stack: Vec<ItemContext>,
     fn_items: Vec<FnItem<'ast>>,
 }
@@ -176,16 +187,20 @@ impl<'ast> ItemWalker<'ast> {
             .map(|(name, _)| name.clone())
             .collect();
         let param_names = typed_params.into_iter().map(|(name, _)| name).collect();
+        let own_error_type = own_error_type(result_path, self.imports_anyhow_result);
+        let is_anyhow = own_error_type.as_ref() == Some(&SymbolPath::anyhow_error());
         self.fn_items.push(FnItem {
             name: sig.ident.to_string(),
             attrs,
             block: scanned_block,
+            is_declaration: block.is_none(),
             param_names,
             callable_params,
             scope: SymbolScope::new(context.self_names, generic_params),
             is_associated: context.is_associated,
             trait_impl_self_type: context.trait_impl_self_type,
-            own_error_type: own_error_type(result_path),
+            own_error_type,
+            is_anyhow,
             anchor: LineSpan::new(first_line, last_line).expect("a fn ends after it starts"),
             header: LineSpan::new(first_line, fn_line).expect("a fn's attributes precede it"),
         });
@@ -442,8 +457,9 @@ fn async_tail_block(block: &syn::Block) -> Option<&syn::Block> {
 /// # Returns
 ///
 /// The error type a `Result` path names: its second generic argument, or `anyhow::Error` for a
-/// one-argument `anyhow::Result`.
-fn own_error_type(result_path: &syn::Path) -> Option<SymbolPath> {
+/// one-argument `anyhow::Result`, or for a one-argument `Result` if `imports_anyhow_result` is set.
+/// A type alias, such as `type Result<T> = anyhow::Result<T>`, isn't resolved.
+fn own_error_type(result_path: &syn::Path, imports_anyhow_result: bool) -> Option<SymbolPath> {
     let last_segment = result_path.segments.last()?;
     let syn::PathArguments::AngleBracketed(arguments) = &last_segment.arguments else {
         return None;
@@ -455,11 +471,52 @@ fn own_error_type(result_path: &syn::Path) -> Option<SymbolPath> {
     match type_arguments.nth(1).map(peel_type_parens) {
         Some(syn::Type::Path(type_path)) => SymbolPath::from_syn_path(&type_path.path),
         Some(_) => None,
-        None => result_path
-            .segments
-            .first()
-            .is_some_and(|segment| segment.ident == "anyhow")
-            .then(SymbolPath::anyhow_error),
+        None => {
+            let is_anyhow_result = match result_path.segments.len() {
+                1 => imports_anyhow_result && last_segment.ident == "Result",
+                _ => result_path
+                    .segments
+                    .first()
+                    .is_some_and(|segment| segment.ident == "anyhow"),
+            };
+            is_anyhow_result.then(SymbolPath::anyhow_error)
+        }
+    }
+}
+
+/// # Returns
+///
+/// Whether a `use` item among `items`, at any depth of inline modules, imports `anyhow::Result`
+/// under its own name, such as `use anyhow::Result;` or `use anyhow::{Context, Result};`.
+fn imports_anyhow_result(items: &[syn::Item]) -> bool {
+    items.iter().any(|item| match item {
+        syn::Item::Use(item_use) => use_tree_imports_anyhow_result(&item_use.tree, &[]),
+        syn::Item::Mod(item_mod) => item_mod
+            .content
+            .as_ref()
+            .is_some_and(|(_, items)| imports_anyhow_result(items)),
+        _ => false,
+    })
+}
+
+/// # Returns
+///
+/// Whether `tree`, under the path `prefix`, imports `anyhow::Result` under its own name.
+fn use_tree_imports_anyhow_result(tree: &syn::UseTree, prefix: &[String]) -> bool {
+    match tree {
+        syn::UseTree::Path(use_path) => {
+            let mut prefix = prefix.to_vec();
+            prefix.push(use_path.ident.to_string());
+            use_tree_imports_anyhow_result(&use_path.tree, &prefix)
+        }
+        syn::UseTree::Name(use_name) => {
+            use_name.ident == "Result" && matches!(prefix, [anyhow] if anyhow == "anyhow")
+        }
+        syn::UseTree::Group(use_group) => use_group
+            .items
+            .iter()
+            .any(|item| use_tree_imports_anyhow_result(item, prefix)),
+        syn::UseTree::Rename(_) | syn::UseTree::Glob(_) => false,
     }
 }
 
@@ -571,6 +628,88 @@ mod tests {
             .collect();
         assert_eq!(blocks, [("future".to_owned(), 1), ("opaque".to_owned(), 0)]);
         assert_eq!(fn_items[0].own_error_type, SymbolPath::parse("E"));
+    }
+
+    #[test]
+    fn anyhow_fns_are_detected() {
+        let anyhow_fns = |source_text: &str| -> Vec<(String, bool)> {
+            let syntax_tree = syn::parse_file(source_text).expect("valid file");
+            collect(&syntax_tree, false)
+                .into_iter()
+                .map(|fn_item| (fn_item.name, fn_item.is_anyhow))
+                .collect()
+        };
+        assert_eq!(
+            anyhow_fns(
+                "fn a() -> anyhow::Result<()> { Ok(()) }
+fn b() -> Result<(), anyhow::Error> { Ok(()) }
+fn c() -> Result<()> { Ok(()) }
+fn d() -> Result<(), Error> { Ok(()) }"
+            ),
+            [
+                ("a".to_owned(), true),
+                ("b".to_owned(), true),
+                ("c".to_owned(), false),
+                ("d".to_owned(), false)
+            ]
+        );
+        for import in [
+            "use anyhow::Result;",
+            "use anyhow::{Context, Result};",
+            "use ::anyhow::{self, Result};",
+            "mod inner { use anyhow::Result; }",
+        ] {
+            let source_text = format!("{import}\nfn c() -> Result<()> {{ Ok(()) }}");
+            assert_eq!(
+                anyhow_fns(&source_text),
+                [("c".to_owned(), true)],
+                "`{import}`"
+            );
+        }
+        for not_an_import in [
+            "use anyhow::Result as R;",
+            "use other::Result;",
+            "type Result<T> = anyhow::Result<T>;",
+            "use anyhow::*;",
+        ] {
+            let source_text = format!("{not_an_import}\nfn e() -> Result<()> {{ Ok(()) }}");
+            assert_eq!(
+                anyhow_fns(&source_text),
+                [("e".to_owned(), false)],
+                "`{not_an_import}`"
+            );
+        }
+        let syntax_tree =
+            syn::parse_file("use anyhow::Result;\nfn f() -> Result<(), E> { Ok(()) }")
+                .expect("valid file");
+        let fn_items = collect(&syntax_tree, false);
+        assert_eq!(fn_items[0].own_error_type, SymbolPath::parse("E"));
+    }
+
+    #[test]
+    fn declarations_are_trait_fns_without_a_default_body() {
+        let source_text = "trait T { fn required(&self) -> Result<(), E>; fn provided(&self) -> \
+                           Result<(), E> { Ok(()) } }\nfn opaque() -> impl Future<Output = \
+                           Result<(), E>> { ready(Ok(())) }";
+        let syntax_tree = syn::parse_file(source_text).expect("valid file");
+        let declarations: Vec<(String, bool, bool)> = collect(&syntax_tree, false)
+            .into_iter()
+            .map(|fn_item| {
+                (
+                    fn_item.name,
+                    fn_item.is_declaration,
+                    fn_item.block.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            declarations,
+            [
+                ("required".to_owned(), true, false),
+                ("provided".to_owned(), false, true),
+                ("opaque".to_owned(), false, false)
+            ]
+        );
     }
 
     #[test]

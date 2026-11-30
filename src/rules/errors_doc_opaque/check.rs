@@ -173,7 +173,7 @@ mod tests {
     fn subject(bullets: &[&str], body: &str) -> String {
         let mut doc = "/// Does things.\n///\n/// # Errors\n///\n".to_owned();
         if !bullets.is_empty() {
-            doc.push_str("/// Returns an error if:\n///\n");
+            doc.push_str("/// ## Forwarded from calls\n///\n");
         }
         for bullet in bullets {
             doc.push_str("/// * ");
@@ -197,10 +197,7 @@ mod tests {
             "        Ok(doc.message)\n",
             "    }))\n",
         );
-        let source_text = subject(
-            &["Forwards [`Store::open`]'s return values on failure."],
-            ISSUE_EXAMPLE_BODY,
-        );
+        let source_text = subject(&["[`Store::open`]'s errors."], ISSUE_EXAMPLE_BODY);
         assert_eq!(
             checked(&source_text),
             [
@@ -258,7 +255,7 @@ mod tests {
             "    let r: Result<(), Error> = load();\n    r?;\n    Ok(())\n",
             "    let r = load();\n    let s = r;\n    s\n",
         ] {
-            let source_text = subject(&["Forwards [`load`]'s return values on failure."], body);
+            let source_text = subject(&["[`load`]'s errors."], body);
             assert_eq!(positions(&source_text), Vec::<String>::new(), "`{body}`");
         }
     }
@@ -310,7 +307,7 @@ mod tests {
             "        }\n",
             "    })\n",
         );
-        let bullets = ["Forwards [`Store::open`]'s return values on failure."];
+        let bullets = ["[`Store::open`]'s errors."];
         assert_eq!(
             checked(&subject(&bullets, body)),
             [
@@ -346,23 +343,39 @@ mod tests {
             "/// Does things.\nfn subject(r: R) -> Result<(), Error> {\n    r?;\n    Ok(())\n}\n";
         assert_eq!(checked(no_errors_section), Vec::<String>::new());
         let trait_fn = "trait T {\n    /// Does things.\n    ///\n    /// # Errors\n    ///\n    \
-                        /// Returns an error if:\n    ///\n    /// * [`Error::A`] if a.\n    fn \
+                        /// ## Returned directly\n    ///\n    /// * [`Error::A`] if a.\n    fn \
                         subject(&self) -> Result<(), Error>;\n}\n";
         assert_eq!(checked(trait_fn), Vec::<String>::new());
-        let ready_future = "/// Does things.\n///\n/// # Errors\n///\n/// Returns an error \
-                            if:\n///\n/// * [`Error::A`] if a.\nfn subject(r: R) -> impl \
+        let ready_future = "/// Does things.\n///\n/// # Errors\n///\n/// ## Returned \
+                            directly\n///\n/// * [`Error::A`] if a.\nfn subject(r: R) -> impl \
                             Future<Output = Result<(), Error>> {\n    std::future::ready(r?)\n}\n";
         assert_eq!(checked(ready_future), Vec::<String>::new());
     }
 
     #[test]
+    fn old_format_and_prose_only_sections_still_gate_opaque_sites() {
+        for doc in [
+            "/// Returns an error if:\n///\n/// * Forwards [`Store::open`]'s return values on \
+             failure.\n",
+            "/// Fails when the store does.\n",
+        ] {
+            let source_text = format!(
+                "/// Does things.\n///\n/// # Errors\n///\n{doc}fn subject(store: &Store) -> \
+                 Result<(), Error> {{\n    let pending = store.pending;\n    pending?;\n    \
+                 Ok(())\n}}\n"
+            );
+            assert_eq!(positions(&source_text).len(), 1, "`{doc}`");
+        }
+    }
+
+    #[test]
     fn test_fns_are_skipped_only_when_tests_are_skipped() {
         let source_text = concat!(
-            "/// Checks.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n",
+            "/// Checks.\n///\n/// # Errors\n///\n/// ## Returned directly\n///\n",
             "/// * [`E::A`] if a.\n#[test]\nfn checks() -> Result<(), E> {\n",
             "    value?;\n    Ok(())\n}\n",
             "#[cfg(test)]\nmod tests {\n    /// Checks.\n    ///\n    /// # Errors\n    ///\n",
-            "    /// Returns an error if:\n    ///\n    /// * [`E::A`] if a.\n",
+            "    /// ## Returned directly\n    ///\n    /// * [`E::A`] if a.\n",
             "    fn helper() -> Result<(), E> {\n        value?;\n        Ok(())\n    }\n}\n",
         );
         assert_eq!(positions_with(source_text, false), ["10:10", "23:14"]);

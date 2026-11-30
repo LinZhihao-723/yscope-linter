@@ -20,9 +20,9 @@ const OPAQUE_SITES: &str = concat!(
     "///\n",
     "/// # Errors\n",
     "///\n",
-    "/// Returns an error if:\n",
+    "/// ## Forwarded from calls\n",
     "///\n",
-    "/// * Forwards [`Store::open`]'s return values on failure.\n",
+    "/// * [`Store::open`]'s errors.\n",
     "fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {\n",
     "    let cursor = store.open()?;\n",
     "    let pending = store.pending;\n",
@@ -192,7 +192,7 @@ fn test_fns_are_checked_unless_tests_are_skipped() {
     let directory = test_directory("test_fns_are_checked_unless_tests_are_skipped");
     write_file(&directory, "a.rs", TEST_FN_WITH_A_STALE_FORWARD);
     let expected_lines = [
-        "a.rs:7:1: DOC002 errors-doc: \"Forwards [`load`]\" names a function whose errors \
+        "a.rs:7:1: DOC002 errors-doc: \"[`load`]'s errors\" names a function whose errors \
          `checks` never forwards",
     ];
     let output = run(&directory, &["a.rs"], "");
@@ -201,6 +201,57 @@ fn test_fns_are_checked_unless_tests_are_skipped() {
     let output = run(&directory, &["--skip-tests", "a.rs"], "");
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout_lines(&output), Vec::<String>::new());
+}
+
+#[test]
+fn old_format_section_reports_one_migration_finding() {
+    let directory = test_directory("old_format_section_reports_one_migration_finding");
+    write_file(
+        &directory,
+        "a.rs",
+        concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// Returns an error if:\n",
+            "///\n",
+            "/// * [`Error::Missing`] if the file is missing.\n",
+            "/// * Forwards [`open`]'s return values on failure.\n",
+            "fn load() -> Result<(), Error> {\n",
+            "    open()?;\n",
+            "    read()?;\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Saves.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`open`]'s errors.\n",
+            "fn save() -> Result<(), Error> {\n",
+            "    open()?;\n",
+            "    write()?;\n",
+            "    Ok(())\n",
+            "}\n",
+        ),
+    );
+    let output = run(&directory, &["--rule", "errors-doc", "a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:5:1: DOC002 errors-doc: this `# Errors` section uses the old format; replace \
+             \"Returns an error if:\" with a `## Returned directly` subsection (\"* [`E::V`] if \
+             ...\" for each error the fn builds) and a `## Forwarded from calls` subsection (\"* \
+             [`f`]'s errors.\" for each forwarded call, with \", as [`E::V`]\" when it is mapped \
+             explicitly)",
+            "a.rs:24:12: DOC002 errors-doc: `save` forwards errors from `write`, but `Forwarded \
+             from calls` has no bullet for it; add \"* [`write`]'s errors.\"",
+        ]
+    );
 }
 
 #[test]
@@ -471,29 +522,27 @@ fn diff_with_non_utf8_content_lines_selects_its_changed_lines() {
 }
 
 #[test]
-fn diff_that_deletes_a_forwards_bullet_reports_the_missing_forward() {
-    let directory =
-        test_directory("diff_that_deletes_a_forwards_bullet_reports_the_missing_forward");
+fn diff_that_deletes_a_call_bullet_reports_the_missing_call() {
+    let directory = test_directory("diff_that_deletes_a_call_bullet_reports_the_missing_call");
     write_file(
         &directory,
         "src/lib.rs",
-        "/// Loads.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n/// * Forwards \
-         [`open`]'s return values on failure.\npub fn load() -> Result<(), E> {\n    open()?;\n    \
-         read()?;\n    Ok(())\n}\n",
+        "/// Loads.\n///\n/// # Errors\n///\n/// ## Forwarded from calls\n///\n/// * [`open`]'s \
+         errors.\npub fn load() -> Result<(), E> {\n    open()?;\n    read()?;\n    Ok(())\n}\n",
     );
     let diff_text = "\
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -8 +7,0 @@
--/// * Forwards [`read`]'s return values on failure.
+-/// * [`read`]'s errors.
 ";
     let output = run(&directory, &["--diff", "-"], diff_text);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stdout_lines(&output),
         [
-            "src/lib.rs:10:11: DOC002 errors-doc: `load` forwards errors from `read`, but `# \
-             Errors` does not list it; add \"* Forwards [`read`]'s return values on failure.\""
+            "src/lib.rs:10:11: DOC002 errors-doc: `load` forwards errors from `read`, but \
+             `Forwarded from calls` has no bullet for it; add \"* [`read`]'s errors.\""
         ]
     );
 }
@@ -839,9 +888,9 @@ fn width_flag_decides_where_a_suppression_reason_ends() {
             "///\n",
             "/// # Errors\n",
             "///\n",
-            "/// Returns an error if:\n",
+            "/// ## Forwarded from calls\n",
             "///\n",
-            "/// * Forwards [`Store::insert`]'s return values on failure.\n",
+            "/// * [`Store::insert`]'s errors.\n",
             "fn run(&self, job: Job) -> Result<(), Error> {\n",
             "    self.store.insert(&job)?;\n",
             "    // yscope-linter: allow(errors-doc): the audit log documents its own errors, and \
@@ -865,8 +914,8 @@ fn width_flag_decides_where_a_suppression_reason_ends() {
         [
             "a.rs:10:5: LNT003 unused-suppression: this suppression of errors-doc covers no \
              finding on line 11; remove it",
-            "a.rs:14:15: DOC002 errors-doc: `run` forwards errors from `record`, but `# Errors` \
-             does not list it; add \"* Forwards [`record`]'s return values on failure.\""
+            "a.rs:14:15: DOC002 errors-doc: `run` forwards errors from `record`, but `Forwarded \
+             from calls` has no bullet for it; add \"* [`record`]'s errors.\""
         ]
     );
 }
@@ -956,12 +1005,12 @@ fn errors_doc_opaque_confirmations_are_independent_of_errors_doc() {
     assert_eq!(
         stdout_lines(&run(&directory, &["a.rs"], "")),
         [
-            "a.rs:7:1: DOC002 errors-doc: \"Forwards [`Store::open`]\" names a function whose \
+            "a.rs:7:1: DOC002 errors-doc: \"[`Store::open`]'s errors\" names a function whose \
              errors `messages` never forwards",
             "a.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc-opaque covers no \
              finding on line 10; remove it",
-            "a.rs:10:30: DOC002 errors-doc: `messages` forwards errors from `load`, but `# \
-             Errors` does not list it; add \"* Forwards [`load`]'s return values on failure.\"",
+            "a.rs:10:30: DOC002 errors-doc: `messages` forwards errors from `load`, but \
+             `Forwarded from calls` has no bullet for it; add \"* [`load`]'s errors.\"",
         ]
     );
 }
@@ -1081,9 +1130,9 @@ fn errors_doc_opaque_rejects_broad_suppressions() {
             "///\n",
             "/// # Errors\n",
             "///\n",
-            "/// Returns an error if:\n",
+            "/// ## Forwarded from calls\n",
             "///\n",
-            "/// * Forwards [`gone`]'s return values on failure.\n",
+            "/// * [`gone`]'s errors.\n",
             "fn load() -> Result<(), Error> { // yscope-linter: allow(DOC): the doc is generated\n",
             "    Ok(())\n",
             "}\n",
@@ -1157,7 +1206,7 @@ fn errors_doc_opaque_selection_and_test_skipping() {
         "///\n",
         "/// # Errors\n",
         "///\n",
-        "/// Returns an error if:\n",
+        "/// ## Returned directly\n",
         "///\n",
         "/// * [`E`] if the value is an error.\n",
         "#[test]\n",

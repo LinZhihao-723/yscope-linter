@@ -1,5 +1,5 @@
-//! Selecting a `# Title` section of a docstring and grouping its lines into prose paragraphs,
-//! top-level bullets and sub-bullets.
+//! Selecting a `# Title` section of a docstring, splitting it into subsections, and grouping its
+//! lines into prose paragraphs, top-level bullets and sub-bullets.
 
 use std::ops::Range;
 
@@ -14,6 +14,9 @@ use crate::markdown::FenceTracker;
 pub struct DocSection {
     /// The position of the section's header.
     pub header: Position,
+
+    /// The level of the section's header, such as 1 for `# Errors`.
+    pub level: usize,
 
     /// The indices of the doc lines after the header, through the line before the next header of
     /// the same or a smaller level.
@@ -48,6 +51,111 @@ impl DocSection {
         builder.group(doc_lines, self.body.clone());
         builder.content
     }
+
+    /// Splits the section into its subsections, and groups the content of each part as
+    /// [`Self::content`] does:
+    ///
+    /// * A subsection starts at a header one level below the section's, or at a deeper header whose
+    ///   title `is_subsection_title` accepts. It runs to the next subsection's header or to the
+    ///   section's end. Other deeper headers stay in the part they are in, as prose.
+    /// * The lines before the first subsection are the preamble.
+    /// * The headers right after the section whose titles `is_subsection_title` accepts, such as a
+    ///   subsection written at the section's own level, start subsections too. Each runs to the
+    ///   next header of its own or a smaller level, or to the next accepted header.
+    ///
+    /// # Returns
+    ///
+    /// The split section, where `doc_lines` are the doc lines the section was found in and
+    /// `definitions` are their link reference definitions.
+    pub fn split(
+        &self,
+        doc_lines: &[DocLine],
+        definitions: &LinkDefinitions,
+        is_subsection_title: impl Fn(&str) -> bool,
+    ) -> SplitSection {
+        let headers = headers(doc_lines);
+        let starts: Vec<&Header<'_>> = headers
+            .iter()
+            .filter(|header| self.body.contains(&header.line_index))
+            .filter(|header| {
+                header.level == self.level + 1
+                    || (header.level > self.level + 1 && is_subsection_title(header.title))
+            })
+            .collect();
+        let group = |line_range: Range<usize>| {
+            let mut builder = ContentBuilder {
+                definitions,
+                content: SectionContent::default(),
+            };
+            builder.group(doc_lines, line_range);
+            builder.content
+        };
+        let preamble_end = starts
+            .first()
+            .map_or(self.body.end, |header| header.line_index);
+        let mut subsections: Vec<Subsection> = starts
+            .iter()
+            .enumerate()
+            .map(|(index, header)| {
+                let end = starts
+                    .get(index + 1)
+                    .map_or(self.body.end, |next| next.line_index);
+                Subsection {
+                    title: header.title.to_owned(),
+                    level: header.level,
+                    header: doc_lines[header.line_index].position,
+                    content: group(header.line_index + 1..end),
+                }
+            })
+            .collect();
+        let mut cursor = self.body.end;
+        while let Some(header_index) = headers
+            .iter()
+            .position(|header| header.line_index == cursor)
+            && is_subsection_title(headers[header_index].title)
+        {
+            let header = &headers[header_index];
+            let end = headers[header_index + 1..]
+                .iter()
+                .find(|next| next.level <= header.level || is_subsection_title(next.title))
+                .map_or(doc_lines.len(), |next| next.line_index);
+            subsections.push(Subsection {
+                title: header.title.to_owned(),
+                level: header.level,
+                header: doc_lines[header.line_index].position,
+                content: group(header.line_index + 1..end),
+            });
+            cursor = end;
+        }
+        SplitSection {
+            preamble: group(self.body.start..preamble_end),
+            subsections,
+        }
+    }
+}
+
+/// A section's content, split into its preamble and its subsections.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SplitSection {
+    /// The content before the first subsection.
+    pub preamble: SectionContent,
+
+    pub subsections: Vec<Subsection>,
+}
+
+/// A subsection of a section, as [`DocSection::split`] finds it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Subsection {
+    /// The title of the subsection's header.
+    pub title: String,
+
+    /// The level of the subsection's header.
+    pub level: usize,
+
+    /// The position of the subsection's header.
+    pub header: Position,
+
+    pub content: SectionContent,
 }
 
 /// The lines of a section's body, grouped into prose paragraphs, top-level bullets and sub-bullets.
@@ -147,6 +255,7 @@ pub fn find(doc_lines: &[DocLine], title: &str) -> Option<DocSection> {
         .collect();
     Some(DocSection {
         header: doc_lines[start_index].position,
+        level,
         body: start_index + 1..end_index,
         duplicate_headers,
     })
@@ -472,6 +581,83 @@ mod tests {
                 ("`a` - The first.", 0, false, 0),
                 ("`b` - The second.", 0, true, 2)
             ]
+        );
+    }
+
+    /// # Returns
+    ///
+    /// The parts of the section of `text` titled `title`, split with the subsection titles
+    /// `subsection_titles` accepted at any level: the preamble's prose, then one line per
+    /// subsection with its title, header line, level, number of top-level bullets and prose.
+    fn split_of(text: &str, title: &str, subsection_titles: &[&str]) -> Vec<String> {
+        let doc_lines = doc_lines(text);
+        let texts: Vec<&str> = doc_lines.iter().map(|line| line.text.as_str()).collect();
+        let definitions = LinkDefinitions::collect(&texts);
+        let split =
+            find(&doc_lines, title)
+                .expect("a section")
+                .split(&doc_lines, &definitions, |title| {
+                    subsection_titles.contains(&title)
+                });
+        let mut parts = vec![format!("preamble {:?}", split.preamble.prose)];
+        parts.extend(split.subsections.into_iter().map(|subsection| {
+            format!(
+                "{} at {}, level {}, {} bullets, {:?}",
+                subsection.title,
+                subsection.header.line,
+                subsection.level,
+                subsection.content.bullets.len(),
+                subsection.content.prose
+            )
+        }));
+        parts
+    }
+
+    #[test]
+    fn split_groups_subsections_one_level_below_the_section() {
+        let text = "# Errors\n\nIntro.\n\n## Returned directly\n\n* [`A`] if a.\n\n### \
+                    Note\n\nText.\n\n## Forwarded from calls\n\n* [`f`]'s errors.\n\n```\n## \
+                    Fake\n```\n\n# Panics\n\nNever.";
+        assert_eq!(
+            split_of(text, "Errors", &[]),
+            [
+                "preamble [\"Intro.\"]",
+                "Returned directly at 5, level 2, 1 bullets, [\"### Note\", \"Text.\"]",
+                "Forwarded from calls at 13, level 2, 1 bullets, []",
+            ]
+        );
+        assert_eq!(
+            split_of(
+                "## Errors\n\n### Returned directly\n\n* [`A`] if a.",
+                "Errors",
+                &[]
+            ),
+            [
+                "preamble []",
+                "Returned directly at 3, level 3, 1 bullets, []"
+            ]
+        );
+    }
+
+    #[test]
+    fn split_starts_subsections_at_accepted_titles_at_other_levels() {
+        let text = "# Errors\n\n### Returned directly\n\n* [`A`] if a.\n\n# Forwarded from \
+                    calls\n\n* [`f`]'s errors.\n\n## Detail\n\nText.\n\n# Panics\n\nNever.";
+        assert_eq!(
+            split_of(
+                text,
+                "Errors",
+                &["Returned directly", "Forwarded from calls"]
+            ),
+            [
+                "preamble []",
+                "Returned directly at 3, level 3, 1 bullets, []",
+                "Forwarded from calls at 7, level 1, 1 bullets, [\"## Detail\", \"Text.\"]",
+            ]
+        );
+        assert_eq!(
+            split_of(text, "Errors", &[]),
+            ["preamble [\"### Returned directly\"]"]
         );
     }
 
