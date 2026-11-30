@@ -81,8 +81,8 @@ its name or code.
 > * An `# Errors:` header with a colon is reported, and every `errors-doc` message is reworded, so
 >   a parser of the messages needs updating.
 >
-> Phase C of [#23](https://github.com/y-scope/yscope-linter/issues/23) follows: closures passed to
-> calls, spawned tasks and pass-through helpers.
+> Phase B of [#23](https://github.com/y-scope/yscope-linter/issues/23), in the note below, and
+> phase C follow.
 
 > [!IMPORTANT]
 > Phase B of [#23](https://github.com/y-scope/yscope-linter/issues/23) checks
@@ -100,19 +100,24 @@ its name or code.
 >   * a `## Returned directly` bullet is stale beside a mapper, a helper or a conversion that the
 >     rule can't resolve, such as `send().map_err(to_status)?`, whose errors go in the `as` clause
 >     of the call's bullet, which is still required;
->   * a head that names an error type, such as ``[`tokio::task::JoinError`]`` beside
->     `handle.await??`, is stale;
+>   * a head that names an error type other than the fn's own, such as
+>     ``[`tokio::task::JoinError`]`` beside `handle.await??`, is stale; a qualified head whose last
+>     segment is the own type's name, such as ``[`sqlx::Error`]`` in a `Result<T, Error>` fn, is
+>     still taken as the own type;
 >   * a `## Forwarded from calls` bullet for a function that the body only mentions, or that
 >     another fn of the file calls, such as the task fn of a handle the fn receives, or the future
->     of a `select!` arm or of `tokio::join!(..)`, or a call inside a macro whose arguments the
->     rule can't parse, such as the `load` of `sqlx::query!(.. load()?)`, is stale.
+>     of a `select!` arm or of `tokio::join!(..)`, or whose future the fn spawns, such as the
+>     `upload` of `tokio::spawn(upload(job))`, or a call inside a macro whose arguments the rule
+>     can't parse, such as the `load` of `sqlx::query!(.. load()?)`, is stale.
 >
 >   Beside an opaque site at the fn's own depth, these findings say that the bullet may move under
 >   `## Forwarded from values`.
 > * A `# Errors` section without subsections, or an empty one, is told to add
->   `## Forwarded from values` only when the fn has an opaque site at its own depth, so `Ok` passed
->   as a callable, as in `o.map_or_else(|| Ok(0), Ok)`, no longer makes a fn fail, and an opaque
->   site in an async block that the fn awaits directly now does.
+>   `## Forwarded from values` only when the fn has an opaque site at its own depth, not for any `?`
+>   of its body. So a `?` in a nested scope, such as a `try_stream!` body, a `?` token of a macro
+>   that isn't a postfix `?`, such as the `?Sized` of `m! { impl ?Sized for X {} }`, and `Ok` passed
+>   as a callable, as in `o.map_or_else(|| Ok(0), Ok)`, no longer make a fn fail, and an opaque site
+>   in an async block that the fn awaits directly now does.
 > * `DOC005` and `errors-doc` have new messages, so a parser of the messages needs updating.
 >
 > To migrate: add `## Forwarded from values` after the other subsections of each fn with a
@@ -124,7 +129,9 @@ its name or code.
 > error and the task's errors of a traceable spawned task, which may move them back under
 > `## Returned directly` and `## Forwarded from calls`, and will check the closures passed to calls,
 > whose sites stay nested until then, as do those of `let` closures until
-> [#22](https://github.com/y-scope/yscope-linter/issues/22).
+> [#22](https://github.com/y-scope/yscope-linter/issues/22). The bindings of `select!` arms and the
+> outputs of `tokio::join!(..)` stay opaque after phase C; attributing them to their futures is a
+> later change, which may move their bullets back under `## Forwarded from calls`.
 
 > [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources

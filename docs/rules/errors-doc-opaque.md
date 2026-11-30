@@ -294,16 +294,18 @@ rule.
 These findings can't be suppressed: they are on the docstring, in the fn's header, where an `allow`
 of this rule is rejected, as is every broader form. Fix the section, or the confirmations.
 
-Confirming `pending?` in the first example above without documenting its errors:
+Confirming only `pending?` in the first example above, without documenting its errors, reports the
+missing subsection, beside the finding of the unconfirmed `res?`:
 
 ```console
 $ yscope-linter example.rs
 example.rs:3:1: DOC005 errors-doc-opaque: `messages` forwards errors from values at 1 confirmed opaque site on line 11, but `# Errors` has no `## Forwarded from values` subsection; add it as the last subsection, and describe those errors in it
+example.rs:13:22: DOC005 errors-doc-opaque: `res?` forwards an item of `cursor`, bound from `store.open()`, in a closure, which `errors-doc` can't attribute; confirm that its errors are documented where they go with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its source, such as with `.map_err(..)`
 ```
 
 With the subsection of the second example, the fn is clean. If `pending?` is then rewritten as
-`pending.map_err(Error::Pending)?` and its `allow` removed, the subsection documents nothing that leaves the fn, and
-`errors-doc` asks for a bullet for `Error::Pending` instead:
+`pending.map_err(Error::Pending)?` and its `allow` removed, the subsection documents nothing that
+leaves the fn, and `errors-doc` asks for a bullet for `Error::Pending` instead:
 
 ```console
 $ yscope-linter example.rs
@@ -359,7 +361,10 @@ The rule is new and runs by default. To migrate a workspace:
    `Forwarded from calls` bullets of the calls whose results reach the fn as values, such as the
    futures of `select!` arms and of `tokio::join!(..)`, or a task spawned by another fn whose
    handle the fn awaits. Or rewrite the site with a mapper, such as `result.map_err(Error::Scan)?`,
-   so that `errors-doc` checks it.
+   so that `errors-doc` checks it. Phase C of
+   [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23) may move the
+   bullets of traceable spawned tasks back, and a later change those of `select!` arms and
+   `tokio::join!(..)`.
 7. Remove `## Forwarded from values` where the fn has no confirmed site at its own depth, or
    confirm the sites whose errors it documents.
 

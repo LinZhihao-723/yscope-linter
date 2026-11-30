@@ -1968,9 +1968,15 @@ Reverse checks find stale documentation, for placed bullets only:
   * It names a callable parameter of the fn that the body mentions, such as `body` in a fn that
     hands `body` to a spawned task.
 
-  A callee that the body only mentions is stale, even beside an opaque site.
+  A callee that the body only mentions is stale, even beside an opaque site. So is the callee of a
+  task that the fn spawns from a call's future, such as `upload` in `tokio::spawn(upload(job))`,
+  since its error leaves neither the fn nor a nested scope, and the callees of `select!` arms and
+  of `tokio::join!(..)`, whose bindings are opaque.
+* `names_own_error_type` matches with `matches_exactly`, so a qualified head whose last segment is
+  the own type's name, such as `sqlx::Error` in a `Result<T, Error>` fn, is taken as the own type
+  and never stale.
 * Beside an opaque site at depth 0, both stale messages add that the bullet may move under
-  `Forwarded from values`, at the heading of the section's level.
+  `Forwarded from values`.
 * A second placed call bullet with the same callee and `as` targets is reported.
 * A call bullet that names a closure the body binds with `let` (`BodyFacts::closure_names`) is told
   that a closure is never a callee, whether it is linked or, without a parameter of the name, a
