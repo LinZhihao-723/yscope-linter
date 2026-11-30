@@ -1531,3 +1531,111 @@ fn errors_doc_opaque_rejections_in_test_code_are_skipped_with_skip_tests() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn statement_allow_covers_findings_inside_an_unwrapped_closure() {
+    let directory = test_directory("statement_allow_covers_findings_inside_an_unwrapped_closure");
+    let allowed = concat!(
+        "/// Starts the job.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`retry_with_backoff`]'s errors, which replace the attempts' errors.\n",
+        "fn start(&self) -> Result<(), Error> {\n",
+        "    // yscope-linter: allow(errors-doc): it replaces the attempts' errors with its own\n",
+        "    retry_with_backoff(|| {\n",
+        "        self.client.start_job()?;\n",
+        "        Ok(())\n",
+        "    })\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", allowed);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+
+    let unsuppressed = allowed.replace(
+        "    // yscope-linter: allow(errors-doc): it replaces the attempts' errors with its own\n",
+        "",
+    );
+    write_file(&directory, "a.rs", &unsuppressed);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [
+            "a.rs:10:32: DOC002 errors-doc: `start` forwards errors from `start_job`, but \
+             `Forwarded from calls` has no bullet for it; add \"* [`start_job`]'s errors.\""
+        ]
+    );
+
+    let with_site = allowed.replace(
+        "        self.client.start_job()?;\n",
+        "        self.client.start_job()?;\n        self.pending?;\n",
+    );
+    write_file(&directory, "a.rs", &with_site);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [
+            "a.rs:12:21: DOC005 errors-doc-opaque: `self.pending?` forwards the field \
+             `self.pending`, which `errors-doc` can't attribute; confirm that `# Errors` \
+             documents its errors with `// yscope-linter: allow(errors-doc-opaque): <reason>` on \
+             its statement, or name its source, such as with `.map_err(..)`"
+        ]
+    );
+}
+
+#[test]
+fn traced_spawns_leave_their_confirmations_and_values_subsection_unused() {
+    let directory =
+        test_directory("traced_spawns_leave_their_confirmations_and_values_subsection_unused");
+    let phase_b = concat!(
+        "/// Finishes the archive.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from values\n",
+        "///\n",
+        "/// * The indexing task's join error, as [`tokio::task::JoinError`].\n",
+        "/// * The indexing task's errors, from [`run_indexer`].\n",
+        "async fn finish() -> Result<(), Error> {\n",
+        "    let indexer = tokio::spawn(run_indexer());\n",
+        "    indexer.await??; // yscope-linter: allow(errors-doc-opaque): the indexer's errors\n",
+        "    Ok(())\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", phase_b);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:5:1: DOC005 errors-doc-opaque: `finish` has no opaque site at its own depth, so \
+             `## Forwarded from values` documents no error that leaves it; remove the subsection",
+            "a.rs:11:18: DOC002 errors-doc: `finish` returns [`tokio::task::JoinError`] directly, \
+             but `Returned directly` has no bullet for it; add \"* [`tokio::task::JoinError`] if \
+             ...\"",
+            "a.rs:11:19: DOC002 errors-doc: `finish` forwards errors from `run_indexer`, but \
+             `Forwarded from calls` has no bullet for it; add \"* [`run_indexer`]'s errors.\"",
+            "a.rs:11:22: LNT003 unused-suppression: this suppression of errors-doc-opaque covers \
+             no finding on line 11; remove it",
+        ]
+    );
+
+    let migrated = phase_b
+        .replace(
+            "/// ## Forwarded from values\n///\n/// * The indexing task's join error, as \
+             [`tokio::task::JoinError`].\n/// * The indexing task's errors, from \
+             [`run_indexer`].\n",
+            "/// ## Returned directly\n///\n/// * [`tokio::task::JoinError`] if the indexing task \
+             panics.\n///\n/// ## Forwarded from calls\n///\n/// * [`run_indexer`]'s errors.\n",
+        )
+        .replace(
+            " // yscope-linter: allow(errors-doc-opaque): the indexer's errors",
+            "",
+        );
+    write_file(&directory, "a.rs", &migrated);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+}

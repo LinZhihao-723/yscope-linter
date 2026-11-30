@@ -5205,4 +5205,188 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn traced_join_errors_need_their_fixed_head() {
+        let index = "    let handle = tokio::spawn(run_indexer(cfg));\n    let stats = \
+                     handle.await.map_err(Error::TaskJoin)??;\n    Ok(stats)";
+        let join_error = "[`tokio::task::JoinError`], as [`Error::TaskJoin`], if the indexing \
+                          task panics or is cancelled.";
+        let run_indexer = "[`run_indexer`]'s errors.";
+        assert_eq!(
+            checked(&subject(&[join_error], &[run_indexer], index)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(&[], &[run_indexer], index)),
+            [
+                "10:54: `subject` returns [`tokio::task::JoinError`] directly, mapped into \
+                 [`Error::TaskJoin`], but `Returned directly` has no bullet for it; add \"* \
+                 [`tokio::task::JoinError`], as [`Error::TaskJoin`], if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`tokio::task::JoinError`] if the indexing task panics."],
+                &[run_indexer],
+                index
+            )),
+            [
+                "7:1: `subject` returns [`tokio::task::JoinError`] directly, mapped into \
+                 [`Error::TaskJoin`], but its bullet has no `as` clause; write \"* \
+                 [`tokio::task::JoinError`], as [`Error::TaskJoin`], if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::TaskJoin`] if the indexing task panics."],
+                &[run_indexer],
+                index
+            )),
+            [
+                "7:1: [`Error::TaskJoin`] is what `subject` maps [`tokio::task::JoinError`] into; \
+                 replace the bullet with \"* [`tokio::task::JoinError`], as [`Error::TaskJoin`], \
+                 if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[join_error],
+                &[run_indexer, "[`tokio::spawn`]'s errors."],
+                index
+            )),
+            [
+                "12:1: \"[`tokio::spawn`]'s errors\" names a function whose errors `subject` \
+                 never forwards"
+            ]
+        );
+    }
+
+    #[test]
+    fn joined_threads_and_imported_heads_need_the_fixed_head() {
+        let thread = "    let h = std::thread::spawn(move || work());\n    h.join().map_err(|_| \
+                      Error::Panic)?";
+        assert_eq!(
+            checked(&subject(
+                &["[`std::thread::Result`], as [`Error::Panic`], if the thread panics."],
+                &["[`work`]'s errors."],
+                thread
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`work`]'s errors."], thread)),
+            [
+                "10:39: `subject` returns [`std::thread::Result`] directly, mapped into \
+                 [`Error::Panic`], but `Returned directly` has no bullet for it; add \"* \
+                 [`std::thread::Result`], as [`Error::Panic`], if ...\""
+            ]
+        );
+
+        let imported = format!(
+            "use tokio::task::JoinError;\nuse std::thread;\n{}",
+            subject(
+                &[
+                    "[`JoinError`] if the task panics.",
+                    "[`thread::Result`] if the thread panics.",
+                ],
+                &["[`run`]'s errors."],
+                "    tokio::spawn(run()).await??;\n    std::thread::spawn(|| run()).join()?"
+            )
+        );
+        assert_eq!(checked(&imported), Vec::<String>::new());
+
+        let anyhow_thread = |head: &str| {
+            format!(
+                "/// Joins.\n///\n{}fn subject() -> anyhow::Result<()> {{\n    let h = \
+                 std::thread::spawn(|| Ok(()));\n    h.join().map_err(|_| \
+                 anyhow::anyhow!(\"panicked\"))?\n}}\n",
+                errors_doc("", &[head], &[])
+            )
+        };
+        assert_eq!(
+            checked(&anyhow_thread(
+                "[`std::thread::Result`], as [`anyhow::Error`], if the thread panics."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&anyhow_thread("[`anyhow::Error`] if the thread panics.")),
+            [
+                "7:1: [`anyhow::Error`] is what `subject` maps [`std::thread::Result`] into; \
+                 replace the bullet with \"* [`std::thread::Result`], as [`anyhow::Error`], if \
+                 ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_of_closures_passed_to_mapped_calls_need_the_calls_mapping() {
+        let context = "    retry(|| Err(Error::Closed)).context(\"c\")?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Closed`] if closed."],
+                &["[`retry`]'s errors, as [`anyhow::Error`]."],
+                context
+            )),
+            [
+                "7:1: `subject` returns [`Error::Closed`] directly, mapped into \
+                 [`anyhow::Error`], but its bullet has no `as` clause; write \"* \
+                 [`Error::Closed`], as [`anyhow::Error`], if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Closed`], as [`anyhow::Error`], if closed."],
+                &["[`retry`]'s errors, as [`anyhow::Error`]."],
+                context
+            )),
+            Vec::<String>::new()
+        );
+        let wrapped = "    retry(|| Err(Outer::V(Inner::X))).map_err(Error::A)?;\n    Ok(())";
+        for head in [
+            "[`Inner::X`], as [`Error::A`], if x.",
+            "[`Outer::V`], as [`Error::A`], if x.",
+        ] {
+            assert_eq!(
+                checked(&subject(
+                    &[head],
+                    &["[`retry`]'s errors, as [`Error::A`]."],
+                    wrapped
+                )),
+                Vec::<String>::new(),
+                "{head}"
+            );
+        }
+    }
+
+    #[test]
+    fn helpers_that_fail_the_pass_through_rules_need_as_targets() {
+        let source_text = |calls: &[&str]| {
+            format!(
+                "async fn classify_async(error: Error) -> Error {{\n    if invalid(&error) {{\n    \
+                     return Error::Invalid;\n    }}\n    error\n}}\n{}",
+                subject(
+                    &[],
+                    calls,
+                    "    match insert() {\n        Ok(()) => Ok(()),\n        Err(e) => \
+                     Err(classify_async(e).await),\n    }"
+                )
+            )
+        };
+        assert_eq!(
+            checked(&source_text(&["[`insert`]'s errors."])),
+            [
+                "13:1: `subject` maps errors from `insert` into [`Error::Invalid`], but its \
+                 bullet has no `as` clause; write \"* [`insert`]'s errors, as \
+                 [`Error::Invalid`].\""
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(&[
+                "[`insert`]'s errors, as [`Error::Invalid`]."
+            ])),
+            Vec::<String>::new()
+        );
+    }
 }

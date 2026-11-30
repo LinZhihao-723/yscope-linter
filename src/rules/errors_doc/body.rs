@@ -9304,4 +9304,477 @@ mod tests {
             ["`(|| ..)()?` forwards the parameter `r`"]
         );
     }
+
+    #[test]
+    fn closures_passed_to_calls_in_a_return_position_are_unwrapped() {
+        let attempt = "|| {\nif c { return Err(Error::Closed); }\nself.client.start_job(&job)\n}";
+        for body in [
+            format!("retry(3, {attempt})"),
+            format!("retry(3, {attempt})?;\nOk(())"),
+            format!("if a {{\nreturn retry(3, {attempt});\n}}\nOk(())"),
+            format!("retry(3, {attempt}).await?;\nOk(())"),
+        ] {
+            assert_eq!(
+                obligations_of(&subject(&body)),
+                ["forward retry", "direct Error::Closed", "forward start_job"],
+                "`{body}`"
+            );
+        }
+        let async_closure = subject(
+            "retry_async(|| async move {\nif c { return Err(Error::Closed); \
+             }\nstart_job().await\n}).await",
+        );
+        assert_eq!(
+            obligations_of(&async_closure),
+            [
+                "forward retry_async",
+                "direct Error::Closed",
+                "forward start_job"
+            ]
+        );
+    }
+
+    #[test]
+    fn closures_whose_calls_the_fn_handles_stay_nested() {
+        let source_text = subject(
+            "let r = retry(|| { ping()?; Err(Error::Closed) });\nif r.is_err() { warn(); }\nOk(())",
+        );
+        let facts = facts_of(&source_text);
+        assert_eq!(obligations_of(&source_text), Vec::<String>::new());
+        let ping = SymbolPath::parse("ping").expect("valid path");
+        assert!(facts.nested_callees.contains(&ping));
+        let source_text = subject("retry(|| { store.pending?; Ok(()) }).is_ok();\nOk(())");
+        assert_eq!(sites_of(&source_text), ["2:25 Closure"]);
+    }
+
+    #[test]
+    fn closures_without_exits_add_only_the_call() {
+        for (body, callee) in [
+            ("retry(3, || Ok(()))", "retry"),
+            ("retry(|| 1)?;\nOk(())", "retry"),
+            ("retry(|| x)", "retry"),
+            ("retry(|| self.cached.clone())?;\nOk(())", "retry"),
+            ("retry(|| v.unwrap())?;\nOk(())", "retry"),
+            ("retry(|| { let n = 1; n })?;\nOk(())", "retry"),
+            ("find_with(|x| Some(x.get()?))?;\nOk(())", "find_with"),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(
+                obligations_of(&source_text),
+                [format!("forward {callee}")],
+                "`{body}`"
+            );
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
+    fn let_closures_passed_by_name_are_unwrapped() {
+        for call in [
+            "retry(3, attempt)",
+            "retry(3, &attempt)",
+            "retry(3, &mut attempt)",
+        ] {
+            let source_text = subject(&format!(
+                "let attempt = || {{ ping()?; Err(Error::Closed) }};\n{call}"
+            ));
+            assert_eq!(
+                obligations_of(&source_text),
+                ["forward retry", "forward ping", "direct Error::Closed"],
+                "`{call}`"
+            );
+        }
+        let shadowed = subject(
+            "let attempt = || ping();\nlet attempt = || retry(attempt);\nretry(attempt)?;\nOk(())",
+        );
+        assert_eq!(
+            obligations_of(&shadowed),
+            ["forward retry", "forward retry"]
+        );
+    }
+
+    #[test]
+    fn several_and_nested_closures_passed_to_calls_are_unwrapped() {
+        assert_eq!(
+            obligations_of(&subject("with_both(|| load(), |x| store(x))")),
+            ["forward with_both", "forward load", "forward store"]
+        );
+        assert_eq!(
+            obligations_of(&subject(
+                "outer(|| inner(|| {\nif c { return Err(Error::Closed); }\nload()\n}))"
+            )),
+            [
+                "forward outer",
+                "forward inner",
+                "direct Error::Closed",
+                "forward load"
+            ]
+        );
+        let handled = subject("outer(|| {\nlet r = inner(|| load());\nr.ok();\nOk(())\n})");
+        let facts = facts_of(&handled);
+        assert_eq!(obligations_of(&handled), ["forward outer"]);
+        let load = SymbolPath::parse("load").expect("valid path");
+        assert!(facts.nested_callees.contains(&load));
+        assert_eq!(
+            obligations_of(&subject("std::thread::scope(|_| retry(|| load()))")),
+            ["forward retry", "forward load"]
+        );
+        assert_eq!(
+            obligations_of(&subject(
+                "tokio::spawn(async move { retry(|| load()).await }).await?"
+            )),
+            [
+                "direct tokio::task::JoinError",
+                "forward retry",
+                "forward load"
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_of_closures_passed_to_a_mapped_call_take_its_mapping() {
+        for (body, expected) in [
+            (
+                "retry(|| ping()).map_err(Error::Sql)?;\nOk(())",
+                vec!["either retry Error::Sql", "either ping Error::Sql"],
+            ),
+            (
+                "retry(|| ping()).context(\"c\")?;\nOk(())",
+                vec!["forward retry in context", "forward ping in context"],
+            ),
+            (
+                "retry(|| {\nif c { return Err(Error::Closed); \
+                 }\nping()\n}).map_err(Error::Retry)?;\nOk(())",
+                vec![
+                    "either retry Error::Retry",
+                    "direct Error::Closed into Error::Retry",
+                    "either ping Error::Retry",
+                ],
+            ),
+            (
+                "retry(|| ping().map_err(Error::Io)).map_err(Into::into)?;\nOk(())",
+                vec!["forward retry as Error", "either ping Error::Io"],
+            ),
+            (
+                "outer(|| inner(|| load()).map_err(Error::Io)).map_err(Into::into)?;\nOk(())",
+                vec![
+                    "forward outer as Error",
+                    "either inner Error::Io",
+                    "either load Error::Io",
+                ],
+            ),
+            (
+                "outer(|| inner(|| load()).map_err(Error::Io)).map_err(Error::Outer)?;\nOk(())",
+                vec![
+                    "either outer Error::Outer",
+                    "either inner Error::Outer",
+                    "either load Error::Outer",
+                ],
+            ),
+            (
+                "retry(|| Err(Error::Closed)).map_err(Into::into)?;\nOk(())",
+                vec!["forward retry as Error", "direct Error::Closed"],
+            ),
+            (
+                "retry(|| Err(Error::Closed)).context(\"c\")?;\nOk(())",
+                vec![
+                    "forward retry in context",
+                    "direct Error::Closed into anyhow::Error",
+                ],
+            ),
+            (
+                "retry(|| ping()).map_err(to_status)?;\nOk(())",
+                vec!["either-unknown retry", "either-unknown ping"],
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), expected, "`{body}`");
+        }
+    }
+
+    #[test]
+    fn closures_passed_to_calls_that_leave_through_bindings_and_arms_are_unwrapped() {
+        for (body, expected) in [
+            (
+                "let r = retry(|| ping());\nr?;\nOk(())",
+                vec!["forward retry", "forward ping"],
+            ),
+            (
+                "match retry(|| ping()) {\nOk(()) => Ok(()),\nErr(e) => Err(e),\n}",
+                vec!["forward retry", "forward ping"],
+            ),
+            (
+                "match retry(|| ping()) {\nOk(()) => Ok(()),\nErr(e) => Err(e.into()),\n}",
+                vec!["forward retry as Error", "forward ping as Error"],
+            ),
+            (
+                "match retry(|| ping()) {\nOk(()) => Ok(()),\nErr(e) => Err(Error::Retry(e)),\n}",
+                vec!["either retry Error::Retry", "either ping Error::Retry"],
+            ),
+            (
+                "if let Err(e) = retry(|| ping()) {\nreturn Err(Error::Retry(e));\n}\nOk(())",
+                vec!["either retry Error::Retry", "either ping Error::Retry"],
+            ),
+            (
+                "if let Err(e) = retry(|| ping()) {\nreturn Err(e);\n}\nOk(())",
+                vec!["forward retry", "forward ping"],
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), expected, "`{body}`");
+        }
+    }
+
+    #[test]
+    fn async_blocks_passed_to_calls_are_unwrapped_except_for_known_shapes() {
+        assert_eq!(
+            obligations_of(&subject(
+                "self.spawn_body(async move { store.register().await?; Err(Error::B) }).await"
+            )),
+            ["forward spawn_body", "forward register", "direct Error::B"]
+        );
+        assert_eq!(
+            obligations_of(&subject(
+                "retry(Box::pin(async move { store.register().await })).await"
+            )),
+            ["forward retry", "forward register"]
+        );
+        assert_eq!(
+            obligations_of(&subject("retry(|| async { load().await }.boxed()).await")),
+            ["forward retry", "forward load"]
+        );
+        let timed =
+            subject("tokio::time::timeout(D, async { load().await?; Ok(()) }).await?;\nOk(())");
+        let facts = facts_of(&timed);
+        assert_eq!(obligations_of(&timed), ["forward tokio::time::timeout"]);
+        let load = SymbolPath::parse("load").expect("valid path");
+        assert!(facts.nested_callees.contains(&load));
+        assert_eq!(
+            obligations_of(&subject(
+                "rt.block_on(async {\nload().await?;\nif c { return Err(Error::A); \
+                 }\nstore().await\n})"
+            )),
+            ["forward load", "direct Error::A", "forward store"]
+        );
+    }
+
+    #[test]
+    fn closures_passed_to_adaptors_sinks_and_spawn_fns_keep_their_own_rules() {
+        for (body, expected) in [
+            (
+                "load().and_then(|x| { x.pending?; Ok(()) })",
+                vec!["forward load"],
+            ),
+            ("load().or_else(|e| retry(e))", vec!["forward retry"]),
+            (
+                "items.iter().map(|x| parse(x)).collect::<Result<Vec<_>, _>>()?;\nOk(())",
+                vec!["forward parse"],
+            ),
+            (
+                "try_join_all(xs.iter().map(|x| async move { fetch(x).await })).await?;\nOk(())",
+                vec!["forward fetch"],
+            ),
+            (
+                "load().map_err(|e| Error::Load(e))?;\nOk(())",
+                vec!["either load Error::Load"],
+            ),
+            (
+                "load().inspect_err(|e| log(e))?;\nOk(())",
+                vec!["forward load"],
+            ),
+            (
+                "stream.map_ok(|v| v.len()).try_collect::<Vec<_>>().await?;\nOk(())",
+                vec![],
+            ),
+            (
+                "std::thread::Builder::new().spawn_scoped(s, move || \
+                 drain(x)).context(\"c\")?;\nOk(())",
+                vec!["forward spawn_scoped in context"],
+            ),
+            (
+                "tokio::spawn(async move { load().await?; Ok(()) });\nOk(())",
+                vec![],
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), expected, "`{body}`");
+        }
+        let retried =
+            subject("tokio_retry::Retry::spawn(strategy, || async { load().await }).await");
+        assert_eq!(obligations_of(&retried), Vec::<String>::new());
+        assert_eq!(sites_of(&retried), ["2:1"]);
+    }
+
+    #[test]
+    fn traced_spawns_return_their_join_errors_directly() {
+        for (body, expected) in [
+            (
+                "let handle = tokio::spawn(run_indexer(cfg));\nlet stats = \
+                 handle.await.map_err(Error::TaskJoin)??;\nOk(stats)",
+                vec![
+                    "forward run_indexer",
+                    "direct tokio::task::JoinError into Error::TaskJoin",
+                ],
+            ),
+            (
+                "tokio::spawn(run()).await??;\nOk(())",
+                vec!["forward run", "direct tokio::task::JoinError"],
+            ),
+            (
+                "let entries = tokio::task::spawn_blocking(move || discover(&paths, \
+                 mount_point()?)).await??;\nOk(entries)",
+                vec![
+                    "forward mount_point",
+                    "forward discover",
+                    "direct tokio::task::JoinError",
+                ],
+            ),
+            (
+                "let h = std::thread::spawn(move || work());\nh.join().map_err(|_| Error::Panic)?",
+                vec![
+                    "direct std::thread::Result into Error::Panic",
+                    "forward work",
+                ],
+            ),
+            (
+                "tokio::spawn(async move { run().await?; Err(Error::A) }).await?",
+                vec![
+                    "forward run",
+                    "direct Error::A",
+                    "direct tokio::task::JoinError",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\nh.await?;\nOk(())",
+                vec!["direct tokio::task::JoinError"],
+            ),
+            (
+                "std::thread::scope(|s| {\nlet h = s.spawn(|| run());\nh.join().map_err(|_| \
+                 Error::A)?\n})",
+                vec!["forward run", "direct std::thread::Result into Error::A"],
+            ),
+            (
+                "let fut = load();\ntokio::spawn(fut).await??;\nOk(())",
+                vec!["forward load", "direct tokio::task::JoinError"],
+            ),
+            (
+                "let work = || compute();\ntokio::task::spawn_blocking(work).await??;\nOk(())",
+                vec!["forward compute", "direct tokio::task::JoinError"],
+            ),
+            (
+                "tokio::spawn(run()).await.context(\"c\").map_err(Error::Local)??;\nOk(())",
+                vec![
+                    "forward run",
+                    "direct tokio::task::JoinError into Error::Local",
+                ],
+            ),
+            (
+                "tokio::spawn(run()).await.map_err(Error::Local).context(\"c\")??;\nOk(())",
+                vec![
+                    "forward run",
+                    "direct tokio::task::JoinError into anyhow::Error",
+                ],
+            ),
+            (
+                "tokio::spawn(run()).await?.map_err(Error::Task)?;\nOk(())",
+                vec!["either run Error::Task", "direct tokio::task::JoinError"],
+            ),
+            (
+                "std::thread::spawn(|| run()).join().expect(\"no panic\")",
+                vec!["forward run"],
+            ),
+        ] {
+            let source_text = subject(body);
+            let mut obligations = obligations_of(&source_text);
+            obligations.sort();
+            let mut expected = expected;
+            expected.sort_unstable();
+            assert_eq!(obligations, expected, "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
+    fn traced_tasks_are_classified_by_the_fn_field_or_parameter_they_run() {
+        let compute = format!(
+            "fn compute() -> Result<(), Error> {{ Ok(()) }}\n{}",
+            subject("tokio::task::spawn_blocking(compute).await??;\nOk(())")
+        );
+        assert_eq!(
+            obligations_of(&compute),
+            ["forward compute", "direct tokio::task::JoinError"]
+        );
+        let source_text = subject("tokio::spawn(self.fut).await??;\nOk(())");
+        assert_eq!(
+            obligations_of(&source_text),
+            ["direct tokio::task::JoinError"]
+        );
+        assert_eq!(sites_of(&source_text), ["2:30"]);
+        let source_text = "fn subject(fut: BoxFuture<'static, Result<(), Error>>) -> Result<(), \
+                           Error> {\n    tokio::spawn(fut).await??;\n    Ok(())\n}";
+        assert_eq!(
+            obligations_of(source_text),
+            ["direct tokio::task::JoinError"]
+        );
+        assert_eq!(sites_of(source_text), ["2:29"]);
+        let anyhow_fn = "fn subject() -> anyhow::Result<()> {\n    \
+                         tokio::spawn(run()).await.context(\"join\")??;\n    Ok(())\n}";
+        assert_eq!(
+            obligations_of(anyhow_fn),
+            ["forward run", "direct tokio::task::JoinError"]
+        );
+    }
+
+    #[test]
+    fn untraceable_task_handles_stay_opaque_sites() {
+        for body in [
+            "self.handle.await??;\nOk(())",
+            "for h in handles { h.await??; }\nOk(())",
+            "while let Some(r) = set.join_next().await { r??; }\nOk(())",
+            "Listener::spawn(a, b).await??;\nOk(())",
+            "let h = Listener::spawn(a, b);\nh.await??;\nOk(())",
+        ] {
+            let facts = facts_of(&subject(body));
+            assert_eq!(facts.obligations, [], "obligations of `{body}`");
+            assert_eq!(sites(&facts).len(), 2, "sites of `{body}`");
+        }
+        let parameter = "fn subject(handle: JoinHandle<Result<(), Error>>) -> Result<(), Error> \
+                         {\n    handle.await??;\n    Ok(())\n}";
+        assert_eq!(obligations_of(parameter), Vec::<String>::new());
+        assert_eq!(sites_of(parameter), ["2:17", "2:18"]);
+        let matched = subject(
+            "let h = tokio::spawn(run());\nmatch h.await {\nOk(r) => r,\nErr(e) => \
+             Err(Error::Join(e)),\n}",
+        );
+        assert_eq!(obligations_of(&matched), ["direct Error::Join"]);
+    }
+
+    #[test]
+    fn errors_of_unresolved_helpers_bound_with_let_are_helper_errors() {
+        let source_text = concat!(
+            "impl Lexer {\n",
+            "    const fn error_here(&self, kind: Kind) -> LexError { LexError { kind } }\n",
+            "    fn subject(&mut self) -> Result<(), LexError> {\n",
+            "        let error = self.error_here(Kind::Block);\n",
+            "        if self.at_end() {\n",
+            "            return Err(error);\n",
+            "        }\n",
+            "        let r = self.lex();\n",
+            "        r?;\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            obligations_of(source_text),
+            ["helper-error error_here LexError", "forward lex"]
+        );
+        assert_eq!(sites_of(source_text), Vec::<String>::new());
+        let closure = subject(
+            "let invalid = |reason| Error::Invalid { reason };\nif a {\nreturn \
+             Err(invalid(Reason::A));\n}\nparse().map_err(invalid)?;\nOk(())",
+        );
+        assert_eq!(
+            obligations_of(&closure),
+            ["helper-error invalid ?", "either parse Error::Invalid"]
+        );
+        assert_eq!(sites_of(&closure), Vec::<String>::new());
+    }
 }
