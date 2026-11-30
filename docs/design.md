@@ -1126,7 +1126,9 @@ findings.
 Every name on either side becomes a `SymbolPath`, a list of identifier segments
 (`src/syntax/symbol_path.rs`). Normalization applies to doc text and `syn` paths alike:
 
-* Generic arguments are stripped (`Foo::<T>::bar` is `Foo::bar`), and so is a trailing `()` or `!`.
+* Generic arguments are stripped (`Foo::<T>::bar` is `Foo::bar`), and so is a trailing `()`. A
+  trailing `!` stays on the last segment, so a macro's path never equals a fn's (`write!` isn't
+  `write`).
 * A leading `::`, `crate`, `self` or `super` is stripped, repeatedly.
 * `<T as Trait>::f` becomes `Trait::f`.
 * `SymbolScope::normalize` drops a qualifier that is a generic type parameter of the fn or its impl
@@ -1181,7 +1183,8 @@ call bullets. So the callers never align parallel vectors by index.
 * `has_inherent_fn(type, name)`: whether an inherent impl of the file whose self type's last
   segment is `type` has a fn named `name`. The [recursion rule](#callees) uses it.
 * `is_called(name)`: whether the file calls `name`, as the last segment of a call path, a method
-  name, or an identifier followed by a parenthesized group inside a macro body.
+  name, or an identifier followed by a parenthesized group inside a macro body, or invokes the
+  macro `name`, such as `write!`, by the last segment of its path.
 * The trait names, `use` imports and aliases of `qualifier_links()`.
 * `names_same_type(scope, left, right)`: whether two type paths name the same type. A one-segment
   path that names no struct or enum of the file is resolved through the file's `use` items first,
@@ -1283,7 +1286,8 @@ or two.
   going stale.
 * `mentions`: every expression path, call path, method path (qualified by its builder type, see
   [Query builders](#query-builders)) and struct-literal path, at any depth, plus `into_iter` and
-  `next` for every `for` loop and every identifier of an unparsed macro. Patterns are never mentions
+  `next` for every `for` loop, the path of every macro that is a callee (see [Macros](#macros)),
+  such as `write!`, and every identifier of an unparsed macro. Patterns are never mentions
   (`visit_pat` doesn't recurse), so an `Err(Error::X) =>` arm doesn't count as returning `Error::X`.
 
 `BodyFacts::is_infallible` is true when the body has no obligation, no opaque source or error, and
@@ -1612,9 +1616,13 @@ or sets no flag:
     passed to a sink or an adaptor is classified the same way, through the blocks around it
     (`with_value_bindings`).
 15. A macro: a `select!`'s arm bodies and a `try_join!`'s futures are classified at the same site.
-    A `try_join!` future that is an async block runs in place, as in case 1.
-    An anyhow macro gives nothing here, since `visit_macro` records it. Any other macro at a `?`
-    site is an opaque site.
+    A `try_join!` future that is an async block runs in place, as in case 1. A `select!` or a
+    `try_join!` whose tokens don't parse is an opaque site at a `?` site. A macro of the `Other`
+    kind is a callee, spelled as its path with `!` (`macro_callee`), so `write!(f, "..")?` and a
+    tail `writeln!(..)` are a `Forward` of `write!` and `writeln!`. `callee_of` names it too, so it
+    composes with error adaptors, `match` forwarding and `let` bindings as a call does:
+    `write!(..).map_err(Error::Fmt)?` is an `Either`. An anyhow macro gives nothing here, since
+    `visit_macro` records it, and neither does any other macro.
 16. A call that runs a closure in place: the closure called on the spot, `(|..| ..)(..)`, or the
     only argument of an `IN_PLACE_FNS` fn, such as `std::thread::scope(|scope| ..)`, unless the
     closure is `async` or its body is an `async` block. The closure's body is visited at the current
@@ -1791,8 +1799,8 @@ records it in two ways:
   * `OpaqueSource` (`has_opaque_source`): the error's source is unknown. Examples are `?` on a
     variable or field, a tail variable without a call binding, an awaited handle, the outer `?` of
     `x??` (except `timeout`), a sink without a callable, a receiver-value method, an unnameable
-    callee, an unknown macro at a `?` site, an `Err(..)` of a value, and an unparsable macro with a
-    postfix `?` among its tokens.
+    callee, an unparsable `select!` or `try_join!` at a `?` site, an `Err(..)` of a value, and an
+    unparsable macro with a postfix `?` among its tokens.
   * `OpaqueError` (`has_opaque_error`): the source is known but the mapping isn't. Examples are an
     unresolved mapper or constructor, a converted value in `Err(..)`, and an awaited spawn or spawn
     binding.
@@ -1810,7 +1818,8 @@ scan attributes, such as `r => r` or an awaited async block without opaque sites
 `record_opaque(position, site, is_error_shaped, description)` records a site in `opaque_sites`.
 Examples are `?` on a variable or field, a tail variable without a call binding, an awaited handle,
 the outer `?` of `x??` and a returned `x?` (except `timeout`), a sink without a callable, a
-receiver-value method, an unnameable callee, an unknown macro at a `?` site, an `Err(..)` of a value
+receiver-value method, an unnameable callee, an unparsable `select!` or `try_join!` at a `?` site,
+an `Err(..)` of a value
 or of a converted value, an unresolved mapper or `.context(..)` on a value, an unresolved helper
 that may pass its argument on, and each postfix `?` of an unparsable macro. Nothing is recorded in
 these cases:
@@ -1894,11 +1903,17 @@ link, the message names the site as "a `?`" or "a returned value" instead, follo
 * Pattern-taking macros: `matches!`, `assert_matches!` and `debug_assert_matches!` are parsed as an
   expression, a comma, and a `syn::Pat` with an optional `if` guard. Only the expression and the
   guard are visited, so `matches!(r, Err(X::Y(_)))` mentions nothing.
-* Everything else, including the assert family: the tokens are parsed as a comma-separated
-  expression list, and then as a block's statements. If one parse succeeds, the result is visited at
-  the current depth. If both fail (`sqlx::query!` with SQL, or `tracing::info!(id = ?id, "..")`),
-  the scanner records only mentions, one per identifier in the tokens, and an opaque site at each
-  postfix `?`.
+* Diverging macros: `panic!`, `unreachable!`, `todo!` and `unimplemented!`, parsed like everything
+  else. They never produce a value, so they are no callees, and `is_diverging` counts them.
+* Everything else (`Other`), including the assert family: the tokens are parsed as a
+  comma-separated expression list, and then as a block's statements. If one parse succeeds, the
+  result is visited at the current depth. If both fail (`sqlx::query!` with SQL, or
+  `tracing::info!(id = ?id, "..")`), the scanner records only mentions, one per identifier in the
+  tokens, and an opaque site at each postfix `?`. A `Result` that the macro evaluates to forwards
+  the macro, as a call's forwards its callee: in a return position, at a `?`, or anywhere else
+  `callee_of` is asked for a callee. The macro's path, with `!` after its last segment, is its
+  spelling and a mention. `SymbolPath::parse` keeps a trailing `!` too, so a bullet for `write!`
+  matches the macro and not a fn `write`, and the other way round.
 
 #### Library API tables
 

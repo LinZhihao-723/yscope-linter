@@ -68,6 +68,10 @@ its name or code.
 >   bullet whose `as` clause fits no mapping is reported, even beside a bullet that fits.
 > * A code span names only a parameter of the fn: `` `load`'s errors. `` for a function `load` is
 >   reported, and so is a bullet that names a `let` closure of the body.
+> * A macro whose `Result` leaves the fn, such as `write!(f, "..")?`, a tail `writeln!(..)` or
+>   `write!(..).map_err(Error::Fmt)?`, is a callee like a fn: it needs a bullet that names it with
+>   its `!`, ``[`write!`]'s errors.``, and is no longer an `errors-doc-opaque` site. A bullet for
+>   `write` doesn't document the macro `write!`, nor the other way round.
 > * `Result<T>` under a `use anyhow::Result;` of the file or of an inline module around the fn is
 >   an `anyhow` fn, as `anyhow::Result<T>` is.
 > * A trait method declaration's section is either only a `## Returned directly` subsection or

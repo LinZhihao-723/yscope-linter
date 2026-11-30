@@ -453,7 +453,9 @@ fn open(session: &Session) -> Result<(), Error> {
 ```
 
 * A bullet starts with a link to the function, or a code span that names a parameter of the fn,
-  which can't be linked, followed by `'s errors`. One function per bullet. A code span that names
+  which can't be linked, followed by `'s errors`. A macro is named with its `!`, such as
+  ``[`write!`]'s errors``, and a link to `write` doesn't name the macro `write!`, nor the other way
+  round. One function per bullet. A code span that names
   no parameter is reported, and is told to link the function.
 * An `as` clause, `, as ` followed by links joined by ` or `, names what the function's errors are
   mapped into. It is required for an explicit mapping, and rejected otherwise. See [The `as`
@@ -865,6 +867,14 @@ mapping, and each bullet there must name a function whose errors the body forwar
   the same way: `call().or_else(Err)` and `call().map_or_else(Err, |v| Ok(v + 1))` forward `call`.
 * The futures of `try_join!(..)?`, and the arms of a `select!` in a return position. `try_join!`
   awaits an async block among its futures in place, so the calls in it leave the fn.
+* A macro, which forwards itself wherever a call would forward its callee, such as
+  `write!(f, "..")?`, a tail `writeln!(out, "..")`, `write!(..).map_err(Error::Fmt)?` and
+  `let r = emit!(..); r?`. Its bullet names it with its `!`, and with its path for a path, such as
+  ``[`tokio::task::yield_now!`]'s errors``. `select!` and `try_join!` forward their arms and
+  futures instead, as the previous item says, the anyhow macros return an `anyhow::Error`
+  directly, as [What builds an error](#what-builds-an-error) says, and `panic!`, `unreachable!`,
+  `todo!`, `unimplemented!`, `stream!`, `try_stream!`, `matches!` and `assert_matches!` forward
+  nothing.
 
 ```rust
 /// Runs the job.
@@ -1145,8 +1155,8 @@ site:
 * The outer `?` of `x??`, except for `timeout(..)`, and a returned `x?`, such as a tail
   `handle.await.map_err(Error::Join)?` or `return outer()?;`, whose value is the `Result` inside
   `x`. A returned `Err(..)?` is none, since its `?` always returns the error.
-* `?` on a macro call, such as `my_macro!(..)?`, other than `select!` and `try_join!`, and a future
-  of `try_join!` that isn't a call or an async block.
+* A future of `try_join!` that isn't a call, a macro or an async block, and a `select!` or a
+  `try_join!` at a `?` whose arguments the rule can't parse.
 * A `?` inside a macro whose arguments the rule can't parse, such as `sqlx::query!(.. load()?)`.
 * `Err(e)` of a value, such as `Err(error)` or `Err(error.into())`, and a call whose callee can't be
   named, such as `(self.callback)(..)?`.
@@ -1288,7 +1298,8 @@ bullet with the mapping, as in [The `as` clause](#the-as-clause).
 
 Each side is reduced to a path of identifiers before matching:
 
-* Generic arguments, a trailing `()` and a trailing `!` are dropped.
+* Generic arguments and a trailing `()` are dropped. A trailing `!` is kept, so a macro and a fn of
+  the same name never match.
 * A leading `::`, `crate`, `self` and `super` are dropped.
 * `<T as Trait>::f` becomes `Trait::f`.
 * A qualifier that is a type parameter of the fn or its impl, such as `T` in `T::new`, is dropped.

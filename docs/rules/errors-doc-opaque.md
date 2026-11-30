@@ -103,8 +103,8 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 | The outer `?` of `x??`, except for `timeout(..)` | `handle.await??` |
 | A returned `x?`, whose value is the `Result` inside `x`, except for `timeout(..)` and `Err(..)?` | `handle.await.map_err(Error::Join)?` at the fn's tail |
 | A call whose callee can't be named | `(self.callback)(..)?` |
-| `?` on a macro, other than `select!` and `try_join!` | `write!(f, "..")?` |
-| A `try_join!` future that isn't a call or an async block | `fut` in `tokio::try_join!(fut, load())?` |
+| A `try_join!` future that isn't a call, a macro or an async block | `fut` in `tokio::try_join!(fut, load())?` |
+| `?` on a `select!` or a `try_join!` whose arguments the rule can't parse | `tokio::select! { .. }?` |
 | A `?` in a macro whose arguments the rule can't parse | `sqlx::query!(.. load()?)` |
 | `Err(..)` of a value, or of a converted value | `Err(e)`, `Err(e.into())` |
 | An adaptor on a value that the rule can't resolve | `x.map_err(to_status)?`, `value.context("..")?`, `x.ok_or(e)?` |
@@ -139,9 +139,10 @@ a nested scope that returns an `Option` is no error site, so these report nothin
 
 A site whose source `errors-doc` names is never reported, even inside a closure:
 
-* `?` on a call, or on a variable bound to a call: `load()?`, `let r = load(); r?`, also through
-  `.clone()`, a type annotation or an alias: `r.clone()?`, `let r: Result<..> = load(); r?`,
-  `let s = r; s?`. A type annotation or an alias of a sink call, such as
+* `?` on a call or a macro, or on a variable bound to one: `load()?`, `write!(f, "..")?`,
+  `let r = load(); r?`, also through `.clone()`, a type annotation or an alias: `r.clone()?`,
+  `let r: Result<..> = load(); r?`, `let s = r; s?`. A returned call or macro is none either, such
+  as a tail `writeln!(f, "..")`. A type annotation or an alias of a sink call, such as
   `let v: Result<Vec<_>, _> = items.collect(); v`, isn't a binding of the call, so `v` is a site.
 * A variable bound to a `match` that passes a call's `Result` on and diverges otherwise:
   `let r = match load() { Err(e @ Error::A) => return Err(e), r => r }; r?`.
@@ -311,7 +312,6 @@ of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23
   is `Some(..)` or `None`, or the method it is passed to needs an `Option`, as `.filter_map(..)`
   does. So `.map(|x| { let p = x.parent?; p.checked_add(1) })` reports `x.parent?`. Confirm the
   site, or write the closure's return type.
-* `write!(..)?` and `writeln!(..)?` are opaque sites. Confirm them.
 * Name bindings are flat per fn, not scoped to blocks or closures: a `let` inside a nested block or
   a closure replaces the outer binding of the same name for the rest of the fn. So in
   `let r = load(); items.iter().map(|x| { let r = x.res.clone(); r }); r?`, the last `r?` is an
