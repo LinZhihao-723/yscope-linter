@@ -50,7 +50,7 @@ pub struct FnItem<'ast> {
     /// parameter of the impl.
     pub trait_impl_self_type: Option<String>,
 
-    /// The error type of the returned `Result`, as [`own_error_type`] finds it.
+    /// The error type of the returned `Result`, as `own_error_type` finds it.
     pub own_error_type: Option<SymbolPath>,
 
     /// Whether the fn is an `anyhow` fn: its own error type is `anyhow::Error`.

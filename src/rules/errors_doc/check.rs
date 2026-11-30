@@ -50,10 +50,10 @@ impl Checker {
     /// Checks every checkable fn of one file:
     ///
     /// * A docstring without an `# Errors` section but with an `# Errors:` header gets a finding.
-    /// * A trait method declaration's section is a contract, which [`contract_findings`] checks.
+    /// * A trait method declaration's section is a contract, which `contract_findings` checks.
     /// * A fn whose body isn't scanned, such as one that returns an `impl Future` without an async
     ///   tail, and a section in the old format get only the section's format findings.
-    /// * Any other fn's section is compared with its body, as [`FnCheck::findings`] describes.
+    /// * Any other fn's section is compared with its body, as `FnCheck::findings` describes.
     ///
     /// The file is skipped in these cases:
     ///
