@@ -1652,7 +1652,18 @@ fn section_format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level:
         FormatFindingKind::DuplicateSection => {
             "the docstring has a second `# Errors` section at the same level; merge them".to_owned()
         }
-        _ => "this bullet doesn't follow the `# Errors` format".to_owned(),
+        FormatFindingKind::UnlinkedHead
+        | FormatFindingKind::MultipleHeads { .. }
+        | FormatFindingKind::OldConvertedHead { .. }
+        | FormatFindingKind::OldForwardsBullet { .. }
+        | FormatFindingKind::UnnamedCall { .. }
+        | FormatFindingKind::ForwardNamesType { .. }
+        | FormatFindingKind::MultipleCallees { .. }
+        | FormatFindingKind::MalformedCallBullet { .. }
+        | FormatFindingKind::UnlinkedAsTarget
+        | FormatFindingKind::CallBulletOrder => {
+            "this bullet doesn't follow the `# Errors` format".to_owned()
+        }
     }
 }
 
