@@ -50,7 +50,8 @@ pub struct FnItem<'ast> {
     /// parameter of the impl.
     pub trait_impl_self_type: Option<String>,
 
-    /// The error type of the returned `Result`, as `own_error_type` finds it.
+    /// The error type of the returned `Result`, as `own_error_type` finds it, with `Self` spelled
+    /// as the impl's self type.
     pub own_error_type: Option<SymbolPath>,
 
     /// Whether the fn is an `anyhow` fn: its own error type is `anyhow::Error`.
@@ -92,6 +93,10 @@ struct ItemContext {
     self_names: Vec<String>,
     generic_params: Vec<String>,
     is_associated: bool,
+
+    /// The last segment of the impl's self type, unless it is a type parameter of the impl.
+    impl_self_type: Option<String>,
+
     trait_impl_self_type: Option<String>,
 }
 
@@ -189,7 +194,14 @@ impl<'ast> ItemWalker<'ast> {
             .collect();
         let param_names = typed_params.into_iter().map(|(name, _)| name).collect();
         let imports_anyhow_result = self.module_imports.iter().any(|imports| *imports);
-        let own_error_type = own_error_type(result_path, imports_anyhow_result);
+        let own_error_type = own_error_type(result_path, imports_anyhow_result).map(|error_type| {
+            match &context.impl_self_type {
+                Some(self_type) if error_type == SymbolPath::single("Self") => {
+                    SymbolPath::single(self_type)
+                }
+                _ => error_type,
+            }
+        });
         let is_anyhow = own_error_type.as_ref() == Some(&SymbolPath::anyhow_error());
         self.fn_items.push(FnItem {
             name: sig.ident.to_string(),
@@ -242,15 +254,17 @@ impl<'ast> Visit<'ast> for ItemWalker<'ast> {
             self_names.push(trait_segment.ident.to_string());
         }
         let generic_params = type_param_names(&item_impl.generics);
+        let impl_self_type = type_last_segment(&item_impl.self_ty)
+            .filter(|self_type| !generic_params.contains(self_type));
         let trait_impl_self_type = item_impl
             .trait_
             .as_ref()
-            .and_then(|_| type_last_segment(&item_impl.self_ty))
-            .filter(|self_type| !generic_params.contains(self_type));
+            .and_then(|_| impl_self_type.clone());
         let context = ItemContext {
             self_names,
             generic_params,
             is_associated: true,
+            impl_self_type,
             trait_impl_self_type,
         };
         self.with_context(context, |item_walker| {
@@ -266,6 +280,7 @@ impl<'ast> Visit<'ast> for ItemWalker<'ast> {
             self_names: vec![item_trait.ident.to_string()],
             generic_params: type_param_names(&item_trait.generics),
             is_associated: true,
+            impl_self_type: None,
             trait_impl_self_type: None,
         };
         self.with_context(context, |item_walker| {
@@ -615,6 +630,14 @@ mod tests {
         assert!(run.is_associated);
         assert_eq!(fn_items[1].own_error_type, Some(SymbolPath::anyhow_error()));
         assert!(!fn_items[1].is_associated);
+        let self_error_tree = syn::parse_file(
+            "impl Error {\n    fn new() -> Result<(), Self> { Ok(()) }\n}\ntrait Parse {\n    fn \
+             parse() -> Result<(), Self>;\n}",
+        )
+        .expect("valid file");
+        let self_error_fns = collect(&self_error_tree, false);
+        assert_eq!(self_error_fns[0].own_error_type, SymbolPath::parse("Error"));
+        assert_eq!(self_error_fns[1].own_error_type, SymbolPath::parse("Self"));
     }
 
     #[test]

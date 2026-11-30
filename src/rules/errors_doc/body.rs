@@ -57,6 +57,9 @@ pub struct BodyFacts {
     /// obligations if they left the fn, and the callees of possibly recursive calls, which a trait
     /// impl method may forward.
     pub nested_callees: HashSet<SymbolPath>,
+
+    /// The names that the body binds closures to with `let`, which are never callees.
+    pub closure_names: HashSet<String>,
 }
 
 impl BodyFacts {
@@ -326,7 +329,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         value_origins: HashMap::new(),
         closure_contexts: HashMap::new(),
         forwarded_sites: HashSet::new(),
-        err_binding_callees: HashMap::new(),
+        err_binding_calls: HashMap::new(),
         in_place_return_site: None,
         binding_mapping: Mapping::Unchanged,
         opaque_sites: BTreeMap::new(),
@@ -468,6 +471,10 @@ struct Callee {
     /// The errors that the closures passed to the call build and return. They leave the fn through
     /// the call.
     closure_error_set: ErrorSet,
+
+    /// The error adaptor of the value of the closure or async block passed to the call that gives
+    /// the first spelling, such as the `.context(..)` of `retry(|| read().context(..))`.
+    value_adaptor: BoundAdaptor,
 }
 
 /// How certainly a call calls the scanned fn.
@@ -515,7 +522,7 @@ struct NameBindings {
     is_in_place: bool,
     builder: Option<&'static str>,
     value_origin: Option<String>,
-    err_binding_callee: Option<CallBinding>,
+    err_binding_call: Option<CallBinding>,
 }
 
 /// What the call that a closure is passed to tells about the closure.
@@ -719,7 +726,7 @@ struct BodyScanner<'context, 'ast> {
     /// The calls whose error the `Err(binding)` pattern of the enclosing `match` arms and `if let`
     /// branches binds, by binding name, such as `foo()` for the `e` of an `Err(e) => ..` arm of
     /// `match foo()`.
-    err_binding_callees: HashMap<String, CallBinding>,
+    err_binding_calls: HashMap<String, CallBinding>,
 
     /// The site where the value of the in-place closure or the awaited async block being visited
     /// leaves the fn, if any. `return`s in its body leave the fn there too.
@@ -764,8 +771,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A recursive call records nothing.
     /// * A possibly recursive call records only its callee, as a nested callee.
     /// * A call that passes closures building errors is a `HigherOrder` obligation.
+    /// * A call whose error is left unchanged and that has a value adaptor is recorded as mapped by
+    ///   the adaptor, as [`Self::record_bound_forward`] records it.
     /// * Any other call is a `Forward` obligation.
-    fn record_forward(&mut self, callee: Callee, site: Site, mapping: Mapping) {
+    fn record_forward(&mut self, mut callee: Callee, site: Site, mapping: Mapping) {
         match callee.recursion {
             Recursion::No => {}
             Recursion::Certain => return,
@@ -777,12 +786,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
         }
         let position = site.position_or(callee.position);
+        let value_adaptor = std::mem::replace(&mut callee.value_adaptor, BoundAdaptor::None);
         let ErrorSet {
             errors,
             has_unknown,
             has_value,
             ..
-        } = callee.closure_error_set;
+        } = std::mem::take(&mut callee.closure_error_set);
         if has_unknown {
             self.record_opaque_error();
         }
@@ -793,6 +803,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
             Mapping::Unchanged => self.binding_mapping.clone(),
             mapping => mapping,
         };
+        if errors.is_empty()
+            && mapping == Mapping::Unchanged
+            && !matches!(value_adaptor, BoundAdaptor::None)
+        {
+            let call_binding = CallBinding {
+                callee,
+                adaptor: value_adaptor,
+            };
+            self.record_bound_forward(call_binding, site);
+            return;
+        }
         let kind = if errors.is_empty() {
             ObligationKind::Forward {
                 callee: callee.spellings,
@@ -1372,7 +1393,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         for (arm_index, arm) in expr_match.arms.iter().enumerate() {
             let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
             let err_bindings = self
-                .err_binding_callee(&arm.pat, &expr_match.expr)
+                .err_binding_call(&arm.pat, &expr_match.expr)
                 .into_iter()
                 .collect();
             let is_reached_by_errors =
@@ -1485,6 +1506,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(ident.span()),
             recursion: Recursion::No,
             closure_error_set: ErrorSet::default(),
+            value_adaptor: BoundAdaptor::None,
         })
     }
 
@@ -2347,6 +2369,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     position: span::start_position(method_call.method.span()),
                     recursion,
                     closure_error_set: ErrorSet::default(),
+                    value_adaptor: BoundAdaptor::None,
                 };
                 Some(self.with_callable_args(callee, &method_call.args))
             }
@@ -2376,7 +2399,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// * The callees of the closures' and async blocks' values and the callable paths become the
     ///   callee's first spellings, so `get_or_try_init(Self::init)` is spelled `Self::init` first
-    ///   and `get_or_try_init` second.
+    ///   and `get_or_try_init` second. The error adaptor of the value whose callee comes first is
+    ///   the callee's value adaptor.
     /// * The errors that the closures and async blocks build and return make up the callee's
     ///   closure error set.
     ///
@@ -2389,18 +2413,27 @@ impl<'ast> BodyScanner<'_, 'ast> {
         args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
     ) -> Callee {
         let mut leading_paths: Vec<SymbolPath> = Vec::new();
+        let mut value_adaptor = BoundAdaptor::None;
         for arg in args {
             if let syn::Expr::Closure(closure) = peel_references(arg) {
-                if let Some(value_callee) = self.callee_of(closure_result(closure)) {
+                let value = closure_result(closure);
+                if let Some(value_callee) = self.callee_of(value) {
+                    if leading_paths.is_empty() {
+                        value_adaptor = self.bound_adaptor(value);
+                    }
                     leading_paths.extend(value_callee.spellings.paths);
                 }
                 callee
                     .closure_error_set
                     .union(self.closure_error_set(&closure.body));
             } else if let syn::Expr::Async(expr_async) = peel_references(arg) {
-                if let Some(value_callee) = block_tail(&expr_async.block)
-                    .and_then(|tail| self.callee_of(peel_block_tail(tail)))
+                let value = block_tail(&expr_async.block).map(peel_block_tail);
+                if let Some(value) = value
+                    && let Some(value_callee) = self.callee_of(value)
                 {
+                    if leading_paths.is_empty() {
+                        value_adaptor = self.bound_adaptor(value);
+                    }
                     leading_paths.extend(value_callee.spellings.paths);
                 }
                 callee
@@ -2416,6 +2449,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 spellings.push(path);
             }
             callee.spellings = spellings;
+            callee.value_adaptor = value_adaptor;
         }
         callee
     }
@@ -2702,6 +2736,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(last_segment.ident.span()),
             recursion,
             closure_error_set: ErrorSet::default(),
+            value_adaptor: BoundAdaptor::None,
         })
     }
 
@@ -3250,7 +3285,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return None;
         };
         let ident = expr_path.path.get_ident()?;
-        self.err_binding_callees.get(&ident.to_string()).cloned()
+        self.err_binding_calls.get(&ident.to_string()).cloned()
     }
 
     /// # Returns
@@ -3258,7 +3293,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// The binding of an `Err(binding)` `pat` matched against `scrutinee`, with the call whose
     /// error it binds, or [`None`] if `pat` isn't such a pattern or [`Self::scrutinee_binding`]
     /// finds no call.
-    fn err_binding_callee(
+    fn err_binding_call(
         &self,
         pat: &syn::Pat,
         scrutinee: &syn::Expr,
@@ -3268,10 +3303,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
         Some((binding, call_binding))
     }
 
-    /// Finds the callee of the scrutinee of `expr` if `expr` is a `match` whose value is a binding
-    /// of its scrutinee, unchanged: at least one arm returns the name that `kept_binding` finds in
-    /// its pattern, no arm before it catches every error, as [`catches_every_error`] decides, and
-    /// every other arm diverges. Examples:
+    /// Finds the scrutinee's call if `expr` is a `match` whose value is a binding of its scrutinee,
+    /// unchanged: at least one arm returns the name that `kept_binding` finds in its pattern, no
+    /// arm before it catches every error, as [`catches_every_error`] decides, and every other arm
+    /// diverges. Examples:
     ///
     /// * `match load() { Err(e @ Error::Fatal) => return Err(e), r => r }` keeps the `Result`, with
     ///   [`catch_all_binding`] as `kept_binding`.
@@ -3364,11 +3399,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// # Returns
     ///
     /// The bindings of the `Err(binding)` patterns of `expr_if`'s `let` expressions, with the calls
-    /// whose errors they bind, as [`Self::err_binding_callee`] finds them.
+    /// whose errors they bind, as [`Self::err_binding_call`] finds them.
     fn if_let_err_bindings(&self, expr_if: &syn::ExprIf) -> Vec<(String, CallBinding)> {
         let_chain(&expr_if.cond)
             .into_iter()
-            .filter_map(|expr_let| self.err_binding_callee(&expr_let.pat, &expr_let.expr))
+            .filter_map(|expr_let| self.err_binding_call(&expr_let.pat, &expr_let.expr))
             .collect()
     }
 
@@ -3414,17 +3449,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let shadowed: Vec<(String, Option<CallBinding>)> = err_bindings
             .into_iter()
             .map(|(binding, call_binding)| {
-                let earlier = self
-                    .err_binding_callees
-                    .insert(binding.clone(), call_binding);
+                let earlier = self.err_binding_calls.insert(binding.clone(), call_binding);
                 (binding, earlier)
             })
             .collect();
         visit(self);
         for (binding, earlier) in shadowed.into_iter().rev() {
             match earlier {
-                Some(call_binding) => self.err_binding_callees.insert(binding, call_binding),
-                None => self.err_binding_callees.remove(&binding),
+                Some(call_binding) => self.err_binding_calls.insert(binding, call_binding),
+                None => self.err_binding_calls.remove(&binding),
             };
         }
     }
@@ -3523,7 +3556,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             is_in_place: self.in_place_bindings.remove(name),
             builder: self.builder_bindings.remove(name),
             value_origin: self.value_origins.remove(name),
-            err_binding_callee: self.err_binding_callees.remove(name),
+            err_binding_call: self.err_binding_calls.remove(name),
         }
     }
 
@@ -3535,9 +3568,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
         restore_binding(&mut self.builder_bindings, &name, bindings.builder);
         restore_binding(&mut self.value_origins, &name, bindings.value_origin);
         restore_binding(
-            &mut self.err_binding_callees,
+            &mut self.err_binding_calls,
             &name,
-            bindings.err_binding_callee,
+            bindings.err_binding_call,
         );
         if bindings.is_spawned {
             self.spawned_bindings.insert(name.clone());
@@ -3848,7 +3881,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         } else if let Some(call_binding) = self.kept_binding_match_call(init, catch_all_binding) {
             self.call_bindings.insert(name, call_binding);
         } else if let Some(call_binding) = self.kept_binding_match_call(init, err_binding) {
-            self.err_binding_callees.insert(name, call_binding);
+            self.err_binding_calls.insert(name, call_binding);
         }
     }
 
@@ -3888,6 +3921,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         .then(|| value_error_set.into_resolved_errors())
                         .flatten(),
                 };
+                self.facts.closure_names.insert(name.clone());
                 self.closure_bindings.insert(name, closure_binding);
             } else if let Some(builder_type) = self.builder_type(init) {
                 self.builder_bindings.insert(name, builder_type);
@@ -3943,10 +3977,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
             .collect();
         if let Some(local_init) = &local.init
             && local_init.diverge.is_some()
-            && let Some((binding, callee)) =
-                self.err_binding_callee(peel_pat_type(&local.pat), &local_init.expr)
+            && let Some((binding, call_binding)) =
+                self.err_binding_call(peel_pat_type(&local.pat), &local_init.expr)
         {
-            self.err_binding_callees.insert(binding, callee);
+            self.err_binding_calls.insert(binding, call_binding);
         }
         replaced
     }
@@ -4146,7 +4180,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         for arm in &expr_match.arms {
             let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
             let err_bindings = self
-                .err_binding_callee(&arm.pat, &expr_match.expr)
+                .err_binding_call(&arm.pat, &expr_match.expr)
                 .into_iter()
                 .collect();
             self.with_bound_names(bound_names, |body_scanner| {
@@ -6461,8 +6495,18 @@ mod tests {
         let source_text = subject("call_with_retry(cfg, || start(r).context(\"c\"))?;\nOk(())");
         assert_eq!(
             obligations_of(&source_text),
-            ["forward start|call_with_retry"]
+            ["forward start|call_with_retry in context"]
         );
+        let converted = subject("retry(|| read(p).map_err(Error::from))?;\nOk(())");
+        assert_eq!(obligations_of(&converted), ["forward read|retry as Error"]);
+        let async_context =
+            subject("retry(async { read(p).await.context(\"c\") }).await?;\nOk(())");
+        assert_eq!(
+            obligations_of(&async_context),
+            ["forward read|retry in context"]
+        );
+        let outer = subject("retry(|| read(p).context(\"c\")).map_err(Outer::Retry)?;\nOk(())");
+        assert_eq!(obligations_of(&outer), ["either read|retry Outer::Retry"]);
     }
 
     #[test]

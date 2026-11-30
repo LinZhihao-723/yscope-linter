@@ -236,6 +236,17 @@ fn old_format_section_reports_one_migration_finding() {
             "    write()?;\n",
             "    Ok(())\n",
             "}\n",
+            "\n",
+            "/// Copies.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// * Forwards [`open`]'s return values on failure.\n",
+            "fn copy() -> Result<(), Error> {\n",
+            "    // yscope-linter: allow(errors-doc): the callee is internal.\n",
+            "    read()?;\n",
+            "    open()\n",
+            "}\n",
         ),
     );
     let output = run(&directory, &["--rule", "errors-doc", "a.rs"], "");
@@ -250,6 +261,13 @@ fn old_format_section_reports_one_migration_finding() {
              explicitly)",
             "a.rs:24:12: DOC002 errors-doc: `save` forwards errors from `write`, but `Forwarded \
              from calls` has no bullet for it; add \"* [`write`]'s errors.\"",
+            "a.rs:32:1: DOC002 errors-doc: this `# Errors` section uses the old format; document \
+             its errors in a `## Returned directly` subsection (\"* [`E::V`] if ...\" for each \
+             error the fn builds) and a `## Forwarded from calls` subsection (\"* [`f`]'s \
+             errors.\" for each forwarded call, with \", as [`E::V`]\" when it is mapped \
+             explicitly)",
+            "a.rs:34:5: LNT003 unused-suppression: this suppression of errors-doc covers no \
+             finding on line 35; remove it",
         ]
     );
 }

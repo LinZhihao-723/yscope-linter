@@ -9,6 +9,7 @@ use crate::doc::links::Reference;
 use crate::doc::links::ReferenceKind;
 use crate::doc::section;
 use crate::doc::section::Bullet;
+use crate::doc::section::DocSection;
 use crate::doc::section::SectionContent;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
@@ -160,6 +161,19 @@ pub struct DirectBullet {
     pub position: Position,
 }
 
+impl DirectBullet {
+    /// # Returns
+    ///
+    /// The bullet's head and `as` clause as written, such as ``[`X::V`], as [`E`]``.
+    pub fn quoted(&self) -> String {
+        format!(
+            "[`{}`]{}",
+            self.head,
+            quoted_as_clause(self.as_targets.as_ref())
+        )
+    }
+}
+
 /// A bullet that documents a call whose errors the fn forwards, such as ``* [`load`]'s errors.``,
 /// ``* `tx`'s errors.`` or ``* [`load`]'s errors, as [`Error::Load`].``.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +190,32 @@ pub struct CallBullet {
 
     pub status: BulletStatus,
     pub position: Position,
+}
+
+impl CallBullet {
+    /// # Returns
+    ///
+    /// The bullet's reference as written: a link, such as ``[`load`]``, or a code span, such as
+    /// `` `tx` ``.
+    pub fn reference(&self) -> String {
+        if self.is_code_span {
+            format!("`{}`", self.callee)
+        } else {
+            format!("[`{}`]", self.callee)
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The bullet's reference, wording and `as` clause as written, such as
+    /// ``[`load`]'s errors, as [`E::V`]``.
+    pub fn quoted(&self) -> String {
+        format!(
+            "{}{CALL_WORDING}{}",
+            self.reference(),
+            quoted_as_clause(self.as_targets.as_ref())
+        )
+    }
 }
 
 /// A problem with the section's format rather than with its content.
@@ -268,7 +308,9 @@ pub enum FormatFindingKind {
 /// * Without a known subsection title, a section that starts with "Returns an error if:" or has
 ///   bullets is in the old format. It gets one format finding, and its bullets document nothing.
 /// * With subsections, each one is read by its kind. "Returns an error if:" and bullets before the
-///   first subsection get a format finding, and other prose there is kept but documents nothing.
+///   first subsection get a format finding, and other prose there is kept but documents nothing. A
+///   header deeper than a `Forwarded from values` header whose title is none of the three exactly
+///   is part of that subsection's content.
 /// * Prose without subsections, or no content at all, documents nothing.
 ///
 /// # Returns
@@ -348,8 +390,22 @@ pub fn parse(doc_lines: &[DocLine]) -> Option<ErrorsSection> {
             for bullet in &preamble.bullets {
                 reader.push_finding(FormatFindingKind::BulletOutsideSubsection, bullet.position);
             }
-            for subsection in &split.subsections {
-                reader.read_subsection(subsection, doc_section.level);
+            let subsections = &split.subsections;
+            let mut index = 0;
+            while let Some(subsection) = subsections.get(index) {
+                let mut end = index + 1;
+                if SubsectionKind::resembling(&subsection.title)
+                    == Some(SubsectionKind::ForwardedFromValues)
+                {
+                    while subsections.get(end).is_some_and(|nested| {
+                        nested.level > subsection.level
+                            && SubsectionKind::of_title(&nested.title).is_none()
+                    }) {
+                        end += 1;
+                    }
+                }
+                reader.read_subsection(subsection, doc_section.level, end > index + 1);
+                index = end;
             }
         }
         SectionShape::ProseOnly { .. } | SectionShape::Empty => {}
@@ -357,18 +413,17 @@ pub fn parse(doc_lines: &[DocLine]) -> Option<ErrorsSection> {
     Some(reader.section)
 }
 
-/// Finds an ATX header titled `Errors:`, which a docstring without an `# Errors` section may have
-/// meant as one.
+/// Finds an ATX header titled `Errors:` or `Errors :`, which a docstring without an `# Errors`
+/// section may have meant as one.
 ///
 /// # Returns
 ///
-/// The position of the header, or [`None`] if the docstring has an `# Errors` section or no such
-/// header.
-pub fn misspelled_header(doc_lines: &[DocLine]) -> Option<Position> {
+/// The header's section, or [`None`] if the docstring has an `# Errors` section or no such header.
+pub fn misspelled_header(doc_lines: &[DocLine]) -> Option<DocSection> {
     if section::find(doc_lines, "Errors").is_some() {
         return None;
     }
-    section::find(doc_lines, "Errors:").map(|doc_section| doc_section.header)
+    section::find(doc_lines, "Errors:").or_else(|| section::find(doc_lines, "Errors :"))
 }
 
 /// The condition markers that may follow a direct error's head.
@@ -417,12 +472,18 @@ impl SectionReader<'_> {
     /// * A kind that comes after a later kind, or for the second time, gets a format finding. The
     ///   content of a second subsection of a kind is read as part of the kind.
     /// * A `Returned directly` or `Forwarded from calls` subsection without a top-level bullet, and
-    ///   a `Forwarded from values` subsection without content, get a format finding.
+    ///   a `Forwarded from values` subsection without content, get a format finding. The deeper
+    ///   headers in `Forwarded from values`, which `has_nested_headers` tells of, are content.
     /// * The top-level bullets of `Returned directly` are read by [`Self::read_direct_bullet`], and
     ///   those of `Forwarded from calls` by [`Self::read_call_bullets`].
     /// * The prose of every subsection, and all the content of `Forwarded from values`, aren't
     ///   read.
-    fn read_subsection(&mut self, subsection: &section::Subsection, section_level: usize) {
+    fn read_subsection(
+        &mut self,
+        subsection: &section::Subsection,
+        section_level: usize,
+        has_nested_headers: bool,
+    ) {
         let exact_kind = SubsectionKind::of_title(&subsection.title);
         let Some(kind) = exact_kind.or_else(|| SubsectionKind::resembling(&subsection.title))
         else {
@@ -476,7 +537,9 @@ impl SectionReader<'_> {
         });
         let content = &subsection.content;
         let is_empty = match kind {
-            SubsectionKind::ForwardedFromValues => content.first_content.is_none(),
+            SubsectionKind::ForwardedFromValues => {
+                content.first_content.is_none() && !has_nested_headers
+            }
             SubsectionKind::ReturnedDirectly | SubsectionKind::ForwardedFromCalls => {
                 content.bullets.is_empty()
             }
@@ -524,9 +587,10 @@ impl SectionReader<'_> {
     ///
     /// * A bullet in the old `Forwards ..` wording gets a format finding, and documents the
     ///   function it names, if any.
-    /// * A bullet that doesn't start with a link to a path gets a format finding.
-    /// * A link followed by a possessive `'`, such as ``[`f`]'s errors.``, documents a call. It is
-    ///   read by [`Self::read_call_bullet`] and is misplaced.
+    /// * A bullet that starts with a link or a one-segment code span followed by a possessive `'`
+    ///   documents a call, as ``[`f`]'s errors.`` and `` `tx`'s errors. `` do. It is read by
+    ///   [`Self::read_call_bullet`] and is misplaced.
+    /// * Any other bullet that doesn't start with a link to a path gets a format finding.
     /// * A head in an old converted form gets a format finding, and documents the inner error as
     ///   converted into the outer one, as [`old_converted_head`] finds them.
     /// * Several heads joined by `or`, `and` or commas get a format finding, and document each
@@ -540,12 +604,9 @@ impl SectionReader<'_> {
             return;
         }
         let references = links::references(text, self.definitions);
-        let Some(head) = path_at(&references, 0, false) else {
-            self.push_finding(FormatFindingKind::UnlinkedHead, bullet.position);
-            return;
-        };
-        let head_end = references[0].end;
-        if text[head_end..].starts_with('\'') {
+        let is_possessive =
+            path_at(&references, 0, true).is_some() && text[references[0].end..].starts_with('\'');
+        if is_possessive {
             let call_status = if status == BulletStatus::Placed {
                 BulletStatus::Misplaced
             } else {
@@ -554,6 +615,11 @@ impl SectionReader<'_> {
             self.read_call_bullet(bullet, call_status);
             return;
         }
+        let Some(head) = path_at(&references, 0, false) else {
+            self.push_finding(FormatFindingKind::UnlinkedHead, bullet.position);
+            return;
+        };
+        let head_end = references[0].end;
         if let Some((inner, outer)) = old_converted_head(text, &references, &head) {
             self.push_finding(
                 FormatFindingKind::OldConvertedHead {
@@ -804,6 +870,20 @@ fn path_at(references: &[Reference], start: usize, allows_code: bool) -> Option<
 
 /// # Returns
 ///
+/// An `as` clause with `as_targets` as written, such as ``, as [`E::A`] or [`E::B`]``, or nothing
+/// if [`None`].
+fn quoted_as_clause(as_targets: Option<&Vec<SymbolPath>>) -> String {
+    as_targets.map_or_default(|targets| {
+        let links: Vec<String> = targets
+            .iter()
+            .map(|target| format!("[`{target}`]"))
+            .collect();
+        format!("{AS_CLAUSE}{}", links.join(" or "))
+    })
+}
+
+/// # Returns
+///
 /// The paths of the references that start `text`, one after another joined by [`HEAD_SEPARATORS`],
 /// up to an `as` clause: links, or also one-segment code spans if `allows_code` is set.
 fn joined_paths(text: &str, references: &[Reference], allows_code: bool) -> Vec<SymbolPath> {
@@ -1046,6 +1126,36 @@ mod tests {
         assert_eq!(section.direct_bullets, []);
         assert_eq!(section.call_bullets, []);
         assert_eq!(section.format_findings, []);
+        let nested = parse(&doc_lines(
+            "# Errors\n\n## Forwarded from values\n\n### Forwarded From Calls\n\n* [`f`]'s \
+             errors.\n\n### Forwarded from calls\n\n* [`g`]'s errors.",
+        ))
+        .expect("an errors section");
+        assert_eq!(call_callees(&nested), [("g".to_owned(), None)]);
+        assert_eq!(
+            finding_kinds(&nested),
+            [
+                (
+                    FormatFindingKind::SubsectionLevel {
+                        kind: SubsectionKind::ForwardedFromCalls,
+                        level: 3
+                    },
+                    9
+                ),
+                (
+                    FormatFindingKind::SubsectionOrder {
+                        kind: SubsectionKind::ForwardedFromCalls
+                    },
+                    9
+                ),
+            ]
+        );
+        let only_nested = parse(&doc_lines(
+            "# Errors\n\n## Forwarded from values\n\n### Forwarded From Calls\n\n* [`f`]'s errors.",
+        ))
+        .expect("an errors section");
+        assert_eq!(only_nested.call_bullets, []);
+        assert_eq!(only_nested.format_findings, []);
     }
 
     #[test]
@@ -1161,10 +1271,26 @@ mod tests {
 
     #[test]
     fn possessive_bullets_under_returned_directly_are_misplaced_calls() {
-        let section = section(&under(RETURNED_DIRECTLY, &["[`f`]'s errors."]));
+        let section = section(&under(
+            RETURNED_DIRECTLY,
+            &["[`f`]'s errors.", "`tx`'s errors."],
+        ));
         assert_eq!(section.direct_bullets, []);
-        assert_eq!(call_callees(&section), [("f".to_owned(), None)]);
-        assert_eq!(section.call_bullets[0].status, BulletStatus::Misplaced);
+        assert_eq!(
+            call_callees(&section),
+            [("f".to_owned(), None), ("tx".to_owned(), None)]
+        );
+        assert_eq!(
+            section
+                .call_bullets
+                .iter()
+                .map(|bullet| (bullet.status, bullet.is_code_span))
+                .collect::<Vec<_>>(),
+            [
+                (BulletStatus::Misplaced, false),
+                (BulletStatus::Misplaced, true)
+            ]
+        );
         assert_eq!(section.format_findings, []);
     }
 
@@ -1439,13 +1565,18 @@ mod tests {
 
     #[test]
     fn misspelled_headers_are_found_only_without_an_errors_section() {
+        let found = |text: &str| {
+            misspelled_header(&doc_lines(text))
+                .map(|doc_section| (doc_section.header, doc_section.level))
+        };
         assert_eq!(
-            misspelled_header(&doc_lines("Does.\n\n# Errors:\n\n* [`E::A`] if a.")),
-            Some(Position { line: 3, column: 1 })
+            found("Does.\n\n# Errors:\n\n* [`E::A`] if a."),
+            Some((Position { line: 3, column: 1 }, 1))
         );
         assert_eq!(
-            misspelled_header(&doc_lines("# Errors\n\nA.\n\n# Errors:\n\nB.")),
-            None
+            found("Does.\n\n## Errors :\n\n* [`E::A`] if a."),
+            Some((Position { line: 3, column: 1 }, 2))
         );
+        assert_eq!(found("# Errors\n\nA.\n\n# Errors:\n\nB."), None);
     }
 }
