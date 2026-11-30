@@ -928,12 +928,11 @@ and C](rules/errors-doc.md#pending-phases-b-and-c).
    header, which gets a finding that names the header's level.
 6. A trait method declaration (`FnItem::is_declaration`) gets `contract_findings`: its section is
    a contract, either only a `Returned directly` subsection, whose heads aren't compared with any
-   body, or exactly `IMPLEMENTATIONS_SENTENCE`. Prose before the subsections other than the old
-   intro, which has its own format finding, is reported, as are a call bullet and an old
-   `Forwards` bullet, whose format message names the contract instead of `Forwarded from calls`.
-7. A fn without a scanned block, such as an `impl Future` fn without an async tail, and a section in
-   the old format get only the section's format findings. So an old-format section gets exactly one
-   finding until it is migrated.
+   body, or exactly `IMPLEMENTATIONS_SENTENCE`. Prose before the subsections is reported, as are a
+   call bullet and a `Forwards` bullet, whose format message names the contract instead of
+   `Forwarded from calls`.
+7. A fn without a scanned block, such as an `impl Future` fn without an async tail, gets only the
+   section's format findings.
 8. Any other fn's block is scanned by `body::scan`, and `FnCheck::findings` compares the section
    with the body's facts.
 
@@ -1069,21 +1068,21 @@ The [parameter sections](#parameter-sections) split their lists at `follows_pros
 
 The section's `SectionShape`:
 
-* `OldFormat`, when no part has a known title and the preamble starts with `Returns an error if:`
-  or has a top-level bullet. It gets one `OldFormat { has_intro }` format finding at its first
-  line, and no bullets. `has_intro` tells whether the section starts with the exact intro, which
-  the message then says to replace.
 * `Subsections`, when the split found a subsection, known or not.
-* `ProseOnly { is_contract_sentence }`, for prose only, and whether it is exactly
-  `IMPLEMENTATIONS_SENTENCE`.
+* `NoSubsections { is_contract_sentence }`, for prose or bullets without a subsection, and whether
+  the content is exactly `IMPLEMENTATIONS_SENTENCE`. It documents nothing, so the body's error
+  sources are reported as missing beside the section's own finding.
 * `Empty`.
+
+The preamble's top-level bullets, before the first subsection or in a section without subsections,
+each get a `BulletOutsideSubsection` finding and document nothing. `Returns an error if:` has no
+meaning of its own: it is preamble prose like any other.
 
 `SectionReader::read_subsection` reads each subsection of a `Subsections` section: an unknown title
 gets a finding and is read as the title it resembles, or not at all; a wrong level, an order
 violation and a second subsection of a kind get findings, and the second's bullets join the first's;
 an empty `Returned directly` or `Forwarded from calls`, and a `Forwarded from values` without
-content, get findings. `Returns an error if:` and bullets in the preamble get findings; other
-preamble prose is kept in `preamble_prose` for the contract check. `Forwarded from values` content
+content, get findings. Preamble prose is kept in `preamble_prose` for the contract check. `Forwarded from values` content
 and the prose of every subsection aren't read. A header deeper than a `Forwarded from values` header
 that `split` takes for a subsection because its title resembles a known one, such as
 `### Forwarded From Calls`, is content of `Forwarded from values` unless its title is exact.
@@ -1097,8 +1096,8 @@ status, position }`:
 * A link or a one-segment code span at the bullet's start followed by `'` documents a call, which
   `read_call_bullet` reads as misplaced.
 * The head is a link at the bullet's start, or the bullet gets `UnlinkedHead`.
-* ` converted from [`, ` wrapping [`, ` (wrapped in [` and ` (as [` after the head are the old
-  converted forms: `OldConvertedHead` with the inner and outer errors, documented as the inner one
+* ` converted from [`, ` wrapping [`, ` (wrapped in [` and ` (as [` after the head are the
+  converted forms that the `as` clause replaces: `OldConvertedHead` with the inner and outer errors, documented as the inner one
   `as` the outer one.
 * Heads joined by `or`, `and` or commas get `MultipleHeads`, and each is documented.
 * An `as` clause, `, as [` followed by targets joined by ` or `, gives `as_targets`. A target that
@@ -2006,7 +2005,7 @@ Messages quote a call bullet's reference as written, a link or a code span
 Misplaced bullets are reported at the bullet with the subsection they belong to, unless a placement
 reported them. A misplaced head under `Forwarded from calls` that pairs with no error but names a
 callee in `callee_heads`, or an error a call's error is mapped into (`mapped_call_of`), beside the
-call's bullet, is reported for removal instead (`misplaced_direct_finding`). A `ProseOnly` or
+call's bullet, is reported for removal instead (`misplaced_direct_finding`). A `NoSubsections` or
 `Empty` section in a fn whose body isn't infallible gets a no-subsection finding, and the comparison
 still runs, so each missing finding names its bullet.
 
@@ -2031,7 +2030,7 @@ rule reuses the model of `errors-doc` and adds no analysis of its own:
    description and, for a nested site, the scope's kind in its message.
 
 The rule reads neither the section's bullets nor the relaxation flags, so it is independent of
-what `errors-doc` keeps or reports. It checks a section of any shape, old format included. The
+what `errors-doc` keeps or reports. It checks a section of any shape. The
 errors of confirmed sites go under `## Forwarded from values`, whose content `errors-doc` doesn't
 read; requiring that subsection, and dropping the relaxations of `errors-doc` beside opaque sites,
 are phase B of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).

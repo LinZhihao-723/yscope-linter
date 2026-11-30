@@ -42,13 +42,13 @@ its name or code.
 > [!IMPORTANT]
 > `errors-doc` (`DOC002`) checks a new `# Errors` format, phase A of
 > [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23). A run that passed
-> before fails until its sections are migrated; see [Migrating from the old
-> format](docs/rules/errors-doc.md#migrating-from-the-old-format):
+> before fails until its sections are rewritten in [the section
+> format](docs/rules/errors-doc.md#the-section-format):
 >
 > * The `Returns an error if:` list is replaced by the subsections `## Returned directly`,
->   `## Forwarded from calls` and `## Forwarded from values`. A section in the old format gets one
->   finding that says how to migrate it, and no other finding until it is migrated, so a
->   statement-level `allow(errors-doc)` in its fn is reported as unused (`LNT003`) until then.
+>   `## Forwarded from calls` and `## Forwarded from values`, and isn't recognized: a section
+>   without subsections documents nothing, so each of its bullets is reported as outside the
+>   subsections, and each error that its fn returns or forwards is reported as missing.
 > * ``Forwards [`f`]'s return values on failure.`` becomes ``[`f`]'s errors.`` under
 >   `## Forwarded from calls`. Prose links, links in a condition and variant bullets no longer
 >   document a forwarded call: a call whose errors are mapped, such as with `.map_err(Error::Sql)`,

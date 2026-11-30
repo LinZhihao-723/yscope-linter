@@ -62,10 +62,7 @@ fn load(path: &str) -> Result<Config, Error> {
 ```
 
 > [!IMPORTANT]
-> This format replaces the `Returns an error if:` list with its
-> ``Forwards [`f`]'s return values on failure.`` bullets. A section in the old format gets one
-> finding that says how to migrate it; see [Migrating from the old
-> format](#migrating-from-the-old-format). The format is phase A of
+> The format is phase A of
 > [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23). The parts that
 > phases B and C change are listed in [Pending: phases B and C](#pending-phases-b-and-c).
 
@@ -78,7 +75,6 @@ fn load(path: &str) -> Result<Config, Error> {
 * [How calls and errors are matched to bullets](#how-calls-and-errors-are-matched-to-bullets)
 * [The reverse checks](#the-reverse-checks)
 * [Diagnostics](#diagnostics)
-* [Migrating from the old format](#migrating-from-the-old-format)
 * [Pending: phases B and C](#pending-phases-b-and-c)
 * [Known limits and when to suppress](#known-limits-and-when-to-suppress)
 
@@ -213,10 +209,10 @@ trait Store {
 }
 ```
 
-A section with both, with any other prose, with another subsection, or with a forwarded call under
-`Returned directly` is reported. A section in the old format gets the old-format finding, worded for
-a contract. Whether an implementation's errors match the declaration's contract isn't checked:
-implementations are usually in other files.
+A section with both, with any other prose, with a bullet outside the subsection, with another
+subsection, or with a forwarded call under `Returned directly` is reported. Whether an
+implementation's errors match the declaration's contract isn't checked: implementations are usually
+in other files.
 
 ```rust
 trait Store {
@@ -355,21 +351,16 @@ content is still compared with the body:
   first's.
 * A `Returned directly` or `Forwarded from calls` subsection without a bullet, and a
   `Forwarded from values` subsection without content.
-* `Returns an error if:` before the subsections, and a bullet before the first subsection, which
-  documents nothing.
+* A bullet before the first subsection, or in a section without subsections, which documents
+  nothing.
 
 Prose before the first subsection is allowed and ignored, except in a
 [trait method declaration](#trait-method-declarations). Within a subsection, only top-level bullets
 are read. Other paragraphs, sub-bullets, deeper headers and link reference definitions are allowed
 and ignored.
 
-A section without a subsection of a known title that starts with `Returns an error if:`, or has
-bullets, is in the old format. It gets one finding, and its bullets document nothing, so it gets no
-other finding until it is migrated, even when it has another subsection, such as `## Notes`. See
-[Migrating from the old format](#migrating-from-the-old-format).
-
-A section of prose only, without subsections, documents nothing. It is accepted in a fn whose body
-has no error source at all, where it states that the fn never fails, for example to satisfy
+A section without subsections documents nothing. Its prose is accepted in a fn whose body has no
+error source at all, where it states that the fn never fails, for example to satisfy
 `clippy::missing_errors_doc`:
 
 ```rust
@@ -501,8 +492,8 @@ statement-level `allow` confirms them.
 ```
 
 Whether the subsection must be present is [pending](#pending-phases-b-and-c): today it is neither
-required nor reported, except as the fix that the no-subsection finding suggests for a prose-only
-section of a fn whose only error sources are opaque.
+required nor reported, except as the fix that the no-subsection finding suggests for a section
+without subsections of a fn whose only error sources are opaque.
 
 ## Errors returned directly
 
@@ -1615,7 +1606,7 @@ documented.
 | `` `f` forwards errors from `g`, whose closures return [`E::V`], but `# Errors` documents neither; add "* [`g`]'s errors." under `Forwarded from calls` or "* [`E::V`] if ..." under `Returned directly` `` | A closure passed to `g` builds `E::V`, and `g` returns the closure's result. | Add either bullet. |
 | `` `f` returns the [`E`] that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds, or "* [`E`] if ..." `` | `Err(h(..))` returns an error that the helper `h` builds, and the scan can't resolve which. `E` is `h`'s return type. | Add a bullet for the error `h` builds. |
 | `` `f` returns an error that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds `` | The same, when `h`'s return type isn't known, such as for a helper in another file. | Add a bullet for the error `h` builds. |
-| `` `f` can fail, but its `# Errors` section has no subsection; document its errors under `## Returned directly` and `## Forwarded from calls` `` | A section of prose only, in a fn whose body has an error source. | Add the subsections. |
+| `` `f` can fail, but its `# Errors` section has no subsection; document its errors under `## Returned directly` and `## Forwarded from calls` `` | A section without subsections, in a fn whose body has an error source. | Add the subsections. |
 | `` `f` can fail, but its `# Errors` section has no subsection; document the errors of the values it forwards under `## Forwarded from values` `` | The same, in a fn whose only error sources are [opaque](#spawned-tasks-and-other-opaque-sources). | Add the subsection. |
 
 ### `as` clauses
@@ -1678,10 +1669,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
-| `` this `# Errors` section uses the old format; replace "Returns an error if:" with a `## Returned directly` subsection (...) and a `## Forwarded from calls` subsection (...) `` | See [Migrating from the old format](#migrating-from-the-old-format). | Migrate the section. |
-| `` this `# Errors` section uses the old format; document its errors in a `## Returned directly` subsection (...) and a `## Forwarded from calls` subsection (...) `` | The same, without the exact intro "Returns an error if:". | Migrate the section. |
-| `` remove "Returns an error if:": the subsection headings replace it `` | The old intro before the subsections. | Remove it. |
-| `` this bullet is outside the subsections and documents nothing; move it to `## Returned directly` or `## Forwarded from calls` `` | A bullet before the first subsection. | Move it. |
+| `` this bullet is outside the subsections and documents nothing; move it to `## Returned directly` or `## Forwarded from calls` `` | A bullet before the first subsection, or in a section without subsections. | Move it. |
 | `` `Returned Directly:` isn't an `# Errors` subsection; write the heading as `## Returned directly` `` | A title that differs from a known one in case or by a trailing `:`. | Fix the heading. |
 | `` `Notes` isn't an `# Errors` subsection, and its content documents nothing; use `## Returned directly`, `## Forwarded from calls` or `## Forwarded from values` `` | Another subsection title. | Use a known subsection. |
 | `` write `### Returned directly` one level below the `Errors` header, as `## Returned directly` `` | A subsection header at another level. | Fix the level. |
@@ -1690,9 +1678,9 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` `## Returned directly` documents nothing; add its bullets or remove the subsection `` | An empty subsection. | Remove it. |
 | `` start the bullet with a link to the error it documents, such as "* [`Error::NotFound`] if ..." `` | A `Returned directly` bullet without a linked head. | Link the error. |
 | `` a bullet documents one error; write a bullet for each of [`E::A`] and [`E::B`] `` | Several heads in one bullet. | Split the bullet. |
-| `` write the converted error as "* [`X::V`], as [`E`], if ..." `` | An old converted head: `converted from`, `wrapping`, `(wrapped in ..)` or `(as ..)`. | Use the `as` clause. |
-| `` write "* [`g`]'s errors." under `## Forwarded from calls` `` | A bullet in the old `Forwards ..` wording. A parameter keeps its code span, as "* `tx`'s errors.". | Use the new wording. |
-| `` name the function whose errors are forwarded, as "* [`path::to::func`]'s errors." under `## Forwarded from calls` `` | An old `Forwards ..` bullet without a possessive link. | Name the function. |
+| `` write the converted error as "* [`X::V`], as [`E`], if ..." `` | A head with `converted from`, `wrapping`, `(wrapped in ..)` or `(as ..)` after it. | Use the `as` clause. |
+| `` write "* [`g`]'s errors." under `## Forwarded from calls` `` | A bullet that starts with `Forwards`, such as ``* Forwards [`g`]'s return values on failure.``. A parameter keeps its code span, as "* `tx`'s errors.". | Use the wording. |
+| `` name the function whose errors are forwarded, as "* [`path::to::func`]'s errors." under `## Forwarded from calls` `` | A bullet that starts with `Forwards`, without a possessive link. | Name the function. |
 | `` this bullet names no function; write "* [`path::to::func`]'s errors." `` | A `Forwarded from calls` bullet that doesn't start with a link or a code span. | Name the function. |
 | `` this bullet names no function; write "* `decode`'s errors." `` | The same, when a code span in the bullet names a parameter of the fn. | Forward the parameter with a code span. |
 | `` a code span names a parameter, but `f` has no parameter `load`; link the function, as "* [`load`]'s errors." `` | A `Forwarded from calls` bullet that starts with a code span naming no parameter of the fn. | Link the function. |
@@ -1710,8 +1698,6 @@ The subsection headings in the messages use the section's level, such as `###` u
 /// Submits a job.
 ///
 /// # Errors
-///
-/// Returns an error if:
 ///
 /// ## Forwarded from calls
 ///
@@ -1737,15 +1723,14 @@ fn submit(request: Request) -> Result<(), Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:5:1: DOC002 errors-doc: remove "Returns an error if:": the subsection headings replace it
-example.rs:9:1: DOC002 errors-doc: write "* [`validate`]'s errors." under `## Forwarded from calls`
-example.rs:10:1: DOC002 errors-doc: write "* [`normalize`]'s errors.", followed by ", as [`E::V`]" if the errors are mapped explicitly
-example.rs:11:1: DOC002 errors-doc: name each `as` target with an intra-doc link, such as ", as [`Error::Sql`]"
-example.rs:12:1: DOC002 errors-doc: [`sqlx::Error`] documents an error rather than a forwarded call; move it to `Returned directly`
-example.rs:13:1: DOC002 errors-doc: "[`tokio::task::JoinHandle`]'s errors" names a type, not a function; name the function whose errors are forwarded, or write "* [`tokio::task::JoinHandle`] if ..." under `## Returned directly` for an error the fn returns
-example.rs:15:1: DOC002 errors-doc: the subsections go in the order `## Returned directly`, `## Forwarded from calls`, `## Forwarded from values`; move `## Returned directly` up
-example.rs:15:1: DOC002 errors-doc: write `### Returned directly` one level below the `Errors` header, as `## Returned directly`
-example.rs:17:1: DOC002 errors-doc: a bullet documents one error; write a bullet for each of [`Error::Empty`] and [`Error::Invalid`]
+example.rs:7:1: DOC002 errors-doc: write "* [`validate`]'s errors." under `## Forwarded from calls`
+example.rs:8:1: DOC002 errors-doc: write "* [`normalize`]'s errors.", followed by ", as [`E::V`]" if the errors are mapped explicitly
+example.rs:9:1: DOC002 errors-doc: name each `as` target with an intra-doc link, such as ", as [`Error::Sql`]"
+example.rs:10:1: DOC002 errors-doc: [`sqlx::Error`] documents an error rather than a forwarded call; move it to `Returned directly`
+example.rs:11:1: DOC002 errors-doc: "[`tokio::task::JoinHandle`]'s errors" names a type, not a function; name the function whose errors are forwarded, or write "* [`tokio::task::JoinHandle`] if ..." under `## Returned directly` for an error the fn returns
+example.rs:13:1: DOC002 errors-doc: the subsections go in the order `## Returned directly`, `## Forwarded from calls`, `## Forwarded from values`; move `## Returned directly` up
+example.rs:13:1: DOC002 errors-doc: write `### Returned directly` one level below the `Errors` header, as `## Returned directly`
+example.rs:15:1: DOC002 errors-doc: a bullet documents one error; write a bullet for each of [`Error::Empty`] and [`Error::Invalid`]
 ```
 
 A bullet that names no function documents nothing, so its call is reported as missing too:
@@ -1773,13 +1758,12 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
-| `` a trait method declaration's `# Errors` section is either only a `## Returned directly` subsection or exactly "Implementations document their errors." `` | A declaration's section with other prose, or empty. | Use one of the two forms. |
+| `` a trait method declaration's `# Errors` section is either only a `## Returned directly` subsection or exactly "Implementations document their errors." `` | A declaration's section without subsections and with other content, or empty. | Use one of the two forms. |
 | `` ... is either only a `## Returned directly` subsection or exactly "Implementations document their errors.", not both; remove one `` | The sentence and a subsection. | Keep one. |
 | `` ... is either only a `## Returned directly` subsection or exactly "Implementations document their errors."; remove the prose before the subsections `` | Other prose before a declaration's subsections. | Remove the prose. |
 | `` a trait method declaration's contract has only a `## Returned directly` subsection; remove `## Forwarded from calls` `` | Another subsection in a declaration. | Remove it. |
 | `` a trait method declaration's contract lists errors, not forwarded calls; replace "[`g`]'s errors" with the errors it returns `` | A forwarded call under a declaration's `Returned directly`. | List the errors. |
-| `` a trait method declaration's contract lists errors, not forwarded calls; replace this bullet with the errors the method returns `` | An old `Forwards [`g`]'s ..` bullet in a declaration. | List the errors. |
-| `` this `# Errors` section uses the old format; a trait method declaration's `# Errors` section is either only a `## Returned directly` subsection or exactly "Implementations document their errors." `` | A declaration's section in the old format. | Use one of the two forms. |
+| `` a trait method declaration's contract lists errors, not forwarded calls; replace this bullet with the errors the method returns `` | A bullet that starts with `Forwards` in a declaration. | List the errors. |
 
 ### Other diagnostics
 
@@ -1790,66 +1774,6 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
 * `` parse-error: can't tell whether this file is a `#[cfg(test)]` module: ... ``: the rule skips
   test code, and the parent file can't be read or parsed. See [Which fns are
   checked](#which-fns-are-checked).
-
-## Migrating from the old format
-
-A section in the old format, a `Returns an error if:` list, gets one finding at its first line, and
-no other finding until it is migrated:
-
-```rust
-/// Loads the config.
-///
-/// # Errors
-///
-/// Returns an error if:
-///
-/// * [`Error::NotFound`] if `path` is empty.
-/// * Forwards [`read_file`]'s return values on failure.
-fn load(path: &str) -> Result<Config, Error> {
-    if path.is_empty() {
-        return Err(Error::NotFound);
-    }
-    let text = read_file(path)?;
-    parse(&text)
-}
-```
-
-```console
-$ yscope-linter example.rs
-example.rs:5:1: DOC002 errors-doc: this `# Errors` section uses the old format; replace "Returns an error if:" with a `## Returned directly` subsection ("* [`E::V`] if ..." for each error the fn builds) and a `## Forwarded from calls` subsection ("* [`f`]'s errors." for each forwarded call, with ", as [`E::V`]" when it is mapped explicitly)
-```
-
-Migrate it in two steps. First, mechanically, by bullet kind:
-
-| Old | New |
-| --- | --- |
-| `Returns an error if:` | Removed: the subsection headings replace it. |
-| ``* [`E::V`] if ..``, also with condition sub-bullets or `when`/`for`/`unless` conditions | The same bullet under `## Returned directly`. |
-| ``* [`A`], [`B`] or [`C`] if ..`` | One bullet per variant. |
-| ``* Forwards [`f`]'s return values on failure.`` | ``* [`f`]'s errors.`` under `## Forwarded from calls`. |
-| ``* Forwards [`f`]'s return values as [`E::V`] on failure.`` | ``* [`f`]'s errors, as [`E::V`].`` |
-| ``* Forwards [`f`]'s return values on failure, except [`E::X`].`` | ``* [`f`]'s errors, except [`E::X`], which it handles.`` |
-| ``* Forwards [`a`] and [`b`]'s return values ..``, or `Forwards the return values of:` with sub-bullets | One bullet per function. |
-| ``* Forwards `tx`'s return values on failure.`` | ``* `tx`'s errors.`` |
-| ``* [`Error`] converted from [`X::V`] if ..``, ``* [`E::P`] wrapping [`X::V`] if ..`` | ``* [`X::V`], as [`Error`], if ..``, ``* [`X::V`], as [`E::P`], if ..`` |
-| ``* [`anyhow::Error`] if ..`` for `bail!`/`ensure!` | The same bullet under `## Returned directly`. |
-| `# Errors:` | `# Errors`. |
-| A trait declaration's ``Implementations must document their error conditions.`` or ``Returns an [`X`] on failure.`` | ``Implementations document their errors.``, or a `## Returned directly` subsection with an ``[`X`] if ..`` bullet. |
-| The prose-only ``This method does not currently return an error.`` of an infallible fn | Unchanged. |
-
-Then the new findings show what needs the body:
-
-* A variant bullet that documents a mapped call, such as ``[`Error::Sql`] if the query fails.`` for
-  `.map_err(Error::Sql)`, becomes ``* [`f`]'s errors, as [`Error::Sql`].`` under
-  `Forwarded from calls`.
-* A link in a condition that documented a forwarded call no longer documents it: add a bullet for
-  the call.
-* An explicit mapping, such as `.map_err(Into::into)`, `X::from` or a `.context(..)` outside an
-  `anyhow` fn, needs an `as` clause; an implicit `?` needs none.
-* An unresolved mapper needs ``, as [`E::V`]`` with what it builds.
-* Bullets that cover both `bail!` conditions and `.context(..)` calls are split: the conditions
-  under `Returned directly`, the calls under `Forwarded from calls`.
-* The errors of values the rule can't attribute go under `## Forwarded from values`.
 
 ## Pending: phases B and C
 
@@ -1892,9 +1816,6 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   one naming the closure's errors, until [phase C](#pending-phases-b-and-c) checks such closures.
   An adaptor of a closure value that converts or adds a context, such as
   `retry(|| read(p).context(..))?`, maps the call as it maps `read`.
-* A section in the old format gets only its migration finding, so a statement-level
-  `allow(errors-doc)` in the fn covers nothing and is reported as an unused suppression until the
-  section is migrated.
 * A binding of a sink call without a type annotation, such as
   `let ids = items.map(parse).collect::<Result<Vec<_>, _>>(); ids?`, forwards the sink, `collect`,
   instead of `parse`. Apply `?` to the sink itself, which forwards `parse`.
