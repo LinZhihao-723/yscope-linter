@@ -22,7 +22,7 @@ packages of a cargo workspace, or only the lines a pull request changes.
 | Code | Name | What it checks |
 | ---- | ---- | -------------- |
 | `DOC001` | [`comment-greedy-wrap`](docs/rules/comment-greedy-wrap.md) | Every `//`, `///` and `//!` comment paragraph is filled greedily to the width (100 columns by default). |
-| `DOC002` | [`errors-doc`](docs/rules/errors-doc.md) | The `# Errors` section of a fn's docstring documents every error the fn returns directly and every function whose errors it forwards, and nothing it doesn't. |
+| `DOC002` | [`errors-doc`](docs/rules/errors-doc.md) | The `# Errors` section of a fn's docstring documents every error the fn returns directly under `## Returned directly`, every function whose errors it forwards under `## Forwarded from calls`, with an `as` clause for an explicit mapping, and nothing it doesn't; `## Forwarded from values` holds the errors it can't attribute. |
 | `DOC003` | [`type-params-doc`](docs/rules/type-params-doc.md) | A documented item with generic parameters has a `# Type Parameters` section with one bullet per type, lifetime and const parameter, and nothing else. |
 | `DOC004` | [`trait-params-doc`](docs/rules/trait-params-doc.md) | A documented trait method declaration has a `# Parameters` section with one bullet per parameter, and no other item has a `# Parameters` section. |
 | `DOC005` | [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md) | Every error site of a documented fn whose source `errors-doc` can't name, such as `res?` on a variable, is confirmed by a statement-level `allow` with a reason. |
@@ -40,6 +40,37 @@ suppression comment that gives a reason. See [Suppression comments](docs/suppres
 its name or code.
 
 > [!IMPORTANT]
+> `errors-doc` (`DOC002`) checks a new `# Errors` format, phase A of
+> [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23). A run that passed
+> before fails until its sections are migrated; see [Migrating from the old
+> format](docs/rules/errors-doc.md#migrating-from-the-old-format):
+>
+> * The `Returns an error if:` list is replaced by the subsections `## Returned directly`,
+>   `## Forwarded from calls` and `## Forwarded from values`. A section in the old format gets one
+>   finding that says how to migrate it, and no other finding until it is migrated.
+> * ``Forwards [`f`]'s return values on failure.`` becomes ``[`f`]'s errors.`` under
+>   `## Forwarded from calls`. Prose links, links in a condition and variant bullets no longer
+>   document a forwarded call: a call whose errors are mapped, such as with `.map_err(Error::Sql)`,
+>   needs ``[`f`]'s errors, as [`Error::Sql`].``, and a head under `## Returned directly` for the
+>   mapped variant is reported as misplaced.
+> * The `as` clause is required for an explicit mapping and rejected for an implicit `?`:
+>   `.map_err(Into::into)` and `.map_err(X::from)` need ``as [`E`]`` or ``as [`X`]``,
+>   `.context(..)` outside an `anyhow` fn needs ``as [`anyhow::Error`]``, an unresolved mapper needs
+>   an `as` clause with a link, and an explicitly converted error needs
+>   ``[`X::V`], as [`E`], if ..`` under `## Returned directly`.
+> * `Result<T>` in a file that imports `use anyhow::Result;` is an `anyhow` fn, as
+>   `anyhow::Result<T>` is.
+> * A trait method declaration's section is either only a `## Returned directly` subsection or
+>   exactly `Implementations document their errors.`; other prose is reported.
+> * An `# Errors:` header with a colon is reported, the merged "lists N variants ... and forwards"
+>   finding is replaced by its stale and missing findings, and every `errors-doc` message is
+>   reworded, so a parser of the messages needs updating.
+>
+> Phases B and C of #23 follow: the presence rule of `## Forwarded from values` and the removal of
+> the relaxations beside opaque sites, then closures passed to calls, spawned tasks and pass-through
+> helpers.
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >
@@ -53,8 +84,7 @@ its name or code.
 >   `allow-file(DOC)`, no longer names it, is an `invalid-suppression` for it too, and still covers
 >   the set's other rules.
 > * `errors-doc` now names the source of forwarding shapes that it treated as opaque before, so a fn
->   that forwards a call through one of them may get a new finding that asks for a Forwards or
->   variant bullet:
+>   that forwards a call through one of them may get a new finding that asks for a bullet:
 >   * `match` and `if let` arms on a call: catch-all and guarded forwarding arms, such as `r => r`
 >     while no earlier arm such as `Err(_)` takes every error, and `Err(e) if c => Err(e)`;
 >     `Err(e @ ..)`, `Err(e.clone())`, `Err(e)?`, `Err(e.context(..))` and
@@ -82,25 +112,24 @@ its name or code.
 >     it builds; and a conversion of an `Err(..)` value, such as
 >     `Err(Error::Variant).map_err(Into::into)?`, which returns the variant.
 > * Where such a shape was a fn's only opaque site, the fn's bullets lose the relaxation that the
->   opaque site gave them, so a Forwards or variant bullet that it kept may now be stale. So may a
->   Forwards bullet beside a `#` interpolation in `quote!`, which is no longer an opaque site, and a
+>   opaque site gave them, so a bullet that it kept may now be stale. So may a
+>   `Forwarded from calls` bullet beside a `#` interpolation in `quote!`, which is no longer an opaque site, and a
 >   variant bullet beside a literal or message error such as `Err(())` or `.ok_or_else(|| 0)`,
 >   which needs no bullet.
 > * `Err(e).map_err(f)` in a forwarding arm, such as `Err(e) => Err(e).map_err(Error::Wrap)` in a
 >   `match load()`, maps `load`'s error as `load().map_err(Error::Wrap)` does, instead of returning
->   `Error::Wrap` directly. A fn that documents neither is asked for either bullet, and a Forwards
->   bullet for `load` now documents it.
+>   `Error::Wrap` directly, and a bullet for `load` with ``as [`Error::Wrap`]`` documents it.
 > * A pattern binding, such as the `r` of `for r in rx`, or a closure parameter, such as the `r` of
 >   `|r| { r?; .. }`, hides an outer `let r = load();`, so a `?` on it is an opaque site instead of
->   a forward of `load`, and a Forwards bullet for `load` that only it kept may now be stale.
+>   a forward of `load`, and a bullet for `load` that only it kept may now be stale.
 >
 > To migrate, confirm each site with `// yscope-linter: allow(errors-doc-opaque): <reason>` above
 > its statement or at the end of the line of the site, or name its source, such as with
-> `.map_err(Error::Variant)?`; add the Forwards bullets that `errors-doc` now asks for, remove the
+> `.map_err(Error::Variant)?`; add the bullets that `errors-doc` now asks for, remove the
 > bullets it now reports as stale, and name the other rules of a set prefix explicitly. See
-> [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). Documenting the errors of
-> confirmed sites in a subsection of `# Errors`, and removing the relaxations of `errors-doc`'s
-> stale checks beside opaque sites, come with
+> [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). The errors of confirmed sites
+> are documented under `## Forwarded from values`; requiring that subsection, and removing the
+> relaxations of `errors-doc`'s stale checks beside opaque sites, come with phase B of
 > [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
 
 The design and the internals are in [`docs/design.md`](docs/design.md).

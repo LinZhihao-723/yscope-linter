@@ -82,9 +82,9 @@ its lines the same way:
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`Store::insert`]'s return values on failure.
+/// * [`Store::insert`]'s errors.
 fn run(&self, job: Job) -> Result<(), Error> {
     self.store.insert(&job)?;
     // yscope-linter: allow(errors-doc): the audit log documents its own errors, and the caller
@@ -187,9 +187,9 @@ too:
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`Store::insert`]'s return values on failure.
+/// * [`Store::insert`]'s errors.
 fn run(&self, job: Job) -> Result<(), Error> {
     self.store.insert(&job)?;
     // yscope-linter: allow(errors-doc): the audit log documents its own errors
@@ -210,10 +210,10 @@ If the statement has no finding, the `allow` is unused, and the message names th
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`Store::insert`]'s return values on failure.
-/// * Forwards [`Audit::record`]'s return values on failure.
+/// * [`Store::insert`]'s errors.
+/// * [`Audit::record`]'s errors.
 fn run(&self, job: Job) -> Result<(), Error> {
     self.store.insert(&job)?;
     // yscope-linter: allow(errors-doc): the audit log documents its own errors
@@ -240,9 +240,9 @@ An `allow` inside a statement covers only the next line, since no statement star
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`Store::insert`]'s return values on failure.
+/// * [`Store::insert`]'s errors.
 fn run(&self, job: Job) -> Result<(), Error> {
     self.store.insert(&job)?;
     self.audit
@@ -256,7 +256,7 @@ fn run(&self, job: Job) -> Result<(), Error> {
 ```console
 $ yscope-linter example.rs
 example.rs:11:9: LNT003 unused-suppression: this suppression of errors-doc covers no finding on line 12; remove it
-example.rs:13:15: DOC002 errors-doc: `run` forwards errors from `record`, but `# Errors` does not list it; add "* Forwards [`record`]'s return values on failure."
+example.rs:13:15: DOC002 errors-doc: `run` forwards errors from `record`, but `Forwarded from calls` has no bullet for it; add "* [`record`]'s errors."
 ```
 
 The statements inside a macro's body, such as the body of `select!` or `stream!`, aren't found,
@@ -271,9 +271,9 @@ An `allow` above a fn's docstring, or between the docstring and the `fn` line, c
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards the callback's return values on failure.
+/// * The callback's errors.
 // yscope-linter: allow(errors-doc): the errors come from the callback the caller provides
 fn run(callback: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
     callback()?;
@@ -343,9 +343,9 @@ Among the attributes and doc comments of a fn:
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`Store::insert`]'s return values on failure.
+/// * [`Store::insert`]'s errors.
 // yscope-linter: allow-item(errors-doc): the audit log documents its own errors
 #[inline]
 fn run(&self, job: Job) -> Result<(), Error> {
@@ -417,9 +417,9 @@ One `allow-start` can open regions for both rules, which separate `allow-end`s c
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`open`]'s return values on failure.
+/// * [`open`]'s errors.
 fn load() -> Result<(), Error> {
     read()
 }
@@ -470,9 +470,9 @@ its name, `errors-doc-opaque`, or its code, `DOC005`, and covers one statement c
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from values
 ///
-/// * [`Error`] if the store's pending or flush result is an error.
+/// * The errors of the store's pending and flush results.
 fn f(store: &Store) -> Result<(), Error> {
     // yscope-linter: allow(errors-doc-opaque): becomes `Error::Pending` through `From`
     let pending = store.pending?;

@@ -14,9 +14,9 @@ a suppression that covers its statement confirms it, with a reason.
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`Store::open`]'s return values on failure.
+/// * [`Store::open`]'s errors.
 fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
     let cursor = store.open()?;
     let pending = store.pending;
@@ -35,18 +35,21 @@ example.rs:13:22: DOC005 errors-doc-opaque: `res?` forwards an item of `cursor`,
 ```
 
 The `pending?` site sends its error to the fn's caller, so the reviewer checks that `# Errors`
-documents it, here with a bullet for the fn's own error type, and confirms the site. The `res?` site
-sends its error to an item of the returned iterator, so its confirmation says where that error goes:
+documents it, here under `## Forwarded from values`, and confirms the site. The `res?` site sends its
+error to an item of the returned iterator, so its confirmation says where that error goes:
 
 ```rust
 /// Streams the messages.
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * [`Error`] if the store has a pending error.
-/// * Forwards [`Store::open`]'s return values on failure.
+/// * [`Store::open`]'s errors.
+///
+/// ## Forwarded from values
+///
+/// * The store's pending error, as [`Error::Pending`].
 fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
     let cursor = store.open()?;
     let pending = store.pending;
@@ -270,7 +273,7 @@ The rule is new and runs by default. To migrate a workspace:
 
 1. Run the linter, and for each opaque site, decide where its errors go.
 2. Where the source can be named, rewrite the site so that `errors-doc` checks it, such as
-   `res.map_err(Error::Mongo)?`, and document it in the `Returns an error if:` list.
+   `store.next().map_err(Error::Mongo)?`, and document it under `## Forwarded from calls`.
 3. Otherwise check that the errors are documented where they go, in `# Errors` for a site at the
    fn's own depth, and confirm the site with `// yscope-linter: allow(errors-doc-opaque): <reason>`
    above its statement, or at the end of the line of the site.
@@ -279,11 +282,12 @@ The rule is new and runs by default. To migrate a workspace:
    and a fn-header `allow(DOC)`, name the set's other rules, such as
    `allow-file(DOC001, DOC002, DOC003, DOC004, DOC006)`.
 
-A confirmed site's errors are still documented in the `Returns an error if:` list, and `errors-doc`
-still relaxes its stale checks beside opaque sites, as [Spawned tasks and other opaque
-sources](errors-doc.md#spawned-tasks-and-other-opaque-sources) describes. Documenting the errors of
-confirmed sites in a subsection of `# Errors`, and removing those relaxations, come with
-[y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
+A confirmed site's errors are documented under `## Forwarded from values`, whose content
+`errors-doc` doesn't read; see [`Forwarded from values`](errors-doc.md#forwarded-from-values).
+`errors-doc` still relaxes its stale checks beside opaque sites, as [Spawned tasks and other opaque
+sources](errors-doc.md#spawned-tasks-and-other-opaque-sources) describes. Requiring the subsection
+when a fn has a confirmed site at its own depth, and removing those relaxations, come with phase B
+of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
 
 ## Known limits and when to suppress
 

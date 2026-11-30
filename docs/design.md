@@ -90,7 +90,7 @@ Goals:
 
 * No false positives on those code bases beyond a short, reviewed list, each of which is either a
   real violation or suppressed with a reason.
-* Catch the real misses: under-filled comment lines, missing `Forwards` bullets, missing variant
+* Catch the real misses: under-filled comment lines, missing call bullets, missing direct
   bullets, and stale bullets left behind by a refactor.
 * Be cheap enough to run in CI on the changed lines only, including the lines a change deleted.
 
@@ -895,14 +895,22 @@ a body returns and compares it with what its docstring says.
 
 The model has three parts:
 
-* The [section parser](#parsing-the--errors-section) turns the `# Errors` section into documented
-  variants, documented forwards and prose links.
+* The [section parser](#parsing-the--errors-section) turns the `# Errors` section into its shape,
+  the bullets of its `Returned directly` subsection (heads and `as` targets) and of its
+  `Forwarded from calls` subsection (callees and `as` targets), and format findings.
 * The [body scan](#body-scan) turns the fn body into obligations (what must be documented), opaque
   sites (where an error leaves a scope unattributed, which
   [`errors-doc-opaque`](#errors-doc-opaque) reports), and weaker facts used only to keep bullets
   from going stale.
 * The [comparison](#comparison) pairs the two sides with the [matching
-  rules](#symbol-paths-and-matching), and reports missing and stale documentation.
+  rules](#symbol-paths-and-matching), per subsection, and reports missing, stale and misplaced
+  documentation and `as` clauses that don't fit the mapping.
+
+The format is phase A of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
+Phase B adds the presence rule of `Forwarded from values` and drops the relaxations beside opaque
+sites; phase C adds the closure heuristic for closures passed to calls, spawned tasks and the
+pass-through helper constraints. Until then, those parts behave as before: see [Pending: phases B
+and C](rules/errors-doc.md#pending-phases-b-and-c).
 
 ### Stages
 
@@ -916,11 +924,15 @@ The model has three parts:
 3. It builds the [`FileIndex`](#file-index) and its qualifier links.
 4. `items::collect` walks the file for checkable fns.
 5. For each fn, `doc_lines::collect` and `errors_section::parse` find its section. A fn without one
-   is skipped.
-6. A trait fn without a default body gets only its section's bullet format findings, without the
-   intro finding. Its section documents a contract, not a body, and a contract such as
-   "Implementations must document their error conditions." has no bullets to introduce.
-7. Any other fn's block is scanned by `body::scan`, and `FnCheck::findings` compares the section
+   is skipped, unless `errors_section::misspelled_header` finds an `# Errors:` header, which gets a
+   finding.
+6. A trait method declaration (`FnItem::is_declaration`) gets `contract_findings`: its section is
+   a contract, either only a `Returned directly` subsection, whose heads aren't compared with any
+   body, or exactly `IMPLEMENTATIONS_SENTENCE`.
+7. A fn without a scanned block, such as an `impl Future` fn without an async tail, and a section in
+   the old format get only the section's format findings. So an old-format section gets exactly one
+   finding until it is migrated.
+8. Any other fn's block is scanned by `body::scan`, and `FnCheck::findings` compares the section
    with the body's facts.
 
 Every `errors-doc` diagnostic has the whole fn as its anchor span, from its first attribute or doc
@@ -953,8 +965,14 @@ A fn is collected when its return type is a `Type::Path` whose last segment ends
 Each `FnItem` records:
 
 * `block`: the scanned block, or none for a trait fn without a default body.
-* `own_error_type`: the last segment of the `Result`'s second generic argument (`CacheError` in
-  `Result<Vec<Publication>, CacheError>`), or `anyhow::Error` for `anyhow::Result`.
+* `is_declaration`: whether the fn is a trait method without a default body. An `impl Future` fn
+  without an async tail has no block either, but isn't a declaration.
+* `own_error_type`: the `Result`'s second generic argument (`CacheError` in
+  `Result<Vec<Publication>, CacheError>`), or `anyhow::Error` for a one-argument `anyhow::Result`,
+  and for a one-argument `Result` in a file that imports `anyhow::Result` under its own name. The
+  import is found once per file, by `imports_anyhow_result`, in the `use` trees of the file and of
+  its inline modules; a rename, a glob and a type alias don't count.
+* `is_anyhow`: whether `own_error_type` is exactly `anyhow::Error`.
 * `param_names`: the parameters that are plain identifiers.
 * `callable_params`: those whose type is a fn pointer, an `impl` or `dyn` type bounded by a trait of
   `CALLABLE_TRAITS`, a type parameter with such a bound (inline or in the `where` clause), or a
@@ -997,12 +1015,13 @@ Non-literal values (`include_str!`) are skipped.
 ### Parsing the `# Errors` section
 
 `errors_section::parse` returns an `ErrorsSection`, or `None` when the docstring has no `# Errors`
-section.
+section. `errors-doc-opaque` gates on that `None` too, so `parse` returns a section of any shape.
 
 Section selection and line grouping are rule-agnostic, in `doc/section.rs`:
-`section::find(doc_lines, title)` returns a `DocSection` (header position, body line range,
-duplicate headers), and `DocSection::content` groups its body into a `SectionContent`. The rules
-below hold for any title; `errors-doc` uses `Errors`, and `tuple-returns-doc` uses `Returns`.
+`section::find(doc_lines, title)` returns a `DocSection` (header position, level, body line range,
+duplicate headers), `DocSection::content` groups its body into a `SectionContent`, and
+`DocSection::split` splits it into a preamble and subsections first. The rules below hold for any
+title; `errors-doc` uses `Errors`, and `tuple-returns-doc` uses `Returns`.
 
 Section selection:
 
@@ -1015,17 +1034,25 @@ Section selection:
 * The section ends at the next header of the same or a smaller level. Deeper headers stay in it, and
   fenced blocks inside it are skipped.
 
+`DocSection::split(doc_lines, definitions, is_subsection_title)` starts a subsection at every
+header one level below the section's, and at a deeper header whose title `is_subsection_title`
+accepts. Each runs to the next subsection header, and the lines before the first are the preamble.
+Other deeper headers stay in the part they are in, as prose. The headers right after the section
+whose titles are accepted, such as `# Returned directly` right after `# Errors`, start subsections
+too, each running to the next header of its own or a smaller level, or to the next accepted one.
+`errors-doc` accepts the three titles and those that differ from one only in case or by a trailing
+`:`.
+
 Link reference definitions are collected from the whole doc, not only the section, because they
 usually sit at the very end. A definition's target may be on the following indented lines.
 Definition lines are never bullets or prose.
 
-Inside the section, lines are grouped into prose paragraphs, top-level bullets (at the section's
-smallest bullet indent) and sub-bullets (deeper bullets, which belong to the preceding top-level
-bullet). A bullet's continuation lines are joined with one space, so a bullet split across lines,
-such as `Forwards` followed by a long link on the next line, is parsed as one string. Each top-level
-bullet also records `follows_prose`, whether a prose paragraph comes right before it, and
-`num_prose_before`, the number of prose paragraphs of the section before it. The [parameter
-sections](#parameter-sections) split their lists at `follows_prose`, and
+Inside each part, lines are grouped into prose paragraphs, top-level bullets (at the part's smallest
+bullet indent) and sub-bullets (deeper bullets, which belong to the preceding top-level bullet). A
+bullet's continuation lines are joined with one space, so a bullet split across lines is parsed as
+one string. Each top-level bullet also records `follows_prose`, whether a prose paragraph comes
+right before it, and `num_prose_before`, the number of prose paragraphs of the section before it.
+The [parameter sections](#parameter-sections) split their lists at `follows_prose`, and
 [tuple-returns-doc](#tuple-returns-doc) finds the list right after the intro by `num_prose_before`.
 
 `doc/links.rs` finds the references in a joined string, in order:
@@ -1034,46 +1061,57 @@ sections](#parameter-sections) split their lists at `follows_prose`, and
   code text.
 * `[text](target)` and `[text][ref]` with a non-code label: link references whose path is the
   target, or the definition's target.
-* `` `code` `` outside a link: a `ReferenceKind::BareCode` reference. Bare code spans count only in
-  forward bullets, where they name closure parameters such as `` `tx` ``.
+* `` `code` `` outside a link: a `ReferenceKind::BareCode` reference. A one-segment bare code span
+  starts a `Forwarded from calls` bullet for a callable parameter, such as `` `tx` ``.
 
-Each top-level bullet is classified, in this order:
+The section's `SectionShape`:
 
-1. `Forward`: starts with the word `Forwards` or `Forward`, and some reference is followed by `'s`
-   or `'`. Its paths are every reference before the first possessive, so `` [`a`] and [`b`]'s ``
-   gives both.
-2. `ForwardList`: starts with `Forwards` or `Forward`, has no possessive reference, ends with `:`,
-   and has sub-bullets. Its paths are the first reference of each sub-bullet.
-3. `ForwardUnnamed`: any other bullet that starts with `Forwards` or `Forward`. Its paths are every
-   reference in it, leniently, and it gets an unnamed-forward format finding that keeps its
-   one-segment bare code spans, so the message can suggest a parameter name.
-4. `Variant`: starts with a link reference, optionally after `Returns a ` or `Returns an `. Its head
-   paths are the link references in its head: the text up to the first ` if `, ` when `, ` for `, `
-   unless `, or a `:` that ends the bullet. Its linked paths are the link references after the head
-   and in its sub-bullets.
-5. `Other`: anything else, including a bullet that starts with a bare code span. Its references join
-   the prose links.
+* `OldFormat`, when no part has a known title and the preamble starts with `Returns an error if:`
+  or has a top-level bullet. It gets one `OldFormat` format finding at its first line, and no
+  bullets.
+* `Subsections`, when the split found a subsection, known or not.
+* `ProseOnly { is_contract_sentence }`, for prose only, and whether it is exactly
+  `IMPLEMENTATIONS_SENTENCE`.
+* `Empty`.
 
-Further rules:
+`SectionReader::read_subsection` reads each subsection of a `Subsections` section: an unknown title
+gets a finding and is read as the title it resembles, or not at all; a wrong level, an order
+violation and a second subsection of a kind get findings, and the second's bullets join the first's;
+an empty `Returned directly` or `Forwarded from calls`, and a `Forwarded from values` without
+content, get findings. `Returns an error if:` and bullets in the preamble get findings; other
+preamble prose is kept in `preamble_prose` for the contract check. `Forwarded from values` content
+and the prose of every subsection aren't read.
 
-* A `Forward` bullet whose wording deviates from the canonical form gets a non-canonical-forward
-  format finding, but keeps its paths. The wording check is `is_canonical_forward_wording`, with the
-  canonical and mapped forms in `CANONICAL_FORWARD_WORDING` and `MAPPED_FORWARD_WORDING`.
-* A forward path whose last segment is UpperCamelCase names a type, not a function. It gets a
-  forward-names-type format finding and no stale-forward check, which would only repeat it.
-* Sub-bullets of `Forward`, `Variant` and `Other` bullets are conditions, and their references
-  document no error. Text after `except` in a `Forward` bullet is ignored too.
-* Linked paths name the function a variant comes from, such as the `ensure_met` in ``*
-  [`CacheError::StaleState`] if: ... (see [`StateRequirement::ensure_met`])``. The comparison lets
-  them document a converted forward.
-* The section's first line outside fences and link definitions must start a prose paragraph that is
-  exactly `Returns an error if:`, and the section must have a top-level bullet. Otherwise the
-  section gets one non-canonical-intro format finding at that line, or at the header when the
-  section is empty.
+`read_direct_bullet` reads a `Returned directly` bullet into a `DirectBullet { head, as_targets,
+status, position }`:
 
-The resulting `ErrorsSection` holds the header position, `variant_bullets` (head paths, linked
-paths, position), `forward_bullets` (kind, paths, position), `prose_links`, `has_bullets` and the
-format findings.
+* A bullet that starts with the word `Forwards` or `Forward` gets an `OldForwardsBullet` finding,
+  and documents its first possessive reference as a call.
+* The head is a link at the bullet's start, or the bullet gets `UnlinkedHead`.
+* A head followed by `'` documents a call, which `read_call_bullet` reads as misplaced.
+* ` converted from [`, ` wrapping [`, ` (wrapped in [` and ` (as [` after the head are the old
+  converted forms: `OldConvertedHead` with the inner and outer errors, documented as the inner one
+  `as` the outer one.
+* Heads joined by `or`, `and` or commas get `MultipleHeads`, and each is documented.
+* An `as` clause, `, as [` followed by targets joined by ` or `, gives `as_targets`. A target that
+  isn't a linked path, such as `[..]`, gets `UnlinkedAsTarget`. What follows is free text.
+
+`read_call_bullet` reads a `Forwarded from calls` bullet into a `CallBullet { callee, as_targets,
+status, position }`: a link, or a one-segment code span, at the start (else `UnnamedCall`, with the
+bullet's one-segment code spans for a parameter suggestion), followed by `'s errors` (else
+`MalformedCallBullet`), an optional `as` clause, and the end, a `.` or a comma with free text.
+Several callees get `MultipleCallees`, a type-like callee gets `ForwardNamesType`, and a link
+followed by a condition marker, a `:`, an `as` clause or nothing documents an error, which
+`read_direct_bullet` reads as misplaced. `read_call_bullets` reports a plain bullet after an `as`
+bullet with `CallBulletOrder`.
+
+A bullet's `BulletStatus` is `Placed`, `Misplaced` (in the other subsection, which the comparison
+reports) or `Malformed` (with a format finding). Misplaced and malformed bullets document what they
+name, so the body's obligation isn't missing too, but get no other finding.
+
+The resulting `ErrorsSection` holds the header position and level, the shape, the first content
+position, the preamble prose, the subsection headers, the direct and call bullets, and the format
+findings.
 
 ### Symbol paths and matching
 
@@ -1118,9 +1156,10 @@ file imports `YamlConfig` and never names it again. But `Storage::load()?` docum
 [`Cache::load`] `` stays unpaired, which is a missing forward plus a stale one. A fn that calls both
 `A::new` and `B::new` and documents both still has each paired with its own bullet.
 
-Each fact and documented path carries a key, and `pair` returns the sets of paired keys on each
-side. A fact's key names its obligation and error. A documented path's key names its variant bullet,
-its forward bullet and path, or the prose. So the callers never align parallel vectors by index.
+Each fact and documented path carries a key, and `pair` returns the set of paired documented keys
+and the set of paired (fact, documented) key pairs. A fact's key names its obligation and error, or
+its obligation for a callee. A documented path's key is its bullet's index among the direct or the
+call bullets. So the callers never align parallel vectors by index.
 
 ### File index
 
@@ -1136,7 +1175,7 @@ its forward bullet and path, or the prose. So the callers never align parallel v
 * `is_called(name)`: whether the file calls `name`, as the last segment of a call path, a method
   name, or an identifier followed by a parenthesized group inside a macro body.
 * The trait names, `use` imports and aliases of `qualifier_links()`.
-* The `From` conversions between error types, and the enums the file declares.
+* The `From` conversions between error types.
 
 A conversion comes from either of two declarations:
 
@@ -1146,15 +1185,10 @@ A conversion comes from either of two declarations:
   variants are unknown. An impl whose `S` is a type parameter is ignored.
 * A variant `V` of an enum `T` with a `#[from]` field of type `S` converts `S` into `T::V`.
 
-Two lookups use them:
-
-* `convert(source_type, target)`: the variants that converting an error of `source_type` into
-  `target` builds. Sources match by last segment, and by qualifier when both are qualified, so
-  `std::io::Error` matches a `#[from] io::Error`. It is `None` when no conversion matches or the
-  match has unknown variants.
-* `conversion_variants_into(target)`: every variant that some conversion into `target` builds. It is
-  `None` when the file doesn't declare `target` as an enum, or some conversion into it has unknown
-  variants.
+`convert(source_type, target)` looks them up: the variants that converting an error of
+`source_type` into `target` builds. Sources match by last segment, and by qualifier when both are
+qualified, so `std::io::Error` matches a `#[from] io::Error`. It is `None` when no conversion matches
+or the match has unknown variants.
 
 ### Body scan
 
@@ -1230,13 +1264,12 @@ or two.
   its innermost `NestedScopeKind`, or none at depth 0.
 * `nested_callees`: the callee of every obligation that would be recorded inside a nested scope,
   such as the `register` of `self.spawn_body(async move { this.register().await? })`, and the callee
-  of every [possibly recursive](#callees) call. They only keep `Forwards` bullets from going stale.
+  of every [possibly recursive](#callees) call. They only keep `Forwarded from calls` bullets from
+  going stale.
 * `mentions`: every expression path, call path, method path (qualified by its builder type, see
   [Query builders](#query-builders)) and struct-literal path, at any depth, plus `into_iter` and
   `next` for every `for` loop and every identifier of an unparsed macro. Patterns are never mentions
   (`visit_pat` doesn't recurse), so an `Err(Error::X) =>` arm doesn't count as returning `Error::X`.
-* `conversion_targets`: the types `X` of every `X::from` path, such as `ProtocolError` in
-  `.map_err(ProtocolError::from)`.
 
 `BodyFacts::is_infallible` is true when the body has no obligation, no opaque source or error, and
 no literal error (`has_literal_error`, an error built in place as a literal or a message, recorded
@@ -1262,16 +1295,25 @@ and their obligations are dropped there.
 
 `ObligationKind` has six kinds:
 
-* `Direct { error }`: the body constructs `error` and returns it.
-* `Forward { callee }`: the body propagates `callee`'s error unchanged, up to `From`.
-* `Either { callee, errors }`: the body maps `callee`'s error into `errors`. The y-scope code
-  documents both ways (`.map_err(InternalError::TaskOutputs)?` as a forward, and `.map_err(|error|
-  ClientError::Transport(..))?` as the variant), so either is accepted.
+* `Direct { error, mapping }`: the body constructs `error` and returns it. `mapping` is
+  `Mapping::Converted { target }` for an explicit conversion, such as `Err(X::V.into())`, that no
+  `From` conversion of the file respells and whose error isn't of the target type already, and
+  `Mapping::Unchanged` otherwise.
+* `Forward { callee, mapping }`: the body propagates `callee`'s error, `Unchanged` up to an
+  implicit `From`, `Converted { target }` by an explicit conversion (`.map_err(Into::into)`,
+  `X::from`, `Box::new`, `|e| e.into()`, `Err(e) => Err(e.into())`), or wrapped in an anyhow
+  `Context` (`.context(..)`, `.with_context(..)`, `Err(e.context(..))`, `Err(e).context(..)`,
+  `Err(anyhow!(e))`, `bail!(e)`). `target` is the fn's own error type for `Into::into`,
+  `From::from`, `Box::new` and `.into()`, `X` for `X::from`, and `None` when the own error type
+  isn't a plain path.
+* `Either { callee, errors }`: the body maps `callee`'s error into `errors`, with `.map_err(..)`,
+  an `Err(e) => Err(E::V(e))` arm or `.or_else(|e| Err(E::V(e)))`. The mapper's own spelling of
+  each error is the primary one, before a `From` respelling.
 * `EitherUnknown { callee, mapper }`: the body maps `callee`'s error with a mapper the scan can't
   resolve. `mapper` describes it for the message.
-* `HigherOrder { callee, closure_errors }`: the body passes closures to `callee`, whose result
-  leaves the fn, and the closures build and return `closure_errors` (see [Higher-order
-  calls](#higher-order-calls)).
+* `HigherOrder { callee, closure_errors, mapping }`: the body passes closures to `callee`, whose
+  result leaves the fn mapped by `mapping`, and the closures build and return `closure_errors` (see
+  [Higher-order calls](#higher-order-calls)).
 * `HelperError { helper, error_type }`: the body returns an error that `helper` builds, and the scan
   can't resolve which. A helper returns an error, not a `Result`, so it can't fail and is never a
   callee: `callee()` is [`None`] for it, as for `Direct`. `error_type` is the fn's own error type
@@ -1281,7 +1323,8 @@ and their obligations are dropped there.
 messages) first, plus the error type of the value when the expression names it.
 
 * A wrapped variant, `Err(CacheError::Internal(InternalError::X))`, is spelled `InternalError::X`
-  first and `CacheError::Internal` second, with error type `CacheError`.
+  first and `CacheError::Internal` second, with error type `CacheError`, and its `wrapper` is
+  `CacheError::Internal`.
 * A constructor call `T::ctor(..)`, such as `Error::not_found(id)`, is spelled `T`, then `T::Ctor`,
   then `T::ctor`, with error type `T`. So `` [`serde::de::Error::custom`] `` documents
   `D::Error::custom(..)`.
@@ -1402,7 +1445,7 @@ An `Err(arg)` in a return position then records:
 * `Direct` for each error of `classify_error(arg)`, [converted](#conversions) when `arg` is
   converted or the site is a `?`.
 * The errors of a resolved helper (`Err(self.classify_failure(e).await)`) are `Direct` too. The
-  helper can't fail, so it is never suggested or accepted as a Forwards target.
+  helper can't fail, so it is never suggested or accepted as a `Forwarded from calls` target.
 * An `OpaqueError` site when `arg` converts a value (`Err(error.into())`), since the conversion
   makes some variant the scan can't name.
 * An `OpaqueSource` site for a value branch (`Err(error)`).
@@ -1577,7 +1620,7 @@ spellings of callable arguments:
 * A call that runs a closure in place (case 16 of [Values that leave the
   fn](#values-that-leave-the-fn)) is transparent too: it gives the callee of the closure's value. So
   `let r = std::thread::scope(|_| load()); r?` forwards `load`. The in-place fn itself is never a
-  callee, so a `Forwards` bullet for `std::thread::scope` is stale, and the closure's callees are
+  callee, so a bullet for `std::thread::scope` is stale, and the closure's callees are
   asked for instead.
 * A call of a `let` closure binding gives the callee of the closure body's tail. So `fetch(1)?`
   after `let fetch = |key| load(key);` forwards `load`. A closure can't be named in a doc link, so
@@ -1645,7 +1688,18 @@ DecodeError { fn from(e: ProtocolError) -> Self { Self::Invalid(e) } }`:
 
 The conversion applies at a `?` site to `Direct`, `Either` and closure errors, and to an `Err(..)`
 whose argument is converted. Errors whose type has no such conversion in the file keep their
-spellings.
+spellings. An `Either`'s errors keep the mapper's spelling first (`convert_mapped`), since its `as`
+clause names the explicit mapping. In an `anyhow` fn no conversion of the file applies, since
+`FileIndex::convert` matches the target's last segment, and a file's `Error` enum isn't
+`anyhow::Error`.
+
+A conversion is explicit when the code spells it (`.into()`, `Into::into`, `From::from`, `X::from`,
+`Box::new`), and implicit at a `?`. `BodyScanner::explicit_conversion` gives the target of an
+explicit one, and `passed_binding_mapping` the mapping of the argument of an `Err(..)` that passes
+an `Err(e)` binding on. `forward_binding` sets `binding_mapping` while it classifies the
+scrutinee, and `record_forward` applies it to the calls it records, after its recursion and
+higher-order handling, so a possibly recursive `self.submit().map_err(Into::into)?` stays a nested
+callee.
 
 #### Query builders
 
@@ -1829,73 +1883,64 @@ is supported by extending a table, and by a test in `body.rs` that shows the sha
 
 `FnCheck::findings` compares the `ErrorsSection` with the `BodyFacts`, using the fn's scope, the
 `FileIndex` and the `QualifierLinks`. Obligations are first deduplicated by `ObligationKey`, which
-leaves out an `EitherUnknown`'s mapper description, so each key is reported once, at its first site.
-All matching uses the two-pass `SymbolScope::pair`, once for errors against variant heads and prose
-links, and once for callees against forward paths and variant linked paths.
+leaves out an `EitherUnknown`'s mapper description and keeps the mapping, so each key is reported
+once, at its first site, and a callee forwarded with two mappings is two obligations. All matching
+uses the two-pass `SymbolScope::pair`, whose `Pairing` also keeps the pairs of keys: errors of
+`Direct` and `HigherOrder` obligations against direct bullet heads, errors of `Either` obligations
+against the same heads (for misplacement), and callees against call bullets.
 
-Forward checks find missing documentation:
+Each obligation is documented by a paired bullet whose `as` clause fits its `AsRequirement`, or by
+any paired bullet that is misplaced or malformed:
 
-* `Direct(e)` is satisfied when a variant head path or a prose link matches `e`.
-* `Forward(c)` is satisfied when a path of a `Forward`, `ForwardList` or `ForwardUnnamed` bullet
-  matches `c`, or a variant bullet's linked path does. The second form documents a converted forward
-  as the variant it becomes, with the function in its condition.
-* `Either` and `HigherOrder` are satisfied by `Forward(c)`'s condition, or when every one of their
-  errors satisfies `Direct`'s condition.
-* `EitherUnknown { c }` is satisfied by `Forward(c)`'s condition, or by any variant bullet or prose
-  link at all.
-* `HelperError { error_type }` is satisfied by a variant head path or a prose link that names
-  `error_type` or one of its variants, or by any of them when `error_type` is unknown. A Forwards
-  bullet never satisfies it.
+* `Direct { error, mapping }`: `Absent` for `Unchanged`; `TypeOrVariants { target }` for
+  `Converted { target: Some(..) }`, which accepts the type or any of its variants, since a `From`
+  impl in another file may build either; `Unchecked` for an unknown target. A wrapped error
+  documented by a spelling other than its wrapper needs the wrapper as its target.
+* `Forward { mapping }` and `HigherOrder { mapping }`: as for `Direct`, and `Context` needs
+  ``[`anyhow::Error`]``, or nothing in an `anyhow` fn. In an `anyhow` fn, a `Context` is also
+  documented by an `anyhow::Error` head, since its receiver may be an `Option`.
+* `Either { errors }`: `Targets`, matched both ways: each documented target names one of the errors,
+  and each error is named.
+* `EitherUnknown`: `Unchecked`, any `as` clause with a link.
+* `HigherOrder`: also documented when every closure error has a paired head. This either-or is phase
+  C's to replace.
+* `HelperError { error_type }`: a head that names `error_type` or one of its variants, or any head
+  when `error_type` is unknown. A call bullet never documents it.
 
-A converted error needs a head that names it. When the file declares the conversion, the converted
-variant documents it, and so does the inner error. Otherwise, `Err(DbError::Corrupted.into())` in a
-`Result<_, Error>` fn is documented by ``[`Error`] converted from [`DbError::Corrupted`] if ...``,
-and not by an unrelated `` [`Error::Corrupted`] `` bullet: nothing in the file links
-`Error::Corrupted` to the conversion.
+When paired bullets exist but none fits, the first one gets an `as` finding, unless it documents
+another obligation or is already reported: then the obligation is missing. When no call bullet
+exists for an `Either`, a placed head that names one of its errors and no `Direct` error is a
+mapped placement: one finding per head, naming each call whose errors it stands for, with the bullet
+that replaces it.
 
-Reverse checks find stale documentation. They apply to bullets only, never to prose links.
+Reverse checks find stale documentation, for placed bullets only:
 
-* A variant bullet is stale when none of its head paths is paired with an error or matched by a
-  mention, and none of its linked paths is paired with a callee. `is_kept_variant` keeps it in these
-  cases:
-  * A head path equals the fn's own error type, which the signature guarantees.
-  * Every head path names an error type rather than a variant (no UpperCamelCase qualifier, such as
-    `` [`std::io::Error`] ``), and the body has an `OpaqueSource` site. A `?` on a handle or a
-    variable can return such a foreign type through `From`.
-  * A head path `X::V` has a conversion target `X`, and `conversion_variants_into(X)` is unknown or
-    holds `X::V`. `.map_err(ProtocolError::from)` may build any `#[from]` variant of a
-    `ProtocolError` declared in another file.
-* A body with an `OpaqueError` site disables the stale-variant check, since the unresolved mapper
-  may build any variant.
-* A forward path, unless it names a type, is stale when no callee is paired with it and
-  `is_stale_forward` holds. A path is kept in these cases:
+* A direct bullet is stale when its head pairs with no `Direct`, `HigherOrder` or `HelperError`
+  error, isn't matched by a mention and isn't kept by `is_kept_direct`: a head that names the fn's
+  own error type, or one that names an error type rather than a variant beside an `OpaqueSource`
+  site. A body with an `OpaqueError` site disables the check. These two relaxations are phase B's to
+  remove. A head for a variant that a call's error is mapped into, such as `X::V` for
+  `.map_err(X::from)`, isn't kept: the call's bullet documents it with `as`.
+* A call bullet is stale when no callee pairs with it and `is_stale_forward` holds. A callee is
+  kept in these cases:
   * A nested callee matches it, exactly or loosely, such as a `?` inside the async block the body
     hands to `Self::spawn_body`, or the callee of a possibly recursive call of a trait impl method.
-  * The body mentions it and has an opaque site, since the call's error may leave through that site,
-    as in `let r = Wrapper(foo()); r.0?`.
-  * The body has an `OpaqueSource` site and the file calls the path's last segment anywhere
-    (`FileIndex::is_called`). The opaque `Result` may come from that call:
-    `indexing_task.await.context(..)??` forwards the `run_indexer` of a task that another fn
-    spawned.
   * It names a callable parameter of the fn that the body mentions, such as `body` in a fn that
     hands `body` to a spawned task.
-* `ForwardUnnamed` bullets get no reverse check.
+  * The body mentions it and has an opaque site, or has an `OpaqueSource` site and the file calls
+    its last segment anywhere (`FileIndex::is_called`). These relaxations are phase B's to remove.
+* A second placed call bullet with the same callee and `as` targets is reported.
 
-Delegation merge: when a fn has at least one missing `Forward` and at least one stale variant
-bullet, those findings are replaced by one delegation finding at the header. It lists the callees to
-forward and the number of stale variants. This turns a public facade that lists the leaf variants of
-each delegated call into one finding per fn instead of one per variant. For example,
-`components/spider-client/src/client.rs` lists 41 leaf variants across 10 fns that tail-call
-`self.job_orchestration.<fn>(..)`. Other findings of the fn are reported as usual.
+Misplaced bullets are reported at the bullet with the subsection they belong to. A `ProseOnly` or
+`Empty` section in a fn whose body isn't infallible gets a no-subsection finding, and the comparison
+still runs, so each missing finding names its bullet.
 
-The intro finding is dropped for a section without bullets in a fn whose body is infallible. Such a
-section states that the fn never fails, such as one kept for `clippy::missing_errors_doc`.
-
-Positions: missing findings are at the obligation's position. Stale and format findings are at the
-bullet's first doc line and column. Delegation and duplicate-section findings are at the header. The
-messages are built in `check.rs` (`missing_finding`, `stale_variant_finding`,
-`stale_forward_finding`, `delegation_finding` and `format_message`), and name callees as the body
-writes them (`Self::load`, `Type::func` or a bare method name).
+Positions: missing findings are at the obligation's position. Stale, misplacement, `as` and format
+findings are at the bullet's first doc line and column. Section findings are at the header or the
+section's first line. The messages are built in `check.rs` (`missing_direct_finding`,
+`missing_call_finding`, `mismatch_finding`, `mapped_placement_finding`, `stale_findings`,
+`contract_findings` and `format_message`), and name callees as the body writes them (`Self::load`,
+`Type::func` or a bare method name).
 
 ## errors-doc-opaque
 
@@ -1910,9 +1955,10 @@ rule reuses the model of `errors-doc` and adds no analysis of its own:
    description and, for a nested site, the scope's kind in its message.
 
 The rule reads neither the section's bullets nor the relaxation flags, so it is independent of
-what `errors-doc` keeps or reports. Documenting the errors of confirmed sites in a subsection of
-`# Errors`, and dropping the relaxations of `errors-doc` beside opaque sites, are the next step,
-[y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
+what `errors-doc` keeps or reports. It checks a section of any shape, old format included. The
+errors of confirmed sites go under `## Forwarded from values`, whose content `errors-doc` doesn't
+read; requiring that subsection, and dropping the relaxations of `errors-doc` beside opaque sites,
+are phase B of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
 
 The diagnostics have the whole fn as their anchor span and no fn header, so only a suppression
 whose lines hold the site's line confirms it. The suppression rules that make a confirmation one
@@ -2465,7 +2511,7 @@ with `insert`, `union` and `intersects(span)`. `LineRanges` parses `N[-M](,N[-M]
   the header's range covers them.
 * Every other line is ignored.
 
-The pure-deletion rule is why no further widening is needed. A deleted `Forwards` bullet, a deleted
+The pure-deletion rule is why no further widening is needed. A deleted call bullet, a deleted
 `foo()?;` line, or a deleted line that kept two comment paragraphs apart still selects a line of the
 fn or comment it belonged to, and the anchor spans cover the rest.
 
@@ -2527,7 +2573,7 @@ fn or comment it belonged to, and the anchor spans cover the rest.
 
 Before a release, run the tool on current y-scope/clp and y-scope/spider and triage every finding as
 a true positive, a false positive (fix the tool, or add it to [Known limits](#known-limits)), or a
-convention question. Seeding known misses (delete a `Forwards` bullet, add a stale variant bullet,
+convention question. Seeding known misses (delete a call bullet, add a stale direct bullet,
 under-fill a bullet continuation) and checking that each is caught, both with a full run and with
 `--diff` on the seeding change, verifies the diff filter end to end.
 
@@ -2564,7 +2610,7 @@ Errors the scan can't attribute:
 
 * Macros whose tokens parse neither as expressions, statements nor the `select!` grammar
   (`sqlx::query!` with SQL) hide their `?` and `Err(..)`. Their identifiers are mentions, and a
-  postfix `?` is an opaque source, so a `Forwards` bullet naming a call inside is kept. Each postfix
+  postfix `?` is an opaque source, so a call bullet naming a call inside is kept. Each postfix
   `?` is also an opaque site, which `errors-doc-opaque` reports.
 * Errors flowing through variables other than call and error bindings (`Err(error)` outside
   match-forwarding, `self.reply.await?`, `x??` through a `JoinHandle`, `commit?` on a tuple binding,
@@ -2573,7 +2619,7 @@ Errors the scan can't attribute:
 * An `Err(..)` bound with `let` and returned later, or the `break Err(..)` value of a loop, isn't in
   a return position, so it records nothing.
 * `?` in closures and async blocks records no obligation, by design. Their callees are nested
-  callees, which only keep `Forwards` bullets. A closure that a call in a return position runs in
+  callees, which only keep call bullets. A closure that a call in a return position runs in
   place is the exception.
 * An in-place closure keeps its `?` sites and `return`s nested when its call isn't classified in a
   return position: when its result is bound and returned later (`let result = (|| ..)(); result?`),
@@ -2633,10 +2679,10 @@ Matching:
   last segment only.
 * A callable argument named by an unqualified path that the file doesn't declare (`execute(cfg,
   imported_fn)`) isn't a spelling of the call, except in a sink's callable position.
-* A stale `Forwards` bullet is kept in a fn with an `OpaqueSource` site when another fn of the file
+* A stale call bullet is kept in a fn with an `OpaqueSource` site when another fn of the file
   calls its function. A function called only inside a task spawned in another file is stale, which
   is a false positive.
-* A `Forwards` bullet whose call's error is handled (`if let Err(e) = foo() { log }`) isn't stale in
+* A call bullet whose call's error is handled (`if let Err(e) = foo() { log }`) isn't stale in
   a fn with an opaque site.
 * The opaque sites are found syntactically, so their limits are those of the body scan. A closure
   or async block whose value is a plain `Result` variable records no site, a nested scope's
@@ -2731,24 +2777,27 @@ Cargo mode:
   inline and out-of-line modules is fixed by the parent-file lookup instead. Integration test crates
   under `tests/` are neither, so their helpers stay checked, which is why pattern-taking macros are
   handled.
-* Dropping `ForwardList`. It has a real use in
-  `components/log-ingestor/src/ingestion_job/sqs_listener.rs`, which would otherwise be an
-  unnamed-forward false positive.
+* Keeping a bullet that lists several callees, such as the old `Forwards the return values of:`
+  list. One bullet per callee lets each carry its own `as` clause, and the list of
+  `components/log-ingestor/src/ingestion_job/sqs_listener.rs` migrates to one bullet per callee.
+* Checking `as` targets against implicit `?` conversions. It needs the callee's error type and the
+  `From` impls of other files, and a plain `call()?` may convert nothing, so an `as` the rule
+  can't check would read as checked.
 * Treating a tail call as not forwarding. A tail call returns the callee's `Result`, so its errors
   leave the fn as they do with `?`. The false positives of tail calls such as
   `OnceCell::get_or_try_init(Self::init)` came from the callable argument, which now documents the
   call.
 * Requiring the calls inside a closure passed to a helper. `?` in a closure belongs to the closure,
   unless the helper is one of the `IN_PLACE_FNS`, which return the closure's value. The closure's
-  built errors document the helper call instead, and its calls keep `Forwards` bullets as nested
-  callees.
+  built errors document the helper call instead, and its calls keep `Forwarded from calls` bullets
+  as nested callees.
 * Skipping the nested-scope depth for every in-place closure in the visitor. A closure called on the
   spot and handled locally, `let r = (|| ..)(); if let Err(e) = r { warn!(..) }`, is the try-block
   idiom, and its `?` sites would then become obligations of the fn. The second visit is driven by
   classification in a return position instead.
 * Resolving `From` conversions across files. It needs module resolution, which is a non-goal.
-  Same-file conversions cover the false positives seen, and a variant bullet can name the converted
-  callee in its condition.
+  Same-file conversions cover the false positives seen, and an explicit conversion's `as` clause
+  accepts any variant of its target type.
 * Skipping the stale-variant check whenever the body has any opaque site. A `?` on a variable is
   common and says nothing about which variants the fn builds. Only an unresolved mapper
   (`OpaqueError`) disables the check, and an `OpaqueSource` keeps only the bullets whose heads name
@@ -2757,11 +2806,11 @@ Cargo mode:
   prefix. A header `allow`, an `allow-item`, a region or an `allow-file` confirms all sites at once,
   and a set prefix confirms them without naming the rule, which defeats a per-site review. Only a
   statement-level `allow` that names `errors-doc-opaque` confirms a site.
-* Pairing a converted foreign error with any unmatched own-type variant bullet. It accepted any
+* Pairing a converted foreign error with any unmatched own-type direct bullet. It accepted any
   unrelated `Error::*` bullet and kept every such bullet from going stale, so one conversion
   silenced the section.
 * Pairing any two qualified paths with the same last segment in the loose pass. It accepted a
-  `Forwards` bullet that names the wrong function, such as `` [`Cache::load`] `` for
+  call bullet that names the wrong function, such as `` [`Cache::load`] `` for
   `Storage::load()?`. The loose pass needs a trait or an alias to link the qualifiers.
 * Checking more `impl Future` shapes. `Output` is often an alias that doesn't end in `Result`, so
   the gain is small.
@@ -2813,10 +2862,11 @@ Cargo mode:
   the name still counts.
 
 * Public facades that list leaf variants. `components/spider-client/src/client.rs` documents the
-  leaf `ClientError` variants of each delegated call instead of forwarding the call. The convention
-  says to forward helpers instead of re-listing every leaf error, so the tool reports one delegation
-  finding per fn. If public client APIs may flatten leaf variants, the merge could be skipped for
-  `pub` fns whose body is a single tail call.
+  leaf `ClientError` variants of each delegated call instead of forwarding the call. The format
+  treats that as an exception the fn declares with `allow-item(errors-doc)` and a reason, since
+  telling a crate-private callee apart needs module and visibility resolution. The merged
+  delegation finding of the old format is gone: such a fn gets a stale finding per variant and a
+  missing finding per call.
 * A `NOTE:` paragraph followed by an unrelated sentence.
   `components/spider-storage/src/cache/job.rs` has a `// NOTE:` paragraph followed, with no blank
   line, by a sentence about `AcqRel`. The tool treats them as one paragraph and flags the short
