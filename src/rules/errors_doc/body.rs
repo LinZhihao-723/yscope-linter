@@ -2425,7 +2425,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * The callees of the closures' and async blocks' values and the callable paths become the
     ///   callee's first spellings, so `get_or_try_init(Self::init)` is spelled `Self::init` first
     ///   and `get_or_try_init` second. The error adaptor of the value whose callee comes first is
-    ///   the callee's value adaptor.
+    ///   the callee's value adaptor. A value that is a macro, such as the `tokio::join!(..)` of
+    ///   `timeout(d, async { tokio::join!(..) })`, need not be a `Result`, so it gives no spelling.
     /// * The errors that the closures and async blocks build and return make up the callee's
     ///   closure error set.
     ///
@@ -2442,7 +2443,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
         for arg in args {
             if let syn::Expr::Closure(closure) = peel_references(arg) {
                 let value = closure_result(closure);
-                if let Some(value_callee) = self.callee_of(value) {
+                if !is_macro(value)
+                    && let Some(value_callee) = self.callee_of(value)
+                {
                     if leading_paths.is_empty() {
                         value_adaptor = self.bound_adaptor(value);
                     }
@@ -2454,6 +2457,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             } else if let syn::Expr::Async(expr_async) = peel_references(arg) {
                 let value = block_tail(&expr_async.block).map(peel_block_tail);
                 if let Some(value) = value
+                    && !is_macro(value)
                     && let Some(value_callee) = self.callee_of(value)
                 {
                     if leading_paths.is_empty() {
@@ -5205,6 +5209,13 @@ fn is_call(expr: &syn::Expr) -> bool {
 
 /// # Returns
 ///
+/// Whether `expr` is a macro, after peeling the adaptors that [`peel_error_adaptors`] peels.
+fn is_macro(expr: &syn::Expr) -> bool {
+    matches!(peel_error_adaptors(expr), syn::Expr::Macro(_))
+}
+
+/// # Returns
+///
 /// The argument of the helper call `helper_call`, after peeling conversions, that the helper's
 /// input at `input_index` binds. A method call's receiver is input 0.
 fn helper_argument(helper_call: &syn::Expr, input_index: usize) -> Option<&syn::Expr> {
@@ -6153,6 +6164,7 @@ mod tests {
                 "tokio::select! {\n_ = token.cancelled() => self.stop().await,\n}",
                 vec!["forward stop"],
             ),
+            ("retry(|| json!(x))?;\nOk(())", vec!["forward retry"]),
             ("todo!()", vec![]),
             ("if x { unreachable!() }\nOk(())", vec![]),
             ("Err(format!(\"x\"))", vec![]),
@@ -6164,6 +6176,14 @@ mod tests {
                 "obligations of `{body}`"
             );
         }
+        let source_text = subject(
+            "tokio::time::timeout(d, async { tokio::join!(a(), b()) }).await.map_err(|_| \
+             Error::Timeout)?;\nOk(())",
+        );
+        assert_eq!(
+            obligations_of(&source_text),
+            ["either tokio::time::timeout Error::Timeout"]
+        );
         let source_text = subject("let (a, b) = tokio::join!(x(), y());\na?;\nOk(())");
         assert_eq!(obligations_of(&source_text), Vec::<String>::new());
         assert_eq!(sites_of(&source_text), ["3:2"]);

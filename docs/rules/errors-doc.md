@@ -1075,7 +1075,9 @@ A call that gets a closure or a fn path is also documented by a bullet for the f
 calls. So `call_with_retry(cfg, || async move { client.start_job(req).await })` is documented by
 ``[`Client::start_job`]'s errors.`` The closure's value is peeled as in [What
 forwards](#what-forwards), so `call_with_retry(cfg, || start(r).context(".."))` is documented by a
-bullet for `start`.
+bullet for `start`. A closure value that is a macro, such as the `tokio::join!(..)` of
+`timeout(d, async { tokio::join!(..) })`, needn't be a `Result`, so only a bullet for the call
+documents it.
 
 An async block that the fn awaits directly, such as `async { .. }.await?`, runs in place too: its
 `?` sites, `return`s and value are the fn's own, and its value leaves the fn where the `.await`
