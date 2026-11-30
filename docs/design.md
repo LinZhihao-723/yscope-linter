@@ -1282,9 +1282,10 @@ or two.
   such as `write!`, and every identifier of an unparsed macro. Patterns are never mentions
   (`visit_pat` doesn't recurse), so an `Err(Error::X) =>` arm doesn't count as returning `Error::X`.
 
-`BodyFacts::is_infallible` is true when the body has no obligation, no opaque source or error, and
-no literal error (`has_literal_error`, an error built in place as a literal or a message, recorded
-where the flags are).
+`BodyFacts::is_infallible` is true when the body has no obligation, no opaque source or error, no
+literal error (`has_literal_error`, an error built in place as a literal or a message, recorded
+where the flags are), and no opaque site at the fn's own depth, such as a returned dereference or
+index, which sets no flag.
 
 The hooks that drive classification:
 

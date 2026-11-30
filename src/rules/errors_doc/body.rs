@@ -66,12 +66,17 @@ impl BodyFacts {
     /// # Returns
     ///
     /// Whether the body has no error source: no obligation, no opaque source or error that relaxes
-    /// the reverse checks, and no literal error.
-    pub const fn is_infallible(&self) -> bool {
+    /// the reverse checks, no literal error, and no opaque site at the fn's own depth, such as a
+    /// returned dereference, which relaxes nothing.
+    pub fn is_infallible(&self) -> bool {
         self.obligations.is_empty()
             && !self.has_opaque_source
             && !self.has_opaque_error
             && !self.has_literal_error
+            && self
+                .opaque_sites
+                .iter()
+                .all(|opaque_site| opaque_site.nested_scope.is_some())
     }
 }
 
@@ -7002,6 +7007,7 @@ mod tests {
                 !facts.has_opaque_source && !facts.has_opaque_error,
                 "relaxation of `{body}`"
             );
+            assert!(!facts.is_infallible(), "fallibility of `{body}`");
         }
         let facts = facts_of(&subject("x?"));
         assert_eq!(sites(&facts), ["2:1", "2:2"]);

@@ -4128,6 +4128,19 @@ mod tests {
                  the errors of the values it forwards under `## Forwarded from values`"
             ]
         );
+        let returned_deref = "/// Returns.\n///\n/// # Errors\n///\n/// Returns what it \
+                              holds.\nfn subject(s: S) -> Result<(), E> {\n    *s.boxed\n}\n";
+        assert_eq!(
+            all_findings(returned_deref),
+            [
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 the errors of the values it forwards under `## Forwarded from values`"
+            ]
+        );
+        let nested_only = "/// Maps.\n///\n/// # Errors\n///\n/// This method does not currently \
+                           return an error.\nfn subject(xs: X) -> Result<(), E> {\n    \
+                           xs.for_each(|x| { let _ = x?; Ok(()) });\n    Ok(())\n}\n";
+        assert_eq!(all_findings(nested_only), Vec::<String>::new());
         let literal = "/// Does things.\n///\n/// # Errors\n///\n/// Fails with a unit error if \
                        `a` is set.\nfn subject() -> Result<(), ()> {\n    if a {\n        return \
                        Err(());\n    }\n    Ok(())\n}\n";
