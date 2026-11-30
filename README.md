@@ -56,15 +56,16 @@ its name or code.
 >   mapped variant, or one that names the function, is reported as misplaced, or for removal beside
 >   the call's bullet.
 > * The `as` clause is required for an explicit mapping and rejected for an implicit `?`:
->   `.map_err(Into::into)` and `.map_err(X::from)` need ``as [`E`]`` or ``as [`X`]``,
->   `.context(..)` outside an `anyhow` fn needs ``as [`anyhow::Error`]``, an unresolved mapper needs
->   an `as` clause with a link, and an explicitly converted error needs
->   ``[`X::V`], as [`E`], if ..`` under `## Returned directly`. A call bound with `let` keeps the
->   mapping of its adaptor, so `let r = f().map_err(Error::Io); r?` needs the `as` clause too, and
->   a `.map_err(..)` or a context after `.and_then(..)` maps the errors of both sides. A mapper
->   qualified by a module, such as `other::to_status`, is unresolved. Each mapping of a call needs
->   its own bullet, and a bullet whose `as` clause fits no mapping is reported, even beside a bullet
->   that fits.
+>   `.map_err(Into::into)` and `.map_err(X::from)` need ``as [`E`]`` or ``as [`X`]``, `.context(..)`
+>   outside an `anyhow` fn needs ``as [`anyhow::Error`]``, an unresolved mapper needs an `as` clause
+>   with a link, and an explicitly converted error needs ``[`X::V`], as [`E`], if ..`` under
+>   `## Returned directly`. Types are matched strictly, so a local `Error` converted into
+>   `anyhow::Error` needs ``as [`anyhow::Error`]``, and ``as [`Error`]`` doesn't document that
+>   conversion. A call bound with `let` keeps the mapping of its adaptor, so
+>   `let r = f().map_err(Error::Io); r?` needs the `as` clause too, and a `.map_err(..)` or a
+>   context after `.and_then(..)` maps the errors of both sides. A mapper qualified by a module,
+>   such as `other::to_status`, is unresolved. Each mapping of a call needs its own bullet, and a
+>   bullet whose `as` clause fits no mapping is reported, even beside a bullet that fits.
 > * A code span names only a parameter of the fn: `` `load`'s errors. `` for a function `load` is
 >   reported, and so is a bullet that names a `let` closure of the body.
 > * `Result<T>` under a `use anyhow::Result;` of the file or of an inline module around the fn is
