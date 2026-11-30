@@ -78,7 +78,7 @@ pub struct FnItem<'ast> {
 pub fn collect(syntax_tree: &syn::File, skip_tests: bool) -> Vec<FnItem<'_>> {
     let mut item_walker = ItemWalker {
         skip_tests,
-        imports_anyhow_result: imports_anyhow_result(&syntax_tree.items),
+        module_imports: vec![imports_anyhow_result(&syntax_tree.items)],
         context_stack: Vec::new(),
         fn_items: Vec::new(),
     };
@@ -103,8 +103,9 @@ struct ItemContext {
 struct ItemWalker<'ast> {
     skip_tests: bool,
 
-    /// Whether the file imports `anyhow::Result` with a `use` item, without renaming it.
-    imports_anyhow_result: bool,
+    /// Whether each module around the current item imports `anyhow::Result` with a `use` item,
+    /// without renaming it: the file first, then the inline modules, innermost last.
+    module_imports: Vec<bool>,
 
     context_stack: Vec<ItemContext>,
     fn_items: Vec<FnItem<'ast>>,
@@ -187,7 +188,8 @@ impl<'ast> ItemWalker<'ast> {
             .map(|(name, _)| name.clone())
             .collect();
         let param_names = typed_params.into_iter().map(|(name, _)| name).collect();
-        let own_error_type = own_error_type(result_path, self.imports_anyhow_result);
+        let imports_anyhow_result = self.module_imports.iter().any(|imports| *imports);
+        let own_error_type = own_error_type(result_path, imports_anyhow_result);
         let is_anyhow = own_error_type.as_ref() == Some(&SymbolPath::anyhow_error());
         self.fn_items.push(FnItem {
             name: sig.ident.to_string(),
@@ -216,9 +218,16 @@ impl<'ast> ItemWalker<'ast> {
 
 impl<'ast> Visit<'ast> for ItemWalker<'ast> {
     fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
-        if !self.is_skipped_test_code(&item_mod.attrs) {
-            syn::visit::visit_item_mod(self, item_mod);
+        if self.is_skipped_test_code(&item_mod.attrs) {
+            return;
         }
+        let imports = item_mod
+            .content
+            .as_ref()
+            .is_some_and(|(_, items)| imports_anyhow_result(items));
+        self.module_imports.push(imports);
+        syn::visit::visit_item_mod(self, item_mod);
+        self.module_imports.pop();
     }
 
     fn visit_item_impl(&mut self, item_impl: &'ast syn::ItemImpl) {
@@ -486,15 +495,12 @@ fn own_error_type(result_path: &syn::Path, imports_anyhow_result: bool) -> Optio
 
 /// # Returns
 ///
-/// Whether a `use` item among `items`, at any depth of inline modules, imports `anyhow::Result`
-/// under its own name, such as `use anyhow::Result;` or `use anyhow::{Context, Result};`.
+/// Whether a `use` item among `items`, outside the inline modules among them, imports
+/// `anyhow::Result` under its own name, such as `use anyhow::Result;` or
+/// `use anyhow::{Context, Result};`.
 fn imports_anyhow_result(items: &[syn::Item]) -> bool {
     items.iter().any(|item| match item {
         syn::Item::Use(item_use) => use_tree_imports_anyhow_result(&item_use.tree, &[]),
-        syn::Item::Mod(item_mod) => item_mod
-            .content
-            .as_ref()
-            .is_some_and(|(_, items)| imports_anyhow_result(items)),
         _ => false,
     })
 }
@@ -657,7 +663,6 @@ fn d() -> Result<(), Error> { Ok(()) }"
             "use anyhow::Result;",
             "use anyhow::{Context, Result};",
             "use ::anyhow::{self, Result};",
-            "mod inner { use anyhow::Result; }",
         ] {
             let source_text = format!("{import}\nfn c() -> Result<()> {{ Ok(()) }}");
             assert_eq!(
@@ -679,6 +684,23 @@ fn d() -> Result<(), Error> { Ok(()) }"
                 "`{not_an_import}`"
             );
         }
+        assert_eq!(
+            anyhow_fns(
+                "use crate::error::Result;
+fn f() -> Result<()> { Ok(()) }
+mod other { type Result<T> = std::result::Result<T, E>; fn g() -> Result<()> { Ok(()) } }
+mod inner { use anyhow::Result; fn h() -> Result<()> { Ok(()) } mod deeper { fn i() -> Result<()> \
+                 { Ok(()) } } }
+#[cfg(test)]
+mod tests { use anyhow::Result; }"
+            ),
+            [
+                ("f".to_owned(), false),
+                ("g".to_owned(), false),
+                ("h".to_owned(), true),
+                ("i".to_owned(), true)
+            ]
+        );
         let syntax_tree =
             syn::parse_file("use anyhow::Result;\nfn f() -> Result<(), E> { Ok(()) }")
                 .expect("valid file");

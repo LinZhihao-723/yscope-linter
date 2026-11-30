@@ -27,6 +27,9 @@ pub const FORWARDED_FROM_VALUES: &str = "Forwarded from values";
 /// implementations document their errors.
 pub const IMPLEMENTATIONS_SENTENCE: &str = "Implementations document their errors.";
 
+/// The intro line of the old format.
+pub const OLD_INTRO: &str = "Returns an error if:";
+
 /// What a fn's `# Errors` section documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorsSection {
@@ -63,8 +66,8 @@ pub enum SectionShape {
     /// The section has subsection headers.
     Subsections,
 
-    /// The section has no subsection, and starts with "Returns an error if:" or has bullets: the
-    /// format before the subsections.
+    /// The section has no known subsection title, and starts with "Returns an error if:" or has
+    /// bullets: the format before the subsections.
     OldFormat,
 
     /// The section has only prose. `is_contract_sentence` tells whether the prose is exactly
@@ -84,6 +87,13 @@ pub enum SubsectionKind {
 }
 
 impl SubsectionKind {
+    /// Every kind, in order.
+    const ALL: [Self; 3] = [
+        Self::ReturnedDirectly,
+        Self::ForwardedFromCalls,
+        Self::ForwardedFromValues,
+    ];
+
     /// # Returns
     ///
     /// The subsection's title.
@@ -99,13 +109,7 @@ impl SubsectionKind {
     ///
     /// The kind whose title is exactly `title`, or [`None`] if there is none.
     fn of_title(title: &str) -> Option<Self> {
-        [
-            Self::ReturnedDirectly,
-            Self::ForwardedFromCalls,
-            Self::ForwardedFromValues,
-        ]
-        .into_iter()
-        .find(|kind| kind.title() == title)
+        Self::ALL.into_iter().find(|kind| kind.title() == title)
     }
 
     /// # Returns
@@ -114,13 +118,9 @@ impl SubsectionKind {
     /// none.
     fn resembling(title: &str) -> Option<Self> {
         let title = title.trim_end_matches(':').trim_end();
-        [
-            Self::ReturnedDirectly,
-            Self::ForwardedFromCalls,
-            Self::ForwardedFromValues,
-        ]
-        .into_iter()
-        .find(|kind| kind.title().eq_ignore_ascii_case(title))
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.title().eq_ignore_ascii_case(title))
     }
 }
 
@@ -167,6 +167,9 @@ pub struct CallBullet {
     /// The linked function, or the parameter in a code span, that the bullet starts with.
     pub callee: SymbolPath,
 
+    /// Whether the bullet starts with a bare code span rather than a link.
+    pub is_code_span: bool,
+
     /// The targets of the bullet's `, as [..]` clause, or [`None`] if it has none. A target that
     /// isn't a linked path gets a format finding and is left out.
     pub as_targets: Option<Vec<SymbolPath>>,
@@ -185,8 +188,9 @@ pub struct FormatFinding {
 /// The kinds of [`FormatFinding`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatFindingKind {
-    /// The section has no subsection, and starts with "Returns an error if:" or has bullets.
-    OldFormat,
+    /// The section has no subsection with a known title, and starts with "Returns an error if:",
+    /// which `has_intro` tells, or has bullets.
+    OldFormat { has_intro: bool },
 
     /// "Returns an error if:" comes before the subsections.
     ObsoleteIntro,
@@ -332,7 +336,9 @@ pub fn parse(doc_lines: &[DocLine]) -> Option<ErrorsSection> {
     };
     match shape {
         SectionShape::OldFormat => reader.push_finding(
-            FormatFindingKind::OldFormat,
+            FormatFindingKind::OldFormat {
+                has_intro: starts_with_intro,
+            },
             first_content.unwrap_or(doc_section.header),
         ),
         SectionShape::Subsections => {
@@ -364,9 +370,6 @@ pub fn misspelled_header(doc_lines: &[DocLine]) -> Option<Position> {
     }
     section::find(doc_lines, "Errors:").map(|doc_section| doc_section.header)
 }
-
-/// The intro line of the old format.
-const OLD_INTRO: &str = "Returns an error if:";
 
 /// The condition markers that may follow a direct error's head.
 const CONDITION_MARKERS: [&str; 4] = [" if ", " when ", " for ", " unless "];
@@ -634,7 +637,7 @@ impl SectionReader<'_> {
                 bullet.position,
             );
             for callee in callees {
-                self.push_call(callee, None, BulletStatus::Malformed, bullet);
+                self.push_call(callee, !is_link, None, BulletStatus::Malformed, bullet);
             }
             return;
         }
@@ -655,7 +658,7 @@ impl SectionReader<'_> {
                 };
                 self.read_direct_bullet(bullet, direct_status);
             } else {
-                self.push_malformed_call(callee, bullet);
+                self.push_malformed_call(callee, !is_link, bullet);
             }
             return;
         };
@@ -665,7 +668,7 @@ impl SectionReader<'_> {
         let tail = &text[tail_start..];
         let is_word_end = !after_wording.starts_with(|character: char| character.is_alphanumeric());
         if !is_word_end || !(tail.is_empty() || tail == "." || tail.starts_with(", ")) {
-            self.push_malformed_call(callee, bullet);
+            self.push_malformed_call(callee, !is_link, bullet);
             return;
         }
         let names_type = is_link && is_upper_camel_case(callee.last());
@@ -690,6 +693,7 @@ impl SectionReader<'_> {
         };
         self.push_call(
             callee,
+            !is_link,
             as_clause.map(|clause| clause.targets),
             status,
             bullet,
@@ -701,33 +705,35 @@ impl SectionReader<'_> {
     fn read_old_forwards_bullet(&mut self, bullet: &Bullet) {
         let text = bullet.text.as_str();
         let references = links::references(text, self.definitions);
-        let callee = references
+        let callee_reference = references
             .iter()
-            .find(|reference| text[reference.end..].starts_with('\''))
-            .and_then(|reference| SymbolPath::parse(&reference.path_text));
+            .find(|reference| text[reference.end..].starts_with('\''));
+        let callee = callee_reference.and_then(|reference| SymbolPath::parse(&reference.path_text));
         self.push_finding(
             FormatFindingKind::OldForwardsBullet {
                 callee: callee.clone(),
             },
             bullet.position,
         );
-        if let Some(callee) = callee {
-            self.push_call(callee, None, BulletStatus::Malformed, bullet);
+        if let (Some(callee), Some(reference)) = (callee, callee_reference) {
+            let is_code_span = reference.kind == ReferenceKind::BareCode;
+            self.push_call(callee, is_code_span, None, BulletStatus::Malformed, bullet);
         }
     }
 
-    /// Records a format finding for a `Forwarded from calls` bullet that names `callee` with
-    /// another wording, and the call it documents.
-    fn push_malformed_call(&mut self, callee: SymbolPath, bullet: &Bullet) {
+    /// Records a format finding for a `Forwarded from calls` bullet that names `callee`, in a code
+    /// span if `is_code_span` is set, with another wording, and the call it documents.
+    fn push_malformed_call(&mut self, callee: SymbolPath, is_code_span: bool, bullet: &Bullet) {
         self.push_finding(
             FormatFindingKind::MalformedCallBullet {
                 callee: callee.clone(),
             },
             bullet.position,
         );
-        self.push_call(callee, None, BulletStatus::Malformed, bullet);
+        self.push_call(callee, is_code_span, None, BulletStatus::Malformed, bullet);
     }
 
+    /// Records a direct bullet `bullet` with `head`, `as_targets` and `status`.
     fn push_direct(
         &mut self,
         head: SymbolPath,
@@ -743,21 +749,26 @@ impl SectionReader<'_> {
         });
     }
 
+    /// Records a call bullet `bullet` with `callee`, in a code span if `is_code_span` is set,
+    /// `as_targets` and `status`.
     fn push_call(
         &mut self,
         callee: SymbolPath,
+        is_code_span: bool,
         as_targets: Option<Vec<SymbolPath>>,
         status: BulletStatus,
         bullet: &Bullet,
     ) {
         self.section.call_bullets.push(CallBullet {
             callee,
+            is_code_span,
             as_targets,
             status,
             position: bullet.position,
         });
     }
 
+    /// Records a format finding of `kind` at `position`.
     fn push_finding(&mut self, kind: FormatFindingKind, position: Position) {
         self.section
             .format_findings
@@ -913,14 +924,31 @@ mod tests {
             .collect()
     }
 
+    /// # Returns
+    ///
+    /// The `# Errors` section of the docstring `text`, parsed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `text` has no `# Errors` section.
     fn section(text: &str) -> ErrorsSection {
         parse(&doc_lines(text)).expect("an errors section")
     }
 
+    /// # Returns
+    ///
+    /// `text` parsed as a symbol path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `text` isn't a valid path.
     fn path(text: &str) -> SymbolPath {
         SymbolPath::parse(text).expect("valid path")
     }
 
+    /// # Returns
+    ///
+    /// Each of `texts` parsed as a symbol path, as [`path`] parses it.
     fn paths(texts: &[&str]) -> Vec<SymbolPath> {
         texts.iter().map(|text| path(text)).collect()
     }
@@ -933,6 +961,12 @@ mod tests {
         format!("# Errors\n\n## {title}\n\n{}\n", bullets.join("\n"))
     }
 
+    /// # Returns
+    ///
+    /// For each direct bullet of `section`, a tuple containing:
+    ///
+    /// * The bullet's head.
+    /// * The targets of its `as` clause, if it has one.
     fn direct_heads(section: &ErrorsSection) -> Vec<(String, Option<Vec<SymbolPath>>)> {
         section
             .direct_bullets
@@ -941,6 +975,12 @@ mod tests {
             .collect()
     }
 
+    /// # Returns
+    ///
+    /// For each call bullet of `section`, a tuple containing:
+    ///
+    /// * The bullet's callee.
+    /// * The targets of its `as` clause, if it has one.
     fn call_callees(section: &ErrorsSection) -> Vec<(String, Option<Vec<SymbolPath>>)> {
         section
             .call_bullets
@@ -949,6 +989,12 @@ mod tests {
             .collect()
     }
 
+    /// # Returns
+    ///
+    /// For each format finding of `section`, a tuple containing:
+    ///
+    /// * The finding's kind.
+    /// * The line of its position.
     fn finding_kinds(section: &ErrorsSection) -> Vec<(FormatFindingKind, usize)> {
         section
             .format_findings
@@ -1003,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_grammar_forms() {
+    fn returned_directly_bullets_parse_heads_conditions_and_as_clauses() {
         let section = section(&under(
             RETURNED_DIRECTLY,
             &[
@@ -1040,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_format_findings() {
+    fn malformed_returned_directly_bullets_get_format_findings() {
         let section = section(&under(
             RETURNED_DIRECTLY,
             &[
@@ -1123,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn call_grammar_forms() {
+    fn forwarded_from_calls_bullets_parse_callees_as_clauses_and_free_text() {
         let section = section(&under(
             FORWARDED_FROM_CALLS,
             &[
@@ -1163,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn call_format_findings() {
+    fn malformed_forwarded_from_calls_bullets_get_format_findings() {
         let section = section(&under(
             FORWARDED_FROM_CALLS,
             &[
@@ -1223,15 +1269,23 @@ mod tests {
     }
 
     #[test]
-    fn section_shapes() {
+    fn sections_are_shaped_by_their_known_subsection_titles() {
         let old = section("# Errors\n\nReturns an error if:\n\n* [`E::A`] if a.");
         assert_eq!(old.shape, SectionShape::OldFormat);
-        assert_eq!(finding_kinds(&old), [(FormatFindingKind::OldFormat, 3)]);
+        assert_eq!(
+            finding_kinds(&old),
+            [(FormatFindingKind::OldFormat { has_intro: true }, 3)]
+        );
         assert_eq!(old.direct_bullets, []);
         let bullets_only = section("# Errors\n\n* Forwards [`f`]'s return values on failure.");
         assert_eq!(
             finding_kinds(&bullets_only),
-            [(FormatFindingKind::OldFormat, 3)]
+            [(FormatFindingKind::OldFormat { has_intro: false }, 3)]
+        );
+        let other_intro = section("# Errors\n\nReturns an [`Error`] if:\n\n* [`E::A`] if a.");
+        assert_eq!(
+            finding_kinds(&other_intro),
+            [(FormatFindingKind::OldFormat { has_intro: false }, 3)]
         );
         assert_eq!(bullets_only.call_bullets, []);
         assert_eq!(
@@ -1252,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn subsection_format_findings() {
+    fn subsection_layout_problems_get_format_findings() {
         let kind_findings = |text: &str| finding_kinds(&section(text));
         assert_eq!(
             kind_findings(

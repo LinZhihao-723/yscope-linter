@@ -53,7 +53,8 @@ impl DocSection {
     }
 
     /// Splits the section into its subsections, and groups the content of each part as
-    /// [`Self::content`] does:
+    /// [`Self::content`] does. `doc_lines` are the doc lines the section was found in, and
+    /// `definitions` are their link reference definitions:
     ///
     /// * A subsection starts at a header one level below the section's, or at a deeper header whose
     ///   title `is_subsection_title` accepts. It runs to the next subsection's header or to the
@@ -65,8 +66,7 @@ impl DocSection {
     ///
     /// # Returns
     ///
-    /// The split section, where `doc_lines` are the doc lines the section was found in and
-    /// `definitions` are their link reference definitions.
+    /// The split section.
     pub fn split(
         &self,
         doc_lines: &[DocLine],

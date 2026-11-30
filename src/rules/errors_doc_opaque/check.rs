@@ -354,17 +354,20 @@ mod tests {
 
     #[test]
     fn old_format_and_prose_only_sections_still_gate_opaque_sites() {
-        for doc in [
-            "/// Returns an error if:\n///\n/// * Forwards [`Store::open`]'s return values on \
-             failure.\n",
-            "/// Fails when the store does.\n",
+        for (doc, position) in [
+            (
+                "/// Returns an error if:\n///\n/// * Forwards [`Store::open`]'s return values on \
+                 failure.\n",
+                "10:12",
+            ),
+            ("/// Fails when the store does.\n", "8:12"),
         ] {
             let source_text = format!(
                 "/// Does things.\n///\n/// # Errors\n///\n{doc}fn subject(store: &Store) -> \
                  Result<(), Error> {{\n    let pending = store.pending;\n    pending?;\n    \
                  Ok(())\n}}\n"
             );
-            assert_eq!(positions(&source_text).len(), 1, "`{doc}`");
+            assert_eq!(positions(&source_text), [position], "`{doc}`");
         }
     }
 
