@@ -49,9 +49,9 @@ impl Cli {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * Forwards [`TargetSpec::from_str`]'s return values on failure.
+    /// * [`TargetSpec::from_str`]'s errors.
     pub fn into_config(self) -> Result<LintConfig, Error> {
         let targets = self
             .targets

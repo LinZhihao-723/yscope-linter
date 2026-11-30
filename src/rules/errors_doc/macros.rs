@@ -202,10 +202,10 @@ pub fn try_operator_positions(tokens: &TokenStream) -> Vec<Position> {
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`syn::Pat::parse_multi_with_leading_vert`]'s return values on failure.
-/// * Forwards [`syn::parse::ParseBuffer::parse`]'s return values on failure.
+/// * [`syn::Pat::parse_multi_with_leading_vert`]'s errors.
+/// * [`syn::parse::ParseBuffer::parse`]'s errors.
 fn parse_select(input: ParseStream<'_>) -> syn::Result<(Vec<syn::Expr>, Vec<syn::Expr>)> {
     let mut exprs = Vec::new();
     let mut arm_bodies = Vec::new();
@@ -296,10 +296,10 @@ fn collect_try_operator_positions(tokens: &TokenStream, positions: &mut Vec<Posi
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`syn::Pat::parse_multi_with_leading_vert`]'s return values on failure.
-/// * Forwards [`syn::parse::ParseBuffer::parse`]'s return values on failure.
+/// * [`syn::Pat::parse_multi_with_leading_vert`]'s errors.
+/// * [`syn::parse::ParseBuffer::parse`]'s errors.
 fn parse_pattern_taking(input: ParseStream<'_>) -> syn::Result<Vec<syn::Expr>> {
     let mut exprs = vec![input.parse()?];
     let _: Token![,] = input.parse()?;

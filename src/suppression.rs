@@ -731,13 +731,17 @@ impl Directive {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`InvalidSuppression::Syntax`] if the text doesn't have the form's syntax.
     /// * [`InvalidSuppression::UnknownKind`] if the keyword names no form.
     /// * [`InvalidSuppression::NoRuleIds`] if the `(...)` list is empty.
-    /// * [`InvalidSuppression::Selector`] if the list names a meta diagnostic or an unknown rule.
     /// * [`InvalidSuppression::MissingReason`] if the form needs a reason and the reason is empty.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`str::parse`]'s errors, as [`InvalidSuppression::Selector`], when the list names a meta
+    ///   diagnostic or an unknown rule.
     fn parse(text: &str) -> Result<Self, InvalidSuppression> {
         let directive = text
             .trim_start()

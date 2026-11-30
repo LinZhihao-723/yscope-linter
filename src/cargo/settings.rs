@@ -41,10 +41,10 @@ impl Settings {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * [`Error::InvalidSettings`] if the table has an unknown key or a value of the wrong type,
-    ///   or isn't a table.
+    /// * [`RawSettings::deserialize`]'s errors, as [`Error::InvalidSettings`], when the table has
+    ///   an unknown key or a value of the wrong type, or isn't a table.
     pub fn from_table(
         settings_table: Option<&serde_json::Value>,
         table: SettingsTable,
