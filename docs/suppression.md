@@ -485,6 +485,11 @@ fn f(store: &Store) -> Result<(), Error> {
 }
 ```
 
+A confirmation at the fn's own depth also makes `errors-doc-opaque` require the fn's
+`## Forwarded from values` subsection, and a subsection without one is reported, as [`Forwarded
+from values`](rules/errors-doc-opaque.md#forwarded-from-values) describes. These findings are on
+the docstring, in the fn's header, where no confirmation can go, so they are fixed in the section.
+
 Every other form that names the rule is an `invalid-suppression` for it, and covers nothing for it.
 The rest of the suppression stays valid, and still covers the findings of the other rules it names:
 

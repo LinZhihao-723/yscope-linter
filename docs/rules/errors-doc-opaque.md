@@ -7,7 +7,9 @@ a variable bound to a call, or an error built in place. Every other site is an o
 `res?` on a variable, `handle.await?` on a task or `Err(e)` of a value. `errors-doc` asks for no
 bullet for an opaque site, so this rule reports each one, and a reviewer confirms that its errors
 are documented: each opaque site of a documented fn, at every depth of its body, is a finding until
-a suppression that covers its statement confirms it, with a reason.
+a suppression that covers its statement confirms it, with a reason. The rule also checks that the
+fn's `# Errors` section has a `## Forwarded from values` subsection exactly when it has a confirmed
+site at its own depth, as [`Forwarded from values`](#forwarded-from-values) describes.
 
 ```rust
 /// Streams the messages.
@@ -34,9 +36,9 @@ example.rs:11:12: DOC005 errors-doc-opaque: `pending?` forwards `pending`, bound
 example.rs:13:22: DOC005 errors-doc-opaque: `res?` forwards an item of `cursor`, bound from `store.open()`, in a closure, which `errors-doc` can't attribute; confirm that its errors are documented where they go with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its source, such as with `.map_err(..)`
 ```
 
-The `pending?` site sends its error to the fn's caller, so the reviewer checks that `# Errors`
-documents it, here under `## Forwarded from values`, and confirms the site. The `res?` site sends
-its error to an item of the returned iterator, so its confirmation says where that error goes:
+The `pending?` site sends its error to the fn's caller, so the reviewer documents it under
+`## Forwarded from values` in `# Errors`, and confirms the site. The `res?` site sends its error to
+an item of the returned iterator, so its confirmation says where that error goes:
 
 ```rust
 /// Streams the messages.
@@ -67,6 +69,7 @@ fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>
 * [Which fns are checked](#which-fns-are-checked)
 * [Which sites are reported](#which-sites-are-reported)
 * [Confirming a site](#confirming-a-site)
+* [`Forwarded from values`](#forwarded-from-values)
 * [Diagnostics](#diagnostics)
 * [Migrating](#migrating)
 * [Known limits and when to suppress](#known-limits-and-when-to-suppress)
@@ -253,6 +256,60 @@ A confirmation is independent of `errors-doc`:
 When a confirmed site is removed, or rewritten so that its source can be named, such as
 `res.map_err(Error::Mongo)?`, its `allow` covers nothing and is an `unused-suppression`.
 
+## `Forwarded from values`
+
+A confirmed site at the fn's own depth sends errors that `# Errors` documents under
+`## Forwarded from values`, or `### Forwarded from values` in a `## Errors` section. The rule checks
+that the subsection is there exactly when the fn has such a site:
+
+* A fn with at least one confirmed site at its own depth needs the subsection, and gets a finding
+  at its `# Errors` header without it. The fn's own depth is its body, the closures it runs in
+  place, the async blocks it awaits directly and the tail async block of a fn that returns an
+  `impl Future`, as [Which sites are reported](#which-sites-are-reported) lists them.
+* A fn with the subsection but no confirmed site at its own depth gets a finding at the
+  subsection's header: either it has no site at its own depth, or none of its sites there is
+  confirmed. In the second case, each unconfirmed site also has its own finding.
+
+Only a statement-level confirmation counts, an `allow` that [Confirming a
+site](#confirming-a-site) accepts. A site in a nested scope, such as the closure of `.map(..)` or
+the async block passed to `tokio::spawn(..)`, doesn't count either, confirmed or not: its errors
+leave the closure or the block, and are documented where that value goes, such as the `## Errors`
+subsection of `# Returns` for the items of a returned stream. The finding of an unneeded subsection
+names the confirmed sites in nested scopes, if there are any.
+
+The check applies to every section shape. A section without subsections and an empty section have
+no `Forwarded from values` subsection, so a confirmed site at the fn's own depth makes them get the
+finding too, beside the finding that [`errors-doc`](errors-doc.md#diagnostics) reports for their
+shape. A header whose title only resembles the subsection's, such as `## Forwarded From Values:`,
+or that is at the wrong level, counts as the subsection, and `errors-doc` reports its format. The
+subsection's bullets aren't read: without types, they can't be matched with the sites, so a
+reviewer checks them.
+
+Trait method declarations have no body and are not checked; trait default methods are. A facade fn
+that disables `errors-doc` with `allow-item(errors-doc)`, as the last item of [Known limits and when
+to suppress](errors-doc.md#known-limits-and-when-to-suppress) describes, is still checked by this
+rule.
+
+These findings can't be suppressed: they are on the docstring, in the fn's header, where an `allow`
+of this rule is rejected, as is every broader form. Fix the section, or the confirmations.
+
+Confirming `pending?` in the first example above without documenting its errors:
+
+```console
+$ yscope-linter example.rs
+example.rs:3:1: DOC005 errors-doc-opaque: `messages` forwards errors from values at 1 confirmed opaque site on line 11, but `# Errors` has no `## Forwarded from values` subsection; add it as the last subsection, and describe those errors in it
+```
+
+With the subsection of the second example, the fn is clean. If `pending?` is then rewritten as
+`pending.map_err(Error::Pending)?`, the subsection documents nothing that leaves the fn, and
+`errors-doc` asks for a bullet for `Error::Pending` instead:
+
+```console
+$ yscope-linter example.rs
+example.rs:9:1: DOC005 errors-doc-opaque: `messages` has no opaque site at its own depth, so `## Forwarded from values` documents no error that leaves it; remove the subsection (its confirmed opaque site on line 18 is in a closure or block that `messages` doesn't run directly, whose errors are documented where its value goes)
+example.rs:15:36: DOC002 errors-doc: `messages` returns [`Error::Pending`] directly, but `Returned directly` has no bullet for it; add "* [`Error::Pending`] if ..."
+```
+
 ## Diagnostics
 
 Every diagnostic has the code `errors-doc-opaque`.
@@ -261,12 +318,20 @@ Every diagnostic has the code `errors-doc-opaque`.
 | ------- | ----- | --- |
 | `` <site>, which `errors-doc` can't attribute; confirm that `# Errors` documents its errors with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its source, such as with `.map_err(..)` `` | An opaque site at the fn's own depth, whose errors leave the fn. | Check that `# Errors` documents its errors and confirm it, or name its source. |
 | `` <site>, in <scope>, which `errors-doc` can't attribute; confirm that its errors are documented where they go with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its source, such as with `.map_err(..)` `` | An opaque site in a nested scope. `<scope>` is "a closure", "an async block", "a `try` block" or "a `stream!` or `try_stream!` body". | Confirm it, or name its source. |
+| `` `<fn>` forwards errors from values at <N> confirmed opaque sites on lines <lines>, but `# Errors` has no `## Forwarded from values` subsection; add it as the last subsection, and describe those errors in it `` | A confirmed site at the fn's own depth, and no `Forwarded from values` subsection. At the `# Errors` header. For a section without subsections or an empty section, the advice is "add it". | Add the subsection, and document the sites' errors in it. |
+| `` `<fn>` has no opaque site at its own depth, so `## Forwarded from values` documents no error that leaves it; remove the subsection `` | A `Forwarded from values` subsection in a fn without a site at its own depth. At the subsection's header. | Remove the subsection, or move its errors where they go. |
+| `` `<fn>` has `## Forwarded from values`, but its opaque site at its own depth isn't confirmed; confirm the site with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement if the subsection documents its errors, or remove the subsection `` | A `Forwarded from values` subsection in a fn whose one site at its own depth is unconfirmed. With several sites: "but none of its <N> opaque sites at its own depth is confirmed; confirm each site whose errors the subsection documents with ..". At the subsection's header. | Confirm the sites the subsection documents, or remove it. |
 
 `<site>` describes the site and its origin, such as "`` `res?` forwards an item of `cursor`, bound
-from `store.open()` ``".
+from `store.open()` ``". The heading names follow the section's level, such as `## Errors` and
+`### Forwarded from values`. When the fn has confirmed sites in nested scopes, the findings of an
+unneeded subsection end with a note that names their lines, such as "(its confirmed opaque site on
+line 18 is in a closure or block that `messages` doesn't run directly, whose errors are documented
+where its value goes)".
 
 With `--diff` or `FILE:RANGES`, a diagnostic is kept when any line of its fn is selected, from its
-first attribute or doc line to its closing brace.
+first attribute or doc line to its closing brace, so a change to the fn's body also reports a
+missing or unneeded subsection.
 
 ## Migrating
 
@@ -283,15 +348,29 @@ The rule is new and runs by default. To migrate a workspace:
    and a fn-header `allow(DOC)`, name the set's other rules, such as
    `allow-file(DOC001, DOC002, DOC003, DOC004, DOC006)`.
 
-A confirmed site's errors are documented under `## Forwarded from values`, whose content
-`errors-doc` doesn't read; see [`Forwarded from values`](errors-doc.md#forwarded-from-values).
-`errors-doc` still relaxes its stale checks beside opaque sites, as [Spawned tasks and other opaque
-sources](errors-doc.md#spawned-tasks-and-other-opaque-sources) describes. Requiring the subsection
-when a fn has a confirmed site at its own depth, and removing those relaxations, come with phase B
-of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
+5. For each fn with a confirmed site at its own depth, add a `## Forwarded from values`
+   subsection after the other subsections, and describe the sites' errors in it, such as
+   ``* The store's pending error, as [`Error::Pending`].``. Its content isn't read; see
+   [`Forwarded from values`](errors-doc.md#forwarded-from-values).
+6. Move the bullets that `errors-doc` now reports as stale beside an opaque site under
+   `## Forwarded from values`, when their errors leave the fn through the site's value: a join
+   error head such as ``[`tokio::task::JoinError`]`` beside an awaited task handle, and the
+   `Forwarded from calls` bullets of the calls whose results reach the fn as values, such as the
+   futures of `select!` arms and of `tokio::join!(..)`, or a task spawned by another fn whose
+   handle the fn awaits. Or rewrite the site with a mapper, such as `result.map_err(Error::Scan)?`,
+   so that `errors-doc` checks it.
+7. Remove `## Forwarded from values` where the fn has no confirmed site at its own depth, or
+   confirm the sites whose errors it documents.
 
 ## Known limits and when to suppress
 
+* Until phase C of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23),
+  the sites of a closure passed to a call, such as `retry(|| async { .. })`, and of the body of a
+  spawned task stay in a nested scope, so they never require `## Forwarded from values`, and a
+  subsection kept only for them is reported as unneeded. An awaited task handle, such as
+  `handle.await??`, is a site at the fn's own depth. The same holds for the sites of a `let`
+  closure that the fn calls, until
+  [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22).
 * Statements inside macro bodies, such as `select!` and `stream!`, aren't statement units for
   suppressions. Inside a macro body, an own-line `allow` covers only the next line, so it confirms a
   site whose `?` is on that line, and a trailing `allow` confirms the sites on its own line. An
