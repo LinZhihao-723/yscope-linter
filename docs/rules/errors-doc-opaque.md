@@ -108,7 +108,7 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 | A call whose callee can't be named | `(self.callback)(..)?` |
 | A `try_join!` future that isn't a call, a macro or an async block | `fut` in `tokio::try_join!(fut, load())?` |
 | `?` on a `select!` or a `try_join!` whose arguments the rule can't parse | `tokio::select! { .. }?` |
-| A `?` in a macro whose arguments the rule can't parse | `sqlx::query!(.. load()?)` |
+| A `?` in a macro whose arguments the rule can't parse | `tracing::info!(id = ?id, "{}", load()?)` |
 | `Err(..)` of a value, or of a converted value | `Err(e)`, `Err(e.into())` |
 | An adaptor on a value that the rule can't resolve | `x.map_err(to_status)?`, `value.context("..")?`, `x.ok_or(e)?` |
 | A sink whose items the rule can't trace | `items.collect::<Result<Vec<_>, _>>()?` |

@@ -104,20 +104,23 @@ its name or code.
 >     ``[`tokio::task::JoinError`]`` beside `handle.await??`, is stale; a qualified head whose last
 >     segment is the own type's name, such as ``[`sqlx::Error`]`` in a `Result<T, Error>` fn, is
 >     still taken as the own type;
->   * a `## Forwarded from calls` bullet for a function that the body only mentions, or that
->     another fn of the file calls, such as the task fn of a handle the fn receives, or the future
->     of a `select!` arm or of `tokio::join!(..)`, or whose future the fn spawns, such as the
->     `upload` of `tokio::spawn(upload(job))`, or a call inside a macro whose arguments the rule
->     can't parse, such as the `load` of `sqlx::query!(.. load()?)`, is stale.
+>   * a `## Forwarded from calls` bullet is stale for a function that:
+>     * the body only mentions;
+>     * another fn of the file calls, such as the task fn of a handle the fn receives;
+>     * the body calls for the future of a `select!` arm or of `tokio::join!(..)`;
+>     * the fn spawns, such as the `upload` of `tokio::spawn(upload(job))`;
+>     * the body calls inside a macro whose arguments the rule can't parse, such as the `load` of
+>       `tracing::info!(id = ?id, "{}", load()?)`.
 >
 >   Beside an opaque site at the fn's own depth, these findings say that the bullet may move under
 >   `## Forwarded from values`.
 > * A `# Errors` section without subsections, or an empty one, is told to add
 >   `## Forwarded from values` only when the fn has an opaque site at its own depth, not for any `?`
->   of its body. So a `?` in a nested scope, such as a `try_stream!` body, a `?` token of a macro
->   that isn't a postfix `?`, such as the `?Sized` of `m! { impl ?Sized for X {} }`, and `Ok` passed
->   as a callable, as in `o.map_or_else(|| Ok(0), Ok)`, no longer make a fn fail, and an opaque site
->   in an async block that the fn awaits directly now does.
+>   of its body. So a `?` in a `try_stream!` or `stream!` body that the rule can't parse, a `?`
+>   token of a macro that isn't a postfix `?`, such as the `?Sized` of
+>   `m! { impl ?Sized for X {} }`, and `Ok` passed as a callable, as in
+>   `o.map_or_else(|| Ok(0), Ok)`, no longer make a fn fail, and an opaque site in an async block
+>   that the fn awaits directly now does.
 > * `DOC005` and `errors-doc` have new messages, so a parser of the messages needs updating.
 >
 > To migrate: add `## Forwarded from values` after the other subsections of each fn with a

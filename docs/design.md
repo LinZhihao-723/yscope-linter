@@ -1878,15 +1878,15 @@ link, the message names the site as "a `?`" or "a returned value" instead, follo
   else. They never produce a value, so they are no callees, and `is_diverging` counts them.
 * Everything else (`Other`), including the assert family: the tokens are parsed as a
   comma-separated expression list, and then as a block's statements. If one parse succeeds, the
-  result is visited at the current depth. If both fail (`sqlx::query!` with SQL, or
-  `tracing::info!(id = ?id, "..")`), the scanner records only mentions, one per identifier in the
-  tokens, and an opaque site at each postfix `?`. A `Result` that the macro evaluates to forwards
-  the macro, as a call's forwards its callee: in a return position, at a `?`, or anywhere else
-  `callee_of` is asked for a callee, except as the value of a closure or an async block passed to
-  a call, which `with_callable_args` skips, since it need not be a `Result`, as the
-  `tokio::join!(..)` of `timeout(d, async { tokio::join!(..) })` isn't. The macro's path, with `!`
-  after its last segment, is its spelling and a mention. `SymbolPath::parse` keeps a trailing `!`
-  too, so a bullet for `write!` matches the macro and not a fn `write`, and the other way round.
+  result is visited at the current depth. If both fail (`tracing::info!(id = ?id, "..")`), the
+  scanner records only mentions, one per identifier in the tokens, and an opaque site at each
+  postfix `?`. A `Result` that the macro evaluates to forwards the macro, as a call's forwards its
+  callee: in a return position, at a `?`, or anywhere else `callee_of` is asked for a callee,
+  except as the value of a closure or an async block passed to a call, which `with_callable_args`
+  skips, since it need not be a `Result`, as the `tokio::join!(..)` of
+  `timeout(d, async { tokio::join!(..) })` isn't. The macro's path, with `!` after its last
+  segment, is its spelling and a mention. `SymbolPath::parse` keeps a trailing `!` too, so a bullet
+  for `write!` matches the macro and not a fn `write`, and the other way round.
 
 #### Library API tables
 
@@ -2683,10 +2683,10 @@ What `errors-doc` checks:
 Errors the scan can't attribute:
 
 * Macros whose tokens parse neither as expressions, statements nor the `select!` grammar
-  (`sqlx::query!` with SQL) hide their `?` and `Err(..)`. Their identifiers are only mentions, so a
-  call bullet naming a call inside is stale. Each postfix `?` is an opaque site, which
-  `errors-doc-opaque` reports, and its errors go under `Forwarded from values` beside the site's
-  confirmation.
+  (`tracing::info!(id = ?id, "..")`) hide their `?` and `Err(..)`. Their identifiers are only
+  mentions, so a call bullet naming a call inside is stale. Each postfix `?` is an opaque site,
+  which `errors-doc-opaque` reports, and its errors go under `Forwarded from values` beside the
+  site's confirmation.
 * Errors flowing through variables other than call and error bindings (`Err(error)` outside
   match-forwarding, `self.reply.await?`, `x??` through a `JoinHandle`, `commit?` on a tuple binding,
   a variable reassigned after its `let`, a `select!` arm's binding) are opaque sites, not

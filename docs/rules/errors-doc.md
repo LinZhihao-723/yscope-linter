@@ -1150,7 +1150,8 @@ site:
   `x`. A returned `Err(..)?` is none, since its `?` always returns the error.
 * A future of `try_join!` that isn't a call, a macro or an async block, and a `select!` or a
   `try_join!` at a `?` whose arguments the rule can't parse.
-* A `?` inside a macro whose arguments the rule can't parse, such as `sqlx::query!(.. load()?)`.
+* A `?` inside a macro whose arguments the rule can't parse, such as
+  `tracing::info!(id = ?id, "{}", load()?)`.
 * `Err(e)` of a value, such as `Err(error)` or `Err(error.into())`, and a call whose callee can't be
   named, such as `(self.callback)(..)?`.
 * `.map_err(f)`, `.context(..)` or `.ok_or_else(f)` on a value, where the rule can't resolve what it
@@ -1570,10 +1571,14 @@ A bullet is kept in these cases:
 * It names the same-name fn that a trait impl method calls through `Self::`, its type or `self.`,
   and the file has no inherent fn of that name. See [Recursion](#recursion).
 
-A function that the body only mentions is stale even beside an opaque site, such as a function whose
-task another fn spawns, a future of `select!` or `tokio::join!(..)`, whose result reaches the fn as
-a value, or a call inside a macro whose arguments the rule can't parse, such as the `load` of
-`sqlx::query!(.. load()?)`: its errors go under [`Forwarded from values`](#forwarded-from-values).
+A function that the body only mentions is stale even beside an opaque site, and its errors go under
+[`Forwarded from values`](#forwarded-from-values). This includes:
+
+* A function whose task another fn spawns.
+* A future of `select!` or `tokio::join!(..)`, whose result reaches the fn as a value.
+* A call inside a macro whose arguments the rule can't parse, such as the `load` of
+  `tracing::info!(id = ?id, "{}", load()?)`.
+
 Beside an opaque site at the fn's own depth, the finding says so.
 
 A bullet that names a type rather than a function gets a format finding instead.
