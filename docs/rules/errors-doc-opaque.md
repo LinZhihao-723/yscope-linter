@@ -4,12 +4,13 @@ Code: `DOC005`, in the `DOC` set. See the [rule index](README.md) for the codes 
 
 [`errors-doc`](errors-doc.md) checks an error site only when it can name the error's source: a call,
 a variable bound to a call, or an error built in place. Every other site is an opaque site, such as
-`res?` on a variable, `handle.await?` on a task or `Err(e)` of a value. `errors-doc` asks for no
-bullet for an opaque site, so this rule reports each one, and a reviewer confirms that its errors
-are documented: each opaque site of a documented fn, at every depth of its body, is a finding until
-a suppression that covers its statement confirms it, with a reason. The rule also checks that the
-fn's `# Errors` section has a `## Forwarded from values` subsection exactly when it has a confirmed
-site at its own depth, as [`Forwarded from values`](#forwarded-from-values) describes.
+`res?` on a variable, `handle.await?` on a task handle that the fn receives or `Err(e)` of a value.
+`errors-doc` asks for no bullet for an opaque site, so this rule reports each one, and a reviewer
+confirms that its errors are documented: each opaque site of a documented fn, at every depth of its
+body, is a finding until a suppression that covers its statement confirms it, with a reason. The
+rule also checks that the fn's `# Errors` section has a `## Forwarded from values` subsection
+exactly when it has a confirmed site at its own depth, as
+[`Forwarded from values`](#forwarded-from-values) describes.
 
 ```rust
 /// Streams the messages.
@@ -102,9 +103,9 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 | ---- | ------- |
 | `?` on a variable, a parameter, a field, an index or a dereference | `res?`, `self.pending?` |
 | A returned variable, field, index or dereference | `result` at the fn's tail |
-| An awaited task, with its join error | `handle.await?`, `tokio::spawn(..).await?` |
-| The outer `?` of `x??`, except for `timeout(..)` | `handle.await??` |
-| A returned `x?`, whose value is the `Result` inside `x`, except for `timeout(..)` and `Err(..)?` | `handle.await.map_err(Error::Join)?` at the fn's tail |
+| An awaited task that `errors-doc` can't trace to its spawn call, with its join error | `handle.await?` on a parameter, a field or an item of a collection, `Listener::spawn(a, b).await?` |
+| The outer `?` of `x??`, except for `timeout(..)` and a traced task | `handle.await??` on an untraced handle |
+| A returned `x?`, whose value is the `Result` inside `x`, except for `timeout(..)`, a traced task and `Err(..)?` | `handle.await.map_err(Error::Join)?` at the fn's tail, on an untraced handle |
 | A call whose callee can't be named | `(self.callback)(..)?` |
 | A `try_join!` future that isn't a call, a macro or an async block | `fut` in `tokio::try_join!(fut, load())?` |
 | `?` on a `select!` or a `try_join!` whose arguments the rule can't parse | `tokio::select! { .. }?` |
@@ -117,16 +118,21 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 Sites are reported at every depth of the fn's body:
 
 * The body itself, including the tail async block of a fn that returns an `impl Future`, the
-  closures it runs in place, and the async blocks it awaits directly, such as
-  `async { .. }.await?`, the future of `timeout(d, async { .. }).await??`, or an async block that
-  `try_join!` awaits. Their errors leave the fn. So do the in-place scopes bound with `let`, such
-  as `let r = async { .. }.await;` or `let r = (|| { .. })();`, when a later `r?`, `return r` or
-  tail `r` passes the value on, under error adaptors such as `.context(..)` but not `.map_err(..)`.
-  The binding itself is then no site. A value that leaves only through `r.map_err(f)` has its
-  errors mapped, so the scope stays nested, as in `async { .. }.await.map_err(f)?`.
-* Closures, including the ones passed to iterator and stream adaptors and to `tokio::spawn`, async
-  blocks, `try` blocks and the bodies of `stream!` and `try_stream!`. Their errors leave the closure
-  or the block, and go wherever the closure's value goes.
+  closures it runs in place, and the async blocks it awaits directly, such as `async { .. }.await?`,
+  the future of `timeout(d, async { .. }).await??`, an async block that `try_join!` awaits, or one
+  that `block_on(..)` runs. So are the closures and async blocks passed to a call in a return
+  position, as [Closures passed to a call](errors-doc.md#closures-passed-to-a-call) describes, and
+  the closure or async block of a spawned task that the fn awaits or joins in a return position, as
+  [Spawned tasks](errors-doc.md#spawned-tasks) describes. Their errors leave the fn. So do the
+  in-place scopes bound with `let`, such as `let r = async { .. }.await;` or
+  `let r = (|| { .. })();`, when a later `r?`, `return r` or tail `r` passes the value on, under
+  error adaptors such as `.context(..)` but not `.map_err(..)`. The binding itself is then no site.
+  A value that leaves only through `r.map_err(f)` has its errors mapped, so the scope stays nested,
+  as in `async { .. }.await.map_err(f)?`.
+* Other closures, such as the ones passed to iterator and stream adaptors, to a call whose result
+  the fn handles itself, or to a `tokio::spawn` whose task the fn doesn't await, async blocks, `try`
+  blocks and the bodies of `stream!` and `try_stream!`. Their errors leave the closure or the block,
+  and go wherever the closure's value goes.
 
 The arm bodies of a `select!` run at the fn's own depth. A closure that runs in place is scanned
 once, as part of the fn.
@@ -197,7 +203,7 @@ The message names the site and, where the rule can trace it, where its value com
 * The error parameter of `.or_else(|e| ..)` or `.map_or_else(|e| .., ..)`, and an `Err` in its
   place: "the error of the parameter `x`".
 * A field or a parameter: "the field `self.pending`", "the parameter `res`".
-* A task: "the join error of `h`, bound from `tokio::spawn(..)`".
+* A task that `errors-doc` can't trace: "the join error of `h`, bound from `Listener::spawn(..)`".
 
 Where it can't trace the value, such as a variable assigned again after its `let`, the message
 says "an error whose source can't be traced".
@@ -263,20 +269,21 @@ A confirmed site at the fn's own depth sends errors that `# Errors` documents un
 `## Forwarded from values`, or `### Forwarded from values` in a `## Errors` section. The rule checks
 that the subsection is there exactly when the fn has such a site:
 
-* A fn with at least one confirmed site at its own depth needs the subsection, and gets a finding
-  at its `# Errors` header without it. The fn's own depth is its body, the closures it runs in
-  place, the async blocks it awaits directly and the tail async block of a fn that returns an
-  `impl Future`, as [Which sites are reported](#which-sites-are-reported) lists them.
+* A fn with at least one confirmed site at its own depth needs the subsection, and gets a finding at
+  its `# Errors` header without it. The fn's own depth is its body, the closures it runs in place,
+  the async blocks it awaits directly, the tail async block of a fn that returns an `impl Future`,
+  the closures passed to a call in a return position and what an awaited traced task runs, as [Which
+  sites are reported](#which-sites-are-reported) lists them.
 * A fn with the subsection but no confirmed site at its own depth gets a finding at the
   subsection's header: either it has no site at its own depth, or none of its sites there is
   confirmed. In the second case, each unconfirmed site also has its own finding.
 
-Only a statement-level confirmation counts, an `allow` that [Confirming a
-site](#confirming-a-site) accepts. A site in a nested scope, such as the closure of `.map(..)` or
-the async block passed to `tokio::spawn(..)`, doesn't count either, confirmed or not: its errors
-leave the closure or the block, and are documented where that value goes, such as the `## Errors`
-subsection of `# Returns` for the items of a returned stream. The finding of an unneeded subsection
-names the confirmed sites in nested scopes, if there are any.
+Only a statement-level confirmation counts, an `allow` that [Confirming a site](#confirming-a-site)
+accepts. A site in a nested scope, such as the closure of `.map(..)` or the async block of a task
+that the fn spawns without awaiting it, doesn't count either, confirmed or not: its errors leave the
+closure or the block, and are documented where that value goes, such as the `## Errors` subsection
+of `# Returns` for the items of a returned stream. The finding of an unneeded subsection names the
+confirmed sites in nested scopes, if there are any.
 
 The check applies to every section shape. A section without subsections and an empty section have
 no `Forwarded from values` subsection, so a confirmed site at the fn's own depth makes them get the
@@ -356,27 +363,23 @@ The rule is new and runs by default. To migrate a workspace:
    ``* The store's pending error, as [`Error::Pending`].``. Its content isn't read; see
    [`Forwarded from values`](errors-doc.md#forwarded-from-values).
 6. Move the bullets that `errors-doc` now reports as stale beside an opaque site under
-   `## Forwarded from values`, when their errors leave the fn through the site's value: a join
-   error head such as ``[`tokio::task::JoinError`]`` beside an awaited task handle, and the
+   `## Forwarded from values`, when their errors leave the fn through the site's value: a join error
+   head such as ``[`tokio::task::JoinError`]`` beside a task handle that the fn receives, and the
    `Forwarded from calls` bullets of the calls whose results reach the fn as values, such as the
-   futures of `select!` arms and of `tokio::join!(..)`, or a task spawned by another fn whose
-   handle the fn awaits. Or rewrite the site with a mapper, such as `result.map_err(Error::Scan)?`,
-   so that `errors-doc` checks it. Phase C of
-   [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23) may move the
-   bullets of traceable spawned tasks back, and a later change those of `select!` arms and
-   `tokio::join!(..)`.
+   futures of `select!` arms and of `tokio::join!(..)`, or a task spawned by another fn whose handle
+   the fn awaits. Or rewrite the site with a mapper, such as `result.map_err(Error::Scan)?`, so that
+   `errors-doc` checks it. A later change may move the bullets of `select!` arms and
+   `tokio::join!(..)` back.
 7. Remove `## Forwarded from values` where the fn has no confirmed site at its own depth, or
    confirm the sites whose errors it documents.
 
 ## Known limits and when to suppress
 
-* Until phase C of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23),
-  the sites of a closure passed to a call, such as `retry(|| async { .. })`, and of the body of a
-  spawned task stay in a nested scope, so they never require `## Forwarded from values`, and a
-  subsection kept only for them is reported as unneeded. An awaited task handle, such as
-  `handle.await??`, is a site at the fn's own depth. The same holds for the sites of a `let`
-  closure that the fn calls, until
-  [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22).
+* The sites of a `let` closure that the fn calls stay in a nested scope, so they never require
+  `## Forwarded from values`, until
+  [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22). A `let` closure
+  passed by name to a call in a return position is unwrapped, so its sites are at the fn's own
+  depth.
 * Statements inside macro bodies, such as `select!` and `stream!`, aren't statement units for
   suppressions. Inside a macro body, an own-line `allow` covers only the next line, so it confirms a
   site whose `?` is on that line, and a trailing `allow` confirms the sites on its own line. An
@@ -389,8 +392,10 @@ The rule is new and runs by default. To migrate a workspace:
   sink stay the closure's, while the closure's value is checked at the fn's own depth. So in
   `foo().and_then(|x| { x.a?; Err(e) })?`, `Err(e)` is a site at the fn's own depth and `x.a?` a
   site in a closure.
-* A closure or async block whose value is a plain `Result` value, such as
-  `tokio::spawn(async move { result })`, isn't reported, since its value isn't shaped like an error.
+* A nested closure or async block whose value is a plain `Result` value, such as the async block of
+  a `tokio::spawn(async move { result })` that the fn doesn't await, isn't reported, since its value
+  isn't shaped like an error. Neither is the plain value of a closure passed to a call, such as the
+  `x` of `retry(|| x)`, which may be the call's `Ok` value.
 * A `break Err(..)` value of a loop isn't reported.
 * A scope's type isn't inferred, so a closure, an async block or a `try` block that returns an
   `Option` reports its `?` sites unless its return type is written, its value or a `return` value

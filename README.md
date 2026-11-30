@@ -81,8 +81,8 @@ its name or code.
 > * An `# Errors:` header with a colon is reported, and every `errors-doc` message is reworded, so
 >   a parser of the messages needs updating.
 >
-> Phase B of [#23](https://github.com/y-scope/yscope-linter/issues/23), in the note below, and
-> phase C follow.
+> Phases B and C of [#23](https://github.com/y-scope/yscope-linter/issues/23) follow, in the notes
+> below.
 
 > [!IMPORTANT]
 > Phase B of [#23](https://github.com/y-scope/yscope-linter/issues/23) checks
@@ -123,18 +123,66 @@ its name or code.
 >   that the fn awaits directly now does.
 > * `DOC005` and `errors-doc` have new messages, so a parser of the messages needs updating.
 >
-> To migrate: add `## Forwarded from values` after the other subsections of each fn with a
-> confirmed site at its own depth, and describe the sites' errors in it; move the bullets that
-> `errors-doc` now reports as stale there when their errors reach the fn through the site's value,
-> or rewrite the site with a mapper, such as `.map_err(Error::Scan)?`; and remove the subsection
-> where nothing at the fn's own depth is confirmed. See
-> [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). Phase C will attribute the join
-> error and the task's errors of a traceable spawned task, which may move them back under
-> `## Returned directly` and `## Forwarded from calls`, and will check the closures passed to calls,
-> whose sites stay nested until then, as do those of `let` closures until
+> To migrate: add `## Forwarded from values` after the other subsections of each fn with a confirmed
+> site at its own depth, and describe the sites' errors in it; move the bullets that `errors-doc`
+> now reports as stale there when their errors reach the fn through the site's value, or rewrite the
+> site with a mapper, such as `.map_err(Error::Scan)?`; and remove the subsection where nothing at
+> the fn's own depth is confirmed. See
+> [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). Phase C, in the note below,
+> attributes the join error and the task's errors of a traceable spawned task, which moves them back
+> under `## Returned directly` and `## Forwarded from calls`, and checks the closures passed to
+> calls. The sites of `let` closures stay nested until
 > [#22](https://github.com/y-scope/yscope-linter/issues/22). The bindings of `select!` arms and the
-> outputs of `tokio::join!(..)` stay opaque after phase C; attributing them to their futures is a
-> later change, which may move their bullets back under `## Forwarded from calls`.
+> outputs of `tokio::join!(..)` stay opaque; attributing them to their futures is a later change,
+> which may move their bullets back under `## Forwarded from calls`.
+
+> [!IMPORTANT]
+> Phase C of [#23](https://github.com/y-scope/yscope-linter/issues/23) checks the closures passed to
+> calls, spawned tasks and pass-through helpers. A run that passed before may fail:
+>
+> * A closure or an async block passed to a call in a return position, such as the closure of
+>   `retry(3, || ..)`, is part of the fn when it has an exit. Its calls and the errors it builds
+>   need bullets beside the call's bullet, mapped as the call's adaptor maps the call, and its
+>   opaque sites are at the fn's own depth, so a confirmed one requires `## Forwarded from values`.
+>   A `let` closure passed by name and an async block passed to a call count too. The rule assumes
+>   that the function passes the closure's errors on unchanged; where it doesn't, suppress the
+>   call's findings with a statement-level `allow(errors-doc)` whose reason says what the function
+>   does. A bullet for the call no longer stands in for the closure's errors, nor the other way
+>   around, and the message "`f` forwards errors from `g`, whose closures return .." is gone. A
+>   closure's value no longer spells the call, so ``[`Client::start_job`]'s errors.`` no longer
+>   documents `call_with_retry(cfg, || client.start_job(..))`.
+> * A spawned task that the fn awaits or joins in a return position, spawned with one argument
+>   directly or through a `let`, is traced. Its join error needs the head
+>   ``[`tokio::task::JoinError`]``, or ``[`std::thread::Result`]`` for a joined thread, under
+>   `## Returned directly`, with an `as` clause when the fn maps it, such as
+>   ``[`tokio::task::JoinError`], as [`Error::TaskJoin`], if ..``. A head that names the mapping's
+>   target, such as ``[`Error::TaskJoin`] if ..``, is reported. The task's own error is forwarded
+>   from what the task runs, so ``[`upload`]'s errors.`` is required for
+>   `tokio::spawn(upload(job))`, and its closure or async block is checked as the fn's own. A bullet
+>   for the spawn fn is stale. The opaque sites of the `.await` are gone, so their confirmations are
+>   reported as unused (`LNT003`), and `## Forwarded from values` may become unneeded.
+> * A pass-through helper needs the location, signature, body and call site that [Pass-through
+>   helpers](docs/rules/errors-doc.md#pass-through-helpers) lists. Any other helper given a call's
+>   error, such as an `async` helper, a `self.` method, a helper given the error of a `let`-`else`,
+>   or `wrap` in `Err(e) => Err(wrap(e))` with `fn wrap(e: sqlx::Error) -> Error`, maps the call's
+>   error: the call's bullet needs the errors it builds as `as` targets, such as
+>   ``[`insert`]'s errors, as [`Error::Sql`].``, in place of ``[`Error::Sql`] if ..``.
+> * An error-building helper, such as the `invalid` of `Err(invalid(path))`, is resolved only when
+>   it is a free fn or a `Self::` fn of the file that isn't `async`, returns a plain error type, and
+>   builds an error in every branch. Otherwise only its return type is known, so a `self.` method, a
+>   `let` closure or a trait method no longer gives its variants.
+> * An async block that `block_on(..)` runs, such as `rt.block_on(async { .. })`, runs in place, so
+>   its calls and errors need bullets.
+> * `errors-doc` has new messages, "`f` returns [`X`] directly, mapped into [`E::V`], .." and
+>   "[`E::V`] is what `f` maps [`X`] into; ..", so a parser of the messages needs updating.
+>
+> To migrate: document the calls and errors of each closure passed to a call beside the call's
+> bullet, or suppress the call's findings where the function doesn't pass the closure's errors on;
+> give each traced task's join error its fixed head, with the mapping's target in an `as` clause,
+> move the bullets of the task's calls back under `## Forwarded from calls`, and remove the unused
+> confirmations; and turn the plain bullets of calls whose helper is now a mapper into bullets with
+> `as` targets. See [Migrating from the old
+> format](docs/rules/errors-doc.md#migrating-from-the-old-format).
 
 > [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources

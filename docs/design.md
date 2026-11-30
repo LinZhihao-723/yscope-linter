@@ -912,13 +912,13 @@ The model has three parts:
   rules](#symbol-paths-and-matching), per subsection, and reports missing, stale and misplaced
   documentation and `as` clauses that don't fit the mapping.
 
-The format is phases A and B of
+The format is phases A to C of
 [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23). Phase B added the
-presence check of `Forwarded from values`, which [`errors-doc-opaque`](#errors-doc-opaque) runs,
-and dropped the relaxations of the reverse checks beside opaque sites and unresolved mappers. Phase
-C adds the closure heuristic for closures passed to calls, spawned tasks and the pass-through helper
-constraints. Until then, those parts behave as before: see [Pending: phase
-C](rules/errors-doc.md#pending-phase-c).
+presence check of `Forwarded from values`, which [`errors-doc-opaque`](#errors-doc-opaque) runs, and
+dropped the relaxations of the reverse checks beside opaque sites and unresolved mappers. Phase C
+added the heuristic for [closures passed to calls](#closures-passed-to-calls), [spawned
+tasks](#spawned-tasks), and the constraints of [pass-through and error-building
+helpers](#helper-and-pass-through-resolution).
 
 ### Stages
 
@@ -1176,8 +1176,10 @@ call bullets. So the callers never align parallel vectors by index.
 `FileIndex::build` indexes a parsed file once, for every fn in it:
 
 * `helper_fns(name)`: every fn item in the file (free, inherent, trait impl and trait default) with
-  that name, with its signature, its body and its owner: the last segment of its impl's self type,
-  its trait's name, or none for a free fn.
+  that name, with its signature, its body, its owner (the last segment of its impl's self type, its
+  trait's name, or none for a free fn) and its `HelperKind` (`Free`, `Inherent`, `TraitImpl` or
+  `Trait`), which the location rule of [pass-through and error-building
+  helpers](#helper-and-pass-through-resolution) reads.
 * `identifier_counts`: how often each identifier appears in the file, including inside macro bodies.
   The imported-only trait rule of `QualifierLinks` uses it.
 * `has_inherent_fn(type, name)`: whether an inherent impl of the file whose self type's last
@@ -1266,6 +1268,17 @@ one in a return position is visited twice per visit of the outer one, so the vis
 exponentially with the nesting depth of in-place closures in return positions. Real code nests one
 or two.
 
+The closures and async blocks passed to a call whose error leaves the fn, and the closure or async
+block that a traced spawned task runs, are unwrapped the same way (see [Closures passed to
+calls](#closures-passed-to-calls) and [Spawned tasks](#spawned-tasks)). `scan` first indexes every
+closure and async block of the body by position (`ScopeIndexer` into `scope_index`), by a closure's
+first `|` and an async block's `async`, outside nested items and macro bodies, so that a `Callee`
+names the scopes it is passed by position (`passed_scopes`) and a binding stores no syntax.
+`unwrap_scope` visits one at depth 0 only: inside a nested scope the walk's own visit records its
+callees as nested callees already, so an unwrapped closure inside an unwrapped closure costs one
+more visit, not twice as many. `unwrapping` holds the scopes being unwrapped, so a closure that
+names itself through a shadowed `let` binding is visited once.
+
 `BodyFacts` holds:
 
 * `obligations`: what the section must document, each with its position. They are recorded only at
@@ -1274,9 +1287,9 @@ or two.
   [`errors-doc-opaque`](#errors-doc-opaque). Each has its position, a description for messages, and
   its innermost `NestedScopeKind`, or none at depth 0.
 * `nested_callees`: the callee of every obligation that would be recorded inside a nested scope,
-  such as the `register` of `self.spawn_body(async move { this.register().await? })`, and the callee
-  of every [possibly recursive](#callees) call. They only keep `Forwarded from calls` bullets from
-  going stale.
+  such as the `register` of a `tokio::spawn(async move { this.register().await? })` that the fn
+  doesn't await, and the callee of every [possibly recursive](#callees) call. They only keep
+  `Forwarded from calls` bullets from going stale.
 * `mentions`: every expression path, call path, method path (qualified by its builder type, see
   [Query builders](#query-builders)) and struct-literal path, at any depth, plus `into_iter` and
   `next` for every `for` loop, the path of every macro that is a callee (see [Macros](#macros)),
@@ -1307,12 +1320,16 @@ and their obligations are dropped there.
 
 #### Obligations and spellings
 
-`ObligationKind` has six kinds:
+`ObligationKind` has five kinds:
 
-* `Direct { error, mapping }`: the body constructs `error` and returns it. `mapping` is
-  `Mapping::Converted { target }` for an explicit conversion, such as `Err(X::V.into())`, that no
-  `From` conversion of the file respells and whose error isn't of the target type already, and
-  `Mapping::Unchanged` otherwise.
+* `Direct { error, mapping }`: the body constructs `error`, or a traced task fails with it, and
+  returns it. `mapping` is `Mapping::Converted { target }` for an explicit conversion, such as
+  `Err(X::V.into())`, that no `From` conversion of the file respells and whose error isn't of the
+  target type already, `Mapping::Into { errors }` for an explicit mapping into `errors`, such as the
+  join error of `handle.await.map_err(Error::TaskJoin)` or an error that a closure passed to
+  `retry(..).map_err(Error::Retry)` builds, and `Mapping::Unchanged` otherwise. It is never
+  `Mapping::Context`: a context maps a `Direct` error into `anyhow::Error` outside an `anyhow` fn,
+  and leaves it unchanged inside one (`context_mapping`).
 * `Forward { callee, mapping }`: the body propagates `callee`'s error, `Unchanged` up to an
   implicit `From`, `Converted { target }` by an explicit conversion (`.map_err(Into::into)`,
   `X::from`, `Box::new`, `|e| e.into()`, `Err(e) => Err(e.into())`), or wrapped in an anyhow
@@ -1325,9 +1342,6 @@ and their obligations are dropped there.
   each error is the primary one, before a `From` respelling.
 * `EitherUnknown { callee, mapper }`: the body maps `callee`'s error with a mapper the scan can't
   resolve. `mapper` describes it for the message.
-* `HigherOrder { callee, closure_errors, mapping }`: the body passes closures to `callee`, whose
-  result leaves the fn mapped by `mapping`, and the closures build and return `closure_errors` (see
-  [Higher-order calls](#higher-order-calls)).
 * `HelperError { helper, error_type }`: the body returns an error that `helper` builds, and the scan
   can't resolve which. A helper returns an error, not a `Result`, so it can't fail and is never a
   callee: `callee()` is [`None`] for it, as for `Direct`. `error_type` is the fn's own error type
@@ -1346,7 +1360,7 @@ messages) first, plus the error type of the value when the expression names it.
   as the last method first, then the chain's earlier method calls. The call at the chain's root is
   not a spelling, so `SpiderClient::builder(e).connect()?` forwards `connect`, which ``
   [`SpiderClient::builder`] `` doesn't document.
-* A call that passes callables is spelled with their callees first.
+* A call that passes fn paths or callable parameters as callables is spelled with them first.
 * anyhow errors have the error type `anyhow::Error`.
 
 Positions:
@@ -1369,22 +1383,27 @@ classifies `r?` with the earlier binding of `r`. Every name of the pattern also 
 `value_origins`, for the messages of opaque sites, and a name that another pattern binds loses its
 earlier bindings:
 
-* A closure (`let to_status = |e| ..;`) keeps three summaries: the errors its body classifies to,
-  for use as a mapper, the callee of its value, for a call of the closure, and the errors that its
-  value returns directly (`value_errors`), when they all resolve. The callee comes from
-  `callee_of`, which peels the error adaptors (see [Callees](#callees)), so
-  `let create = |d| create_dir_all(d).context(..);` keeps `create_dir_all`. A call of a closure
-  without a callee, such as `internal(..)` after `let internal = |reason| Err(Error::Internal {
-  reason });`, returns its `value_errors` as `Direct` errors at the call's site.
-* A spawn (`let handle = tokio::spawn(..);`) makes a `?` on the awaited binding an error-shaped
-  opaque site, as an awaited spawn is.
+* A closure (`let to_status = |e| ..;`) keeps its position, for unwrapping it when it is passed by
+  name to a call, and three summaries: the errors its body classifies to, for use as a mapper, the
+  callee of its value, for a call of the closure, and the errors that its value returns directly
+  (`value_errors`), when they all resolve. The callee comes from `callee_of`, which peels the error
+  adaptors (see [Callees](#callees)), so `let create = |d| create_dir_all(d).context(..);` keeps
+  `create_dir_all`. A call of a closure without a callee, such as `internal(..)` after
+  `let internal = |reason| Err(Error::Internal { reason });`, returns its `value_errors` as `Direct`
+  errors at the call's site.
+* A spawn (`let handle = tokio::spawn(..);`) keeps a `SpawnedTask`: whether `spawn_task_arg` traces
+  the call (one argument), and the `TaskSource` of what it runs, as `task_source` finds it. An
+  awaited or joined traced binding is classified as in [Spawned tasks](#spawned-tasks), and an
+  untraced one is an error-shaped opaque site, as an awaited untraced spawn is.
 * A query builder keeps the builder's type.
 * An error constructor (`let e = Error::B;`) keeps its errors, so `return Err(e)` returns
-  `Error::B`. So does a call of a helper that resolves to errors, such as
-  `let error = self.error_here(kind);` for a helper whose body is an `Error` literal. A call of a
-  constructor fn of a type, such as `let handle = Handle::new(..);`, is also a call binding, since
-  the scan can't tell an error built in place from a `Result`, so a tail `handle` forwards
-  `Handle::new`.
+  `Error::B`. So does a call of an error-building helper that resolves to errors, such as
+  `let error = invalid(path);`. A call of a helper that doesn't resolve, such as
+  `let error = self.error_here(kind);`, keeps the helper and its error type in
+  `helper_error_bindings`, so `Err(error)` is that helper's `HelperError`, and is a call binding
+  too, since the helper may return a `Result`. A call of a constructor fn of a type, such as
+  `let handle = Handle::new(..);`, is also a call binding, since the scan can't tell an error built
+  in place from a `Result`, so a tail `handle` forwards `Handle::new`.
 * Any other call or method call (`let result = run().await;`), unless the `let` has an `else`, keeps
   its callee, so `result` or `result?` in a return position forwards `run`. The callee comes from
   `callee_of` too, so `let result = run().context(..);` keeps `run`. The binding (a `CallBinding`)
@@ -1406,7 +1425,10 @@ earlier bindings:
   binding, and an `Err(e) => e` arm keeps it as an `err_binding_calls` entry of the name. An
   earlier arm without a guard that takes every error (`catches_every_error`: `Err(_)`, `Err(..)`,
   `Err(e)` or `Err(e @ _)`) leaves only `Ok` values to the kept arm, so the `match` keeps nothing.
-* A `let Err(e) = call() else { .. };` puts `e` in `err_binding_calls` with the call's callee.
+* A `let Err(e) = call() else { .. };` puts `e` in `err_binding_calls` with the call's callee. An
+  entry records whether it comes from an `Err(e)` arm of a `match` or an `if let` on the call
+  (`ErrBinding::is_arm`), the only binding a [pass-through
+  helper](#helper-and-pass-through-resolution) may be given.
 
 A binding stores only these summaries, computed when the `let` is visited, never syntax.
 
@@ -1420,7 +1442,9 @@ An `Err(..)` is a `Direct` obligation only in a return position, where its value
   `.unwrap_or_else(|| Err(..))`).
 * The value and the `return` values of a closure that a call in a return position runs in place,
   such as the closure of `std::thread::scope(..)` (see [Values that leave the
-  fn](#values-that-leave-the-fn)).
+  fn](#values-that-leave-the-fn)), of a closure or async block passed to such a call (see [Closures
+  passed to calls](#closures-passed-to-calls)), and of what a traced task runs (see [Spawned
+  tasks](#spawned-tasks)).
 
 So `tx.send(Err(Error::Cancelled))`, `results.push(Err(..))`, `value == Err(..)` and `assert_eq!(r,
 Err(..))` record nothing. The same walk classifies the calls in return positions, so one rule,
@@ -1441,13 +1465,15 @@ errors, plus two flags: an unknown branch (a helper or mapper it can't resolve) 
   `ctor` (`Status::internal(..)`): the type `T`.
 * `anyhow!(..)`, `anyhow::anyhow!(..)` or `format_err!(..)`: `anyhow::Error`.
 * `if`, `match` and blocks: the union of the branches' tails.
-* A call of a lower-case fn path (`unsupported_type_error()`, `Self::to_status(..)`), or a method
-  call on `self` (resolved as `Self::to_status`): a [helper](#helper-and-pass-through-resolution).
-  Unresolved, it is unknown, and so is any other method call or a call of something other than a
-  path. `helper_callee` also takes a method call on a call binding, a parameter or a field of
-  `self` (`Err(reader.corrupt(..))`) as a helper call, unless the method is a conversion, an error
-  adaptor or a value method (`is_error_building_method_call`).
-* A variable bound to an error constructor or a resolved helper: that binding's errors.
+* A call of a lower-case fn path (`unsupported_type_error()`, `Self::to_status(..)`): a
+  [helper](#helper-and-pass-through-resolution), resolved by the `HelperMode` that the caller
+  passes. A method call on `self` is resolved as `Self::to_status` only by a mapper. Unresolved, it
+  is unknown, and so is any other method call or a call of something other than a path.
+  `helper_callee` also takes a method call on a call binding, a parameter or a field of `self`
+  (`Err(reader.corrupt(..))`) as a helper call, unless the method is a conversion, an error adaptor
+  or a value method (`is_error_building_method_call`).
+* A variable bound to an error constructor or a resolved helper: that binding's errors. A variable
+  bound to an unresolved helper (`helper_error_bindings`): unknown.
 * `x.clone()`: the errors of `x` if all of `x`'s branches are errors, and unknown otherwise, like
   any other method call, so `Err(self.err.clone())` is an opaque site.
 * A literal or a message built in place (`()`, a literal such as `false`, `-1` or a string,
@@ -1465,44 +1491,69 @@ An `Err(arg)` in a return position then records:
   other method (`Err(e.in_archive(..))`).
 * `Direct` for each error of `classify_error(arg)`, [converted](#conversions) when `arg` is
   converted or the site is a `?`.
-* The errors of a resolved helper (`Err(self.classify_failure(e).await)`) are `Direct` too. The
-  helper can't fail, so it is never suggested or accepted as a `Forwarded from calls` target.
+* For a helper call given such a name (`Err(classify(e))`, `Err(self.classify(chunk, e).await)`),
+  what `record_err_helper_call` records: a pass-through helper forwards the call and returns its
+  built errors directly, and any other helper maps the call's error, as described next.
+* The errors of a resolved error-building helper (`Err(invalid(path))`) are `Direct` too. The helper
+  can't fail, so it is never suggested or accepted as a `Forwarded from calls` target.
 * An error-shaped site in `opaque_sites` for a value branch, converted or not (`Err(error)`,
-  `Err(error.into())`), and for an unknown helper, which may also pass on an error it is given.
-  When none of the helper's errors resolve, the helper call is a `HelperError { helper, error_type
-  }` instead, which attributes the error to its helper, so it is no site.
-* For each passed parameter of a resolved helper, a `Forward` of the callee whose error the argument
-  binds, as described next.
+  `Err(error.into())`). An unresolved helper, or a variable bound to one, is a
+  `HelperError { helper, error_type }` instead, which attributes the error to its helper, so it is
+  no site.
 
 #### Helper and pass-through resolution
 
-Helper resolution is one level deep and same-file only. The helper is a `let` closure binding of
-that name in the current body, or else the `helper_fns` with that last segment, narrowed by owner:
+Helper resolution is one level deep and same-file only, and `HelperMode` decides how a helper call
+of an error expression is resolved:
 
-* An unqualified path calls a free fn, since an associated fn needs `Self::`.
-* A path qualified by a name of `Self` calls a fn of the scanned fn's impl or trait.
-* A path qualified by another name calls a fn whose owner is that name.
-* When no fn fits, every fn with that name is a candidate.
+* `Off`, inside a helper's body and a constructor's argument: never.
+* `Builder`, for the argument of an `Err(..)` and of `.ok_or(..)`, the closure value of
+  `.ok_or_else(..)`, and a `let` initializer: `builder_helper` resolves an error-building helper to
+  its errors. Any other helper is unknown, so the call is a `HelperError` of the helper's return
+  type (`helper_error_type`), or of an unknown type when the return type names a type parameter.
+* `Mapper`, for the argument of `.map_err(..)`, a helper given an `Err(e)` binding, and the wrapping
+  of `Err(E::V(e))`: a `let` closure binding of that name in the current body, or else the
+  `helper_fns` with that last segment, narrowed by owner, resolve to the union of `classify_error`
+  over their tail and `return` values, where a nested helper call is unknown and a passed parameter
+  is a value. So `.map_err(to_transport_error)?`, where `to_transport_error`'s body is
+  `SchedulerError::Transport(..)`, maps into `SchedulerError::Transport`.
 
-The result is the union of `classify_error` over the helpers' tail and `return` expressions, where a
-nested helper call is unknown instead of being resolved again. So `.map_err(to_transport_error)?`,
-where `to_transport_error`'s body is `SchedulerError::Transport(..)`, maps into
-`SchedulerError::Transport`.
+`helper_fns` narrows the candidates by owner: an unqualified path calls a free fn, since an
+associated fn needs `Self::`; a path qualified by a name of `Self` calls a fn of the scanned fn's
+impl or trait; a path qualified by another name calls a fn whose owner is that name; and when no fn
+fits, every fn with that name is a candidate.
 
-Before that, `pass_through.rs` checks each outcome leaf of the helper (through blocks, `if` and
-`match`, after peeling conversions) for passing on a parameter unchanged. Such a leaf is a passed
-parameter of the result instead of a value:
+The error-building and pass-through helpers need more, so that the rule never guesses which fn runs.
+`qualified_helper` finds exactly one fn by location: a free fn (`HelperKind::Free`) called by an
+unqualified path that no parameter, local binding (`value_origins`) or `let` closure shadows, or an
+inherent fn (`HelperKind::Inherent`) of the scanned fn's own type called through a name of `Self`.
+Trait methods, trait impl methods, `let` closures and `self.name(..)` calls never qualify. Then:
 
-* The parameter itself (`return error;`, `error.into()`), unless a destructuring that rebinds its
-  name is in scope there.
-* The variant that a top-level `let V(x) = param` (with or without `else`) matched, rebuilt around
-  its binding: `DbError::Sql(error)` after `let DbError::Sql(error) = error else { .. };`. Another
-  variant around the binding (`DbError::PayloadRejected(error)`) is an error as usual.
+* `builder_helper`: `pass_through::plain_error_type` holds for the signature (not `async`, no const
+  generic parameter, a type-path return type that names no type parameter and isn't a `Result`, an
+  `Option` or a `Box`), and every outcome leaf, the values of the tail and the `return`s through
+  blocks, `if` and `match` (`outcome_leaves`), classifies with `Off` to built errors only
+  (`ErrorSet::is_built`).
+* `pass_through_helper`: `pass_through::error_param` finds the one parameter whose type tokens equal
+  the plain return type, and every outcome leaf either passes that parameter on unchanged
+  (`PassThrough::passed_param`) or is built errors, with at least one leaf of the first kind. A leaf
+  passes the parameter on when it is the parameter's name, a name that a top-level
+  `let alias = param;` or a catch-all `alias => alias` arm of a `match` on it binds, or the variant
+  that a top-level `let V(x) = param` (with or without `else`) matched, rebuilt around its binding
+  (`DbError::Sql(error)` after `let DbError::Sql(error) = error else { .. };`), and no destructuring
+  or other arm pattern rebinds the name there. Conversions aren't peeled, so `error.into()` is no
+  pass. It gives the error parameter's index and the built errors (`PassThroughHelper`).
 
-When the argument for a passed parameter is the binding of an enclosing `Err(binding)` match arm or
-`if let` on a call, the call's callee is forwarded. So `Err(e) => return Err(self.classify(chunk,
-e).await)` in `match insert(..).await` forwards `insert`, and `classify`'s other errors are
-`Direct`. Any other argument is an error-shaped opaque site at the `Err`.
+A helper given a call's error is a pass-through only at the call sites of the format:
+`record_err_helper_call` takes `Err(name(e))` where `e` is the binding of an `Err(e)` arm of a
+`match` or an `if let` on the call (`ErrBinding::is_arm`), unconverted and at the error parameter,
+and records the call's bound forward and a `Direct` for each built error. `classify_mapper` gives
+`Mapper::PassThrough { built }` for `.map_err(name)` of a helper without other parameters and for
+`.map_err(|e| name(e, ..))` with `e` at the error parameter, which `record_mapped_forward` records
+the same way. Any other helper given a call's error is a mapper: an `Either` with the errors it
+builds when `Mapper` resolves it, and an `EitherUnknown` otherwise. So
+`Err(e) => return Err(self.classify(chunk, e).await)` in `match insert(..).await` maps `insert` into
+`classify`'s errors.
 
 #### Values that leave the fn
 
@@ -1510,13 +1561,17 @@ e).await)` in `match insert(..).await` forwards `insert`, and `classify`'s other
 parentheses, then takes the first case that applies. An opaque site below is recorded in
 `opaque_sites`:
 
-1. An async block awaited directly, `async { .. }.await`: `classify_in_place_async` visits the
-   block at the current depth, and classifies its value and `return` values at the same site, as
-   for an in-place closure (case 16). Its opaque sites are at the fn's depth, and its literal
-   errors don't count, since `literal_error_nesting` counts the block.
-2. An awaited `spawn(..)` or `spawn_blocking(..)`, directly or as the value of a closure that runs
-   in place (`(|| tokio::spawn(..))().await`): an error-shaped opaque site, since `?` turns
-   its join error into some variant of the fn's error type.
+1. An async block awaited directly, `async { .. }.await`, or run by `block_on(..)`, as in
+   `rt.block_on(async { .. })` (`blocked_on_async_block`): `classify_in_place_async` visits the
+   block at the current depth, and classifies its value and `return` values at the same site, as for
+   an in-place closure (case 16). Its opaque sites are at the fn's depth, and its literal errors
+   don't count, since `literal_error_nesting` counts the block.
+2. A traced task, as [Spawned tasks](#spawned-tasks) describes: its join failure under error
+   adaptors (`traced_join` after `peel_join_adaptors`) is a `Direct` error of a fixed head, and its
+   result under `?`, `.expect(..)` or `.unwrap()` (`joined_task`) is classified by what the task
+   runs. Any other awaited `spawn(..)` or `spawn_blocking(..)`, directly or as the value of a
+   closure that runs in place (`(|| Listener::spawn(a, b))().await`): an error-shaped opaque site,
+   since `?` turns its join error into some variant of the fn's error type.
 3. A conversion (`x.into()`, `Into::into(x)`, `X::from(x)`): classify `x`. A converted value that
    isn't a call is an opaque site, so a tail `r.into()` never suggests forwarding `into`.
 4. `Err(e)`: as in [Error expressions](#error-expressions). `Ok(..)` and `Some(..)` give nothing.
@@ -1583,12 +1638,12 @@ parentheses, then takes the first case that applies. An opaque site below is rec
 13. An inner `?`, the outer `?` of `y??`, or a `y?` at a `Tail` site, such as a tail or `return`
     value `handle.await.map_err(Error::Join)?`, whose value is the `Result` inside `y`: when the
     call at the root of `y`'s chain ends in `timeout` or `timeout_at`, `Forward` of its future's
-    callee, or an async block future run in place as in case 1. Otherwise (a `JoinHandle`, a channel
-    reply, a call that returns a nested `Result`), an opaque site, at the `?` of `y??` or at the
-    start of a returned `y?`. Its origin names the task when `y`, under error adaptors, is an
-    awaited task. A `y` that is an `Err(..)` call, under conversions
-    and error adaptors, is no site: the inner `?` always returns its error, which that `?`
-    classifies, so `Err(e)?` in a return position leaves no `Result` to return.
+    callee, or an async block future run in place as in case 1. A traced task is classified in case
+    2. Otherwise (an untraced `JoinHandle`, a channel reply, a call that returns a nested `Result`),
+       an opaque site, at the `?` of `y??` or at the start of a returned `y?`. Its origin names the
+       task when `y`, under error adaptors, is an awaited task. A `y` that is an `Err(..)` call,
+       under conversions and error adaptors, is no site: the inner `?` always returns its error,
+       which that `?` classifies, so `Err(e)?` in a return position leaves no `Result` to return.
 14. Blocks, `if` and `match`: classify each branch's value at the same site, with the names that an
     arm's or an `if let`'s pattern binds hiding their outer bindings. In a `match` on a call or on a
     call binding whose callee can be named, the binding of a catch-all arm is bound to that callee
@@ -1615,11 +1670,12 @@ parentheses, then takes the first case that applies. An opaque site below is rec
     only argument of an `IN_PLACE_FNS` fn, such as `std::thread::scope(|scope| ..)`, unless the
     closure is `async` or its body is an `async` block. The closure's body is visited at the current
     depth, and its value and `return` values are classified at the same site.
-17. Any other call or method call: `Forward(callee_of(expr))`, or `HigherOrder` when it has closure
-    errors. A call whose callee can't be named, such as `(self.callback)(..)`, is an opaque site.
-18. A variable with a call binding: `Forward` of the bound callee. A variable with a spawn binding:
-    an error-shaped opaque site. A callable parameter that no local binding shadows, such as
-    `fut` in `fut.await?`: `Forward` of the parameter.
+17. Any other call or method call: `Forward(callee_of(expr))`, whose passed scopes are unwrapped as
+    [Closures passed to calls](#closures-passed-to-calls) describes. A call whose callee can't be
+    named, such as `(self.callback)(..)`, is an opaque site.
+18. A variable with a call binding: `Forward` of the bound callee. A variable with an untraced spawn
+    binding: an error-shaped opaque site. A callable parameter that no local binding shadows, such
+    as `fut` in `fut.await?`: `Forward` of the parameter.
 19. Any other variable or field: an opaque site. An index or a dereference is an opaque site too.
 20. Anything else: an opaque site at a `?` site, and nothing at a tail site, where `Ok(..)` and
     literals are the success value.
@@ -1635,7 +1691,9 @@ spellings of callable arguments:
   create_dir_all(d).context(..)` gives `create_dir_all`, not `context`.
 * `block_on` is transparent. For a call whose path ends in `block_on`, or a method call
   `.block_on(x)`, it gives `callee_of(x)`. So
-  `runtime.block_on(provider.provide_credentials()).context(..)?` forwards `provide_credentials`.
+  `runtime.block_on(provider.provide_credentials()).context(..)?` forwards `provide_credentials`. An
+  async block `x` runs in place instead (case 1 of [Values that leave the
+  fn](#values-that-leave-the-fn)).
 * A call that runs a closure in place (case 16 of [Values that leave the
   fn](#values-that-leave-the-fn)) is transparent too: it gives the callee of the closure's value. So
   `let r = std::thread::scope(|_| load()); r?` forwards `load`. The in-place fn itself is never a
@@ -1644,13 +1702,10 @@ spellings of callable arguments:
 * A call of a `let` closure binding gives the callee of the closure body's tail. So `fetch(1)?`
   after `let fetch = |key| load(key);` forwards `load`. A closure can't be named in a doc link, so
   the binding itself is never a callee.
-* A closure or `async` block passed to a call, whose value has a callee, makes that callee the
-  call's first spelling (`with_callable_args`), and the value's error adaptor the `Callee`'s
-  `value_adaptor`. A forward of the call whose error leaves unchanged is recorded as that adaptor
-  maps it (`record_bound_forward`), so `retry(|| read().context(..))?` is a `Context` forward of
-  `read|retry`, and `retry(|| read().map_err(Error::from))?` a conversion into `Error`. An adaptor
-  that builds errors, such as `.map_err(Error::Io)`, puts them in the closure errors of a
-  `HigherOrder` instead.
+* A closure or `async` block passed to a call is one of the call's `passed_scopes`
+  (`with_callable_args`), unless `runs_passed_scopes` excludes the call, and a fn path or a callable
+  parameter passed to it is one of its first spellings, as [Closures passed to
+  calls](#closures-passed-to-calls) describes.
 * `Ok`, `Some`, `Err`, value methods and calls of anything other than a path have no callee.
 
 A call of the scanned fn itself forwards nothing. A call whose last segment is the fn's name is
@@ -1678,26 +1733,81 @@ callee's spellings without checking the recursion. The mapped errors leave the f
 bullet for them is right even for recursion, and in the possible case the callee, spelled
 `Self::name`, documents the call when it forwards the inherent fn.
 
-#### Higher-order calls
+#### Closures passed to calls
 
-A call or method call whose arguments include callables gets their callees as its first spellings,
-so documenting either the helper or the callable documents the call. The callables are:
+`with_callable_args` completes a call's `Callee` from its arguments:
 
-* Inline closures and async blocks, through their value's callee. So `call_with_retry(cfg, move ||
-  async move { client.start_job(req).await })` is spelled `start_job` first and `call_with_retry`
-  second.
-* Callable paths: a qualified path whose last segment isn't UpperCamelCase (`Self::init`,
-  `JobExecutionState::ensure_running`), a free fn of the file that no parameter shadows, a `let`
-  closure binding, or a callable parameter of the fn.
+* A closure or an async block, also behind references, `Box::pin(..)`, `.boxed()` or
+  `.boxed_local()` (`passed_scope_position`), and a `let` closure binding passed by name
+  (`named_closure_binding`), are `passed_scopes`, by position, when `runs_passed_scopes` lets the
+  call run them. It doesn't for the methods whose closures get an item, a value or an error, which
+  have rules of their own (`ITEM_METHODS`, `OPTION_CLOSURE_METHODS`, the value methods, the error
+  adaptors, `SINK_METHODS` and `CLOSURE_ADAPTOR_METHODS`), for `OWN_RULE_FNS` (`timeout`,
+  `timeout_at`, `block_on`) and `SINK_FNS`, for a `SPAWN_FNS` call with one argument, which [Spawned
+  tasks](#spawned-tasks) traces, and for `RUN_ELSEWHERE_FNS` (`spawn_scoped`, `spawn_local`,
+  `spawn_on`).
+* Callable paths are the call's first spellings: a qualified path whose last segment isn't
+  UpperCamelCase (`Self::init`, `JobExecutionState::ensure_running`), a free fn of the file that no
+  parameter or `let` closure shadows, or a callable parameter of the fn. So
+  `get_or_try_init(Self::init)` is spelled `Self::init` first and `get_or_try_init` second.
 
-The closure errors of the call are the errors that its closures and async blocks build and let leave
-them: in their value, their `return` expressions and the operands of their `?` expressions
-(`Err(..)`, `.ok_or(..)`, `.ok_or_else(..)` and `.map_err(..)`, but not calls). A forwarded call
-with closure errors is a `HigherOrder` obligation instead of a `Forward`. For example, a
-`decode_frame(buffer, |reader| ..)` call whose closure returns
-`Err(ProtocolError::MalformedFrame(..).into())` is documented by a `ProtocolError::MalformedFrame`
-bullet or by forwarding `decode_frame`. The calls inside the closure stay the closure's, as `?` in
-closures does unless the closure runs in place.
+Every obligation with a callee is recorded through `record_call`: `record_forward`,
+`record_context_forward`, `record_either_unknown`, the `Either` of `record_mapped_forward`, the
+wrapping `Err(E::V(e))` of `record_err_call` and `wrap_binding`, and the mapper branch of
+`record_err_helper_call`. After recording the call, `record_call` unwraps each passed scope with
+`unwrap_scope`, with the adaptor that maps the call's error as the obligation tells: none, a
+conversion, the `Either`'s errors, an unknown mapper or a context. So a call is unwrapped wherever
+its error leaves the fn: at a `?`, a tail or a `return`, through a call binding, a `match` or
+`if let` arm that passes the error on, or a helper. A call whose result the fn handles never reaches
+these, so its scopes stay nested, as the walk's own visit leaves them. A recursive or possibly
+recursive call records no obligation and unwraps nothing.
+
+`unwrap_scope` visits the scope as `classify_in_place_closure` and `classify_in_place_async` do: the
+body at the current depth, with the closure's parameters hiding the outer bindings of their names,
+and the value and `return` values classified at the call's site (`in_place_return_site`). A closure
+whose body is an async block is visited through the block. A closure that returns an `Option` isn't
+unwrapped. The scope's own calls don't take the `binding_mapping` of the call it is passed to. Two
+things differ:
+
+* The closure's value may be a plain value, such as the `1` of `retry(|| 1)`, which the call turns
+  into its `Ok` value, so `unwrapped_value_site` holds the call's site, and `record_opaque` records
+  no site there that isn't error-shaped. A closure with no exit thus adds nothing, which is the
+  first condition of the heuristic, and only exits reach `record_call`, which is the second. A task
+  that a spawn runs sets no `unwrapped_value_site`, since its value is the `Result` that the outer
+  `?` of `handle.await??` unwraps.
+* `exit_adaptor` holds the adaptor, composed with the one of an enclosing unwrapped scope
+  (`compose`): an outer adaptor that builds errors, is unknown or adds a context replaces the inner
+  one, and an outer conversion keeps an inner adaptor that maps the error itself. `record` maps each
+  obligation recorded at depth 0 by it (`map_exit`): a conversion converts an unchanged `Forward` or
+  `Direct`, unless the error is of the target type already; built errors make a callee an `Either`
+  and a `Direct` error `Mapping::Into`; an unknown mapper makes a callee an `EitherUnknown` and a
+  `Direct` error `Converted { target: None }`; and a context makes a callee a `Context` forward and
+  a `Direct` error what `context_mapping` gives. A `HelperError` stays as it is.
+
+#### Spawned tasks
+
+`spawn_task_arg` accepts a call or method call of `SPAWN_FNS` (`spawn`, `spawn_blocking`, by last
+segment or method name) with exactly one argument, the task. `task_source` names what the task runs:
+a closure or an async block, also behind `Box::pin(..)` or `.boxed()` or as a `let` closure binding,
+is a `TaskSource::Scope`; a call, a call binding, a callable parameter or a path that
+`callable_path` names is a `TaskSource::Call` with its `CallBinding`; anything else, such as a field
+or a parameter that isn't callable, is `TaskSource::Unknown`.
+
+`traced_join` reads the join failure of an expression `X.await` (`JoinFailure::TaskJoin`, head
+`tokio::task::JoinError`) or `X.join()` (`JoinFailure::ThreadPanic`, head `std::thread::Result`),
+where `X`, also as the value of a closure that runs in place, is a traced spawn call or a variable
+whose `SpawnedTask` is traced. `classify_fallible` checks it first, after peeling every error
+adaptor but the `.await` (`peel_join_adaptors`): `record_join_failure` records a `Direct` error of
+the head, at the `?` or at the start of the expression, mapped by the outermost adaptor
+(`bound_adaptor`): unchanged, `Converted` for a conversion, `Mapping::Into` for built errors,
+`Converted { target: None }` for an unknown mapper, and `context_mapping` for a context. No `From`
+conversion of the file respells the head. Then `joined_task` reads the task's result, a traced join
+under `?`, `.expect(..)` or `.unwrap()` after peeling adaptors, as the outer `?` of
+`handle.await.map_err(Error::Join)??` or a tail `handle.join().expect(..)` has it, and
+`classify_task` classifies it by its source, mapped by the outermost adaptor of the result: a scope
+is unwrapped, a call is the bound forward of its `CallBinding`, and an unknown source is an opaque
+site described as "the error that the task itself returns". The spawn call itself never reaches
+`callee_of` in these paths, so the spawn fn is never a callee.
 
 #### Conversions
 
@@ -1722,10 +1832,9 @@ segment, which a file's `Error` enum would match.
 A conversion is explicit when the code spells it (`.into()`, `Into::into`, `From::from`, `X::from`,
 `Box::new`), and implicit at a `?`. `BodyScanner::explicit_conversion` gives the target of an
 explicit one, and `passed_binding_mapping` the mapping of the argument of an `Err(..)` that passes
-an `Err(e)` binding on. `forward_binding` sets `binding_mapping` while it classifies the
-scrutinee, and `record_forward` applies it to the calls it records, after its recursion and
-higher-order handling, so a possibly recursive `self.submit().map_err(Into::into)?` stays a nested
-callee.
+an `Err(e)` binding on. `forward_binding` sets `binding_mapping` while it classifies the scrutinee,
+and `record_forward` applies it to the calls it records, after its recursion handling, so a possibly
+recursive `self.submit().map_err(Into::into)?` stays a nested callee.
 
 #### Query builders
 
@@ -1787,13 +1896,12 @@ adds the `Forwarded from values` alternative to the messages of stale bullets
 (`has_own_depth_opaque_site`).
 
 `record_opaque(position, site, is_error_shaped, description)` records a site in `opaque_sites`.
-Examples are `?` on a variable or field, a tail variable without a call binding, an awaited handle,
-the outer `?` of `x??` and a returned `x?` (except `timeout`), a sink without a callable, a
-receiver-value method, an unnameable callee, an unparsable `select!` or `try_join!` at a `?` site,
-an `Err(..)` of a value
-or of a converted value, an unresolved mapper or `.context(..)` on a value, an unresolved helper
-that may pass its argument on, and each postfix `?` of an unparsable macro. Nothing is recorded in
-these cases:
+Examples are `?` on a variable or field, a tail variable without a call binding, an untraced awaited
+handle, the outer `?` of `x??` and a returned `x?` (except `timeout` and a traced task), a sink
+without a callable, a receiver-value method, an unnameable callee, an unparsable `select!` or
+`try_join!` at a `?` site, an `Err(..)` of a value or of a converted value, an unresolved mapper or
+`.context(..)` on a value, and each postfix `?` of an unparsable macro. Nothing is recorded in these
+cases:
 
 * The position is a forwarded site, one that match-forwarding attributed.
 * The innermost nested scope returns an `Option`.
@@ -1801,12 +1909,14 @@ these cases:
   closure's value may be anything, such as the name of a `.map(|s| s.name)`, so only `Err(..)`,
   `.ok_or(..)`, `.ok_or_else(..)`, `.map_err(..)`, `.context(..)` and an awaited task are
   error-shaped.
+* The site is the `unwrapped_value_site` of a closure passed to a call being unwrapped, and it isn't
+  error-shaped, for the same reason.
 
 The sites that the scan attributes record none: a call under an unresolved mapper is an
-`EitherUnknown`, an `Err(..)` of a helper whose errors are all unknown is a `HelperError`, the
-closures of a call with closure errors are part of its `HigherOrder`, a literal or a message built
-in place (`Err(())`, `Err(format!(..))`, `Err("..".to_owned())`) has no error to name, and a
-`.clone()` of an error built in place is the error.
+`EitherUnknown`, an `Err(..)` of a helper whose errors are all unknown is a `HelperError`, a traced
+task's join error is a `Direct` error, a literal or a message built in place (`Err(())`,
+`Err(format!(..))`, `Err("..".to_owned())`) has no error to name, and a `.clone()` of an error built
+in place is the error.
 
 The sites are kept in a `BTreeMap` by position. A position visited again keeps the record of the
 shallower depth, so the site of an in-place closure or an awaited async block is at the fn's depth,
@@ -1893,10 +2003,12 @@ link, the message names the site as "a `?`" or "a returned value" instead, follo
 `known_apis.rs` holds every table of library APIs that the scan recognizes by name:
 `PASS_THROUGH_METHODS`, `SINK_METHODS`, `SINK_FNS`, `ITEM_PRODUCING_METHODS`,
 `ITEM_KEEPING_METHODS`, `ITEM_METHODS`, `OPTION_CLOSURE_METHODS`, `RECEIVER_VALUE_METHODS`,
-`ARGUMENT_VALUE_METHODS`, `BUILDER_FNS`, `BUILDER_KEEPING_METHODS`, `SPAWN_FNS`, `IN_PLACE_FNS`, and
-the `CALLABLE_TRAITS` of the item walk. Every table is matched by the last segment of a fn path or
-by a method name only, so a same-named fn of any type is treated the same way. A new library shape
-is supported by extending a table, and by a test in `body.rs` that shows the shape it covers.
+`ARGUMENT_VALUE_METHODS`, `BUILDER_FNS`, `BUILDER_KEEPING_METHODS`, `SPAWN_FNS`,
+`RUN_ELSEWHERE_FNS`, `OWN_RULE_FNS`, `CLOSURE_ADAPTOR_METHODS`, `IN_PLACE_FNS`, and the
+`CALLABLE_TRAITS` of the item walk, with the fixed heads of a traced task's join failure,
+`JOIN_ERROR_HEAD` and `THREAD_PANIC_HEAD`. Every table is matched by the last segment of a fn path
+or by a method name only, so a same-named fn of any type is treated the same way. A new library
+shape is supported by extending a table, and by a test in `body.rs` that shows the shape it covers.
 
 ### Comparison
 
@@ -1905,41 +2017,39 @@ is supported by extending a table, and by a test in `body.rs` that shows the sha
 leaves out an `EitherUnknown`'s mapper description and keeps the mapping, so each key is reported
 once, at its first site, and a callee forwarded with two mappings is two obligations. All matching
 uses the two-pass `SymbolScope::pair`, whose `Pairing` also keeps the pairs of keys: errors of
-`Direct` and `HigherOrder` obligations against direct bullet heads, errors of `Either` obligations
-against the same heads (for misplacement), callees against call bullets, and callees against the
-direct heads whose last segment isn't UpperCamelCase (`callee_heads`, for misplacement). An `as`
-target `Self` matches a name of `Self`, so ``as [`Self`]`` and ``as [`Error`]`` are the same in
-`impl Error`.
+`Direct` obligations against direct bullet heads, errors of `Either` obligations against the same
+heads (for misplacement), callees against call bullets, and callees against the direct heads whose
+last segment isn't UpperCamelCase (`callee_heads`, for misplacement). An `as` target `Self` matches
+a name of `Self`, so ``as [`Self`]`` and ``as [`Error`]`` are the same in `impl Error`.
 
 Each obligation is documented by a paired bullet whose `as` clause fits its `AsRequirement`, or by
 any paired bullet that is misplaced or malformed:
 
 * `Direct { error, mapping }`: `Absent` for `Unchanged`; `TypeOrVariants { target }` for
   `Converted { target: Some(..) }`, which accepts the type or any of its variants, since a `From`
-  impl in another file may build either; `Unchecked` for an unknown target. A wrapped error
-  documented by a spelling other than its wrapper needs the wrapper as its target.
-* `Forward { mapping }` and `HigherOrder { mapping }`: as for `Direct`, and `Context` needs
-  ``[`anyhow::Error`]``, or nothing in an `anyhow` fn. In an `anyhow` fn, a `Context` is also
-  documented by an `anyhow::Error` head, since its receiver may be an `Option`. A `HigherOrder`
-  whose result leaves `Unchanged` takes `AbsentOrTargets` with its closure errors: no `as`, or one
-  that names them, as for `retry(|| read().map_err(Error::Io))?`, whose closure maps `read`'s
-  errors. Phase C's closure rule replaces this.
+  impl in another file may build either; `Unchecked` for an unknown target; and `Targets` with the
+  errors of `Into { errors }`. A wrapped error documented by a spelling other than its wrapper needs
+  the wrapper as its target, unless it is mapped `Into` errors, whose targets it needs.
+* `Forward { mapping }`: as for `Direct`, and `Context` needs ``[`anyhow::Error`]``, or nothing in
+  an `anyhow` fn. In an `anyhow` fn, a `Context` is also documented by an `anyhow::Error` head,
+  since its receiver may be an `Option`.
 * `Either { errors }`: `Targets`, matched both ways: each documented target names one of the errors,
   and each error is named.
 * `EitherUnknown`: `Unchecked`, any `as` clause with a link.
-* `HigherOrder`: also documented when every closure error has a paired head. This either-or is phase
-  C's to replace.
 * `HelperError { error_type }`: a head that names `error_type` or one of its variants, or any head
   when `error_type` is unknown. A call bullet never documents it.
 
-Every paired bullet that fits documents the obligation. When paired bullets exist but none fits,
-the first one that documents no other obligation and has no finding gets an `as` finding; if there
-is none, the obligation is missing. When no call bullet exists for an `Either`, a well-formed head
-in either subsection that names one of its errors and no `Direct` error is a mapped placement: one
+Every paired bullet that fits documents the obligation. When paired bullets exist but none fits, the
+first one that documents no other obligation and has no finding gets an `as` finding; if there is
+none, the obligation is missing. When no call bullet exists for an `Either`, a well-formed head in
+either subsection that names one of its errors and no `Direct` error is a mapped placement: one
 finding per head, naming each call whose errors it stands for, with the bullet that replaces it.
-When no call bullet exists for a `Forward`, an `Either` or an `EitherUnknown`, a well-formed head
-in either subsection that pairs with its callee in `callee_heads` and with no error is a callee
-placement (`record_callee_placement`), with the call bullet that replaces it.
+When no direct bullet pairs with a `Direct` error mapped `Into` errors, a well-formed head that
+names one of the errors and pairs with no error is a mapped-target placement
+(`mapped_target_finding`), reported with the bullet that replaces it, in place of the missing
+finding. When no call bullet exists for a `Forward`, an `Either` or an `EitherUnknown`, a
+well-formed head in either subsection that pairs with its callee in `callee_heads` and with no error
+is a callee placement (`record_callee_placement`), with the call bullet that replaces it.
 
 After the mismatches, `extra_bullet_findings` reports each placed bullet that is paired, a direct
 bullet with a `Direct` error or a call bullet with a callee, but documents no obligation and has no
@@ -1948,19 +2058,17 @@ This is the other direction of the one-bullet-per-mapping rule.
 
 Reverse checks find stale documentation, for placed bullets only:
 
-* A direct bullet that pairs with no `Direct`, `HigherOrder` or `HelperError` error, but pairs with
-  a callee in `callee_heads`, names a function: it is reported for removal beside the call's
-  bullet.
-* Any other direct bullet is stale when its head pairs with no `Direct`, `HigherOrder` or
-  `HelperError` error, isn't matched by a mention and doesn't name the fn's own error type
-  (`names_own_error_type`). No opaque site or unresolved mapper keeps a head: what an unresolved
-  mapper builds is documented by the `as` clause of its call's bullet, which the `EitherUnknown`
-  requires, and an error that leaves through an opaque site goes under `Forwarded from values`. A
-  head for a variant that a call's error is mapped into, such as `X::V`
-  for `.map_err(X::from)`, isn't kept: the call's bullet documents it with `as`. A head that pairs
-  with an `Either`'s error, such as `Error::Sql` for `.map_err(Error::Sql)`, is reported before the
-  mention check, since the mapper mentions it, with the call bullet that documents it
-  (`mapped_call_of`).
+* A direct bullet that pairs with no `Direct` or `HelperError` error, but pairs with a callee in
+  `callee_heads`, names a function: it is reported for removal beside the call's bullet.
+* Any other direct bullet is stale when its head pairs with no `Direct` or `HelperError` error,
+  isn't matched by a mention and doesn't name the fn's own error type (`names_own_error_type`). No
+  opaque site or unresolved mapper keeps a head: what an unresolved mapper builds is documented by
+  the `as` clause of its call's bullet, which the `EitherUnknown` requires, and an error that leaves
+  through an opaque site goes under `Forwarded from values`. A head for a variant that a call's
+  error is mapped into, such as `X::V` for `.map_err(X::from)`, isn't kept: the call's bullet
+  documents it with `as`. A head that pairs with an `Either`'s error, such as `Error::Sql` for
+  `.map_err(Error::Sql)`, is reported before the mention check, since the mapper mentions it, with
+  the call bullet that documents it (`mapped_call_of`).
 * A call bullet is stale when no callee pairs with it and `is_stale_forward` holds. A callee is
   kept in these cases:
   * A nested callee matches it, exactly or loosely, such as a `?` inside the async block the body
@@ -1969,9 +2077,10 @@ Reverse checks find stale documentation, for placed bullets only:
     hands `body` to a spawned task.
 
   A callee that the body only mentions is stale, even beside an opaque site. So is the callee of a
-  task that the fn spawns from a call's future, such as `upload` in `tokio::spawn(upload(job))`,
-  since its error leaves neither the fn nor a nested scope, and the callees of `select!` arms and
-  of `tokio::join!(..)`, whose bindings are opaque.
+  task that the fn spawns from a call's future without awaiting it, such as `upload` in an
+  un-awaited `tokio::spawn(upload(job))`, since its error leaves neither the fn nor a nested scope,
+  the spawn fn of a traced task, and the callees of `select!` arms and of `tokio::join!(..)`, whose
+  bindings are opaque.
 * `names_own_error_type` matches with `matches_exactly`, so a qualified head whose last segment is
   the own type's name, such as `sqlx::Error` in a `Result<T, Error>` fn, is taken as the own type
   and never stale.
@@ -2720,7 +2829,8 @@ Errors the scan can't attribute:
   `async { .. }.boxed()` forwards `boxed`.
 * `IN_PLACE_FNS` is matched by last segment, so any fn named `scope` or `block_in_place` whose only
   argument is a closure runs it in place, `crossbeam::scope` included, whose `Err` is a panic
-  payload. Method forms (`pool.scope(..)`, `span.in_scope(..)`) aren't recognized.
+  payload. Method forms (`pool.scope(..)`, `span.in_scope(..)`) don't run in place, but their
+  closures are unwrapped as closures passed to a call when the call is in a return position.
 * A bound closure or call that ends in an error adaptor (`let create = |d|
   create_dir_all(d).context(..)`) keeps only the receiver's callee, not the adaptor's mapped errors,
   so a call of it is a `Forward`. A bullet for `anyhow::Error` or for the mapped variants alone
@@ -2732,13 +2842,13 @@ Errors the scan can't attribute:
   does. [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22) tracks
   visiting the body at the site of each call in a return position, as `classify_in_place_closure`
   does.
-* A helper that handles the errors of the closure it is given (`retry(|| self.send())`) is
-  documented by the closure's callee too.
 * Mappers and constructors defined in another file, or more than one helper level deep, are
   `EitherUnknown`, whose call bullet takes any linked `as` clause.
-* A helper that passes on the error it is given in a shape other than the two pass-through shapes
-  (`match error { DbError::Sql(e) => .., other => other }`) makes the doc forward the helper or list
-  the variant.
+* A pass-through or error-building helper is recognized only by the location, signature and body of
+  [Helper and pass-through resolution](#helper-and-pass-through-resolution). Any other helper is a
+  mapper of the call whose error it is given, or gives only its return type, so an `async` helper or
+  a `self.` method needs the call's `as` clause, and a builder that a trait declares gives no
+  variant.
 * `From` conversions declared in another file aren't resolved. A variant converted into a wrapper
   enum by `.into()` or `?` is the inner variant, and a forwarded call's converted error is a
   `Forward` of the callee.
@@ -2755,8 +2865,19 @@ Matching:
 * A callable argument named by an unqualified path that the file doesn't declare (`execute(cfg,
   imported_fn)`) isn't a spelling of the call, except in a sink's callable position.
 * A call bullet for a task fn whose handle the fn receives, or for the future of a `select!` arm or
-  of `tokio::join!(..)`, is stale, since the body forwards no call of it: its errors reach the fn
-  as a value, and go under `Forwarded from values` until phase C traces spawned tasks.
+  of `tokio::join!(..)`, is stale, since the body forwards no call of it: its errors reach the fn as
+  a value, and go under `Forwarded from values`. Spawned tasks are traced only through a
+  one-argument spawn call or a `let` binding of one, in the same fn; a `match` on the handle, a task
+  result bound before it leaves (`let r = handle.await?; r?`), and a multi-argument spawn such as
+  `Retry::spawn(strategy, || ..)` aren't. A custom one-argument `spawn` is traced as a task.
+* Closures and async blocks inside macro bodies aren't in `scope_index`, so they aren't unwrapped
+  when passed to a call, such as one in a `select!` arm. A `let` closure passed by name is visited
+  with the flat bindings in effect at the call.
+* The heuristic of [Closures passed to calls](#closures-passed-to-calls) assumes that a function
+  passes the errors of the closure it is given on unchanged. A function that wraps, replaces or
+  swallows them, or a closure whose value is a non-`Result` value of a call, such as the predicate
+  of `retry_if(.., |e| e.is_transient())`, gives wrong obligations, which a statement-level
+  `allow(errors-doc)` suppresses.
 * The opaque sites are found syntactically, so their limits are those of the body scan. A closure
   or async block whose value is a plain `Result` variable records no site, a nested scope's
   `Option` type is known only from a written return type, a `Some(..)` or `None` value or the
