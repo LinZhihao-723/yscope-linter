@@ -10,6 +10,8 @@ use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
 use syn::visit::Visit;
 
+use crate::rules::errors_doc::pass_through::OutcomeLeaf;
+use crate::rules::errors_doc::pass_through::outcome_leaves;
 use crate::rules::errors_doc::symbol::QualifierLinks;
 use crate::rules::errors_doc::symbol::SymbolScope;
 use crate::syntax::symbol_path::SymbolPath;
@@ -453,6 +455,25 @@ pub struct HelperFn<'ast> {
     pub kind: HelperKind,
     pub sig: &'ast syn::Signature,
     pub block: &'ast syn::Block,
+}
+
+impl<'ast> HelperFn<'ast> {
+    /// # Returns
+    ///
+    /// The values that the fn may return, as [`outcome_leaves`] finds them in its tail and its
+    /// `return` expressions, in that order.
+    pub fn outcome_leaves(&self) -> Vec<OutcomeLeaf<'ast>> {
+        let mut exit_collector = ExitCollector::default();
+        exit_collector.visit_block(self.block);
+        let tail = match self.block.stmts.last() {
+            Some(syn::Stmt::Expr(tail, None)) => Some(tail),
+            _ => None,
+        };
+        tail.into_iter()
+            .chain(exit_collector.returned)
+            .flat_map(outcome_leaves)
+            .collect()
+    }
 }
 
 /// The kinds of items a fn of the file is declared in.

@@ -124,14 +124,11 @@ pub const RUN_ELSEWHERE_FNS: [&str; 3] = ["spawn_scoped", "spawn_local", "spawn_
 /// as `timeout(d, f)??`, so it isn't part of the fn as a closure passed to a call.
 pub const OWN_RULE_FNS: [&str; 3] = ["timeout", "timeout_at", "block_on"];
 
-/// Methods whose closure arguments see the receiver's value, items or error, such as `.map_err(..)`
-/// or `.and_then(..)`, which the scan classifies by rules of their own, or which receive an `Ok`
-/// value, such as `.map_ok(..)`. A closure passed to a member isn't part of the fn as a closure
-/// passed to a call.
-pub const CLOSURE_ADAPTOR_METHODS: [&str; 13] = [
-    "map_err",
-    "context",
-    "with_context",
+/// Methods whose closure arguments see the receiver's value, items or error, such as `.or_else(..)`
+/// or `.retain(..)`, or which receive an `Ok` value, such as `.map_ok(..)`, other than the item
+/// methods and error adaptors that the scan knows by other tables. A closure passed to a member
+/// isn't part of the fn as a closure passed to a call.
+pub const CLOSURE_ADAPTOR_METHODS: [&str; 10] = [
     "or_else",
     "ok_or_else",
     "map_ok",
