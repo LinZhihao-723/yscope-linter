@@ -147,8 +147,10 @@ its name or code.
 >   A `let` closure passed by name and an async block written in the call count too. The rule
 >   assumes that the function passes the closure's errors on unchanged; where it doesn't, suppress
 >   the call's findings with a statement-level `allow(errors-doc)` whose reason says what the
->   function does. A bullet for the call no longer stands in for the closure's errors, nor the other
->   way around, and the message "`f` forwards errors from `g`, whose closures return .." is gone. A
+>   function does. Any call that is the closure's value counts as an exit, whatever it returns, so
+>   `run(|x| x.len())` in a return position requires ``[`len`]'s errors.``; suppress such a call the
+>   same way. A bullet for the call no longer stands in for the closure's errors, nor the other way
+>   around, and the message "`f` forwards errors from `g`, whose closures return .." is gone. A
 >   closure's value no longer spells the call, so ``[`Client::start_job`]'s errors.`` no longer
 >   documents `call_with_retry(cfg, || client.start_job(..))`.
 > * A spawned task that the fn awaits or joins in a return position, spawned with one argument
@@ -165,7 +167,9 @@ its name or code.
 > * A `let` inside a block, a closure or an async block binds its name only until that scope ends.
 >   So after `let r = load(); { let r = other(); .. }`, a later `r?` forwards `load` and needs its
 >   bullet, where it was an opaque site before, and a handle or a callable parameter shadowed in an
->   inner scope stays what it was outside it.
+>   inner scope stays what it was outside it. A variable assigned after its `let`, such as the `r`
+>   of `let mut r = first(); if c { r = second(); } r`, is an opaque site, where it forwarded
+>   `first` before.
 > * A pass-through helper needs the location, signature, body and call site that [Pass-through
 >   helpers](docs/rules/errors-doc.md#pass-through-helpers) lists. Any other helper given a call's
 >   error, such as an `async` helper, a `self.` method, a helper given the error of a `let`-`else`,
@@ -173,9 +177,10 @@ its name or code.
 >   error: the call's bullet needs the errors it builds as `as` targets, such as
 >   ``[`insert`]'s errors, as [`Error::Sql`].``, in place of ``[`Error::Sql`] if ..``.
 > * An error-building helper, such as the `invalid` of `Err(invalid(path))`, is resolved only when
->   it is a free fn or a `Self::` fn of the file that isn't `async`, returns a plain error type, and
->   builds an error in every branch. Otherwise only its return type is known, so a `self.` method, a
->   `let` closure or a trait method no longer gives its variants.
+>   it is a free fn of the file or an inherent fn of the fn's own type, called as `Self::name(..)`
+>   or by the type's name, that isn't `async`, returns a plain error type, and builds an error in
+>   every branch. Otherwise only its return type is known, so a `self.` method, a `let` closure or a
+>   trait method no longer gives its variants.
 > * An async block that `block_on(..)` runs, such as `rt.block_on(async { .. })`, runs in place, so
 >   its calls and errors need bullets.
 > * `errors-doc` has new messages, "`f` returns [`X`] directly, mapped into [`E::V`], .." and

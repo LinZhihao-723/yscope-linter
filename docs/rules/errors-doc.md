@@ -722,8 +722,8 @@ resolved one level deep when it is an error-building helper:
 
 * **Location:** it is a free fn of the same file, called by an unqualified name that no parameter,
   local binding or `let` closure shadows, or an inherent fn of the fn's own type called as
-  `Self::name(..)`. A `let` closure, a trait method, a trait impl method and a method called as
-  `self.name(..)` aren't.
+  `Self::name(..)` or by the type's own name, such as `Lexer::name(..)` inside `impl Lexer`. A `let`
+  closure, a trait method, a trait impl method and a method called as `self.name(..)` aren't.
 * **Signature:** it isn't `async` or generic over a constant, and returns a type path that names no
   type parameter, not a `Result`, an `Option`, a `Box`, a reference or `impl Trait`.
 * **Body:** each of its tail and `return` values, through blocks, `if` and `match`, is an error it
@@ -1128,7 +1128,10 @@ hold:
 
 1. **The closure returns errors:** its body has at least one exit: a `?`, an `Err(..)` or a
    `return Err(..)` that leaves the closure, an anyhow macro, or a value that is a fallible call or
-   a binding of one. A closure whose value is `Ok(..)` or a plain value, such as `|| 1` or
+   a binding of one. The rule reads syntax, not types, so any call that is the closure's value
+   counts as a fallible call, whatever it returns, such as the `cmp` of `|a, b| a.cmp(b)` or the
+   `len` of `|x| x.len()`, except a method that returns its receiver's value, such as `.clone()` or
+   `.unwrap_or(..)`. A closure whose value is `Ok(..)` or a plain value, such as `|| 1` or
    `|| self.cached.clone()`, adds nothing.
 2. **The call's result leaves the fn:** the call is in a return position, after peeling `.await` and
    error adaptors, also through a binding that is returned later or a `match` or `if let` arm that
@@ -1401,7 +1404,8 @@ example.rs:19:11: DOC002 errors-doc: `insert_row` forwards errors from `insert`,
 The rule treats a fn as a pass-through helper only when all of these hold, so it never has to guess:
 
 * **Location:** as for an [error-building helper](#helpers), a free fn of the same file called by an
-  unqualified name, or an inherent fn of the fn's own type called as `Self::name(..)`.
+  unqualified name, or an inherent fn of the fn's own type called as `Self::name(..)` or by the
+  type's own name.
 * **Signature:** it isn't `async`, generic over a constant or generic in its return type, and
   exactly one parameter's type is spelled exactly like its return type, as in
   `fn name(error: E, ..) -> E`, where `E` is a type path, not a `Result`, an `Option`, a `Box`, a
@@ -1411,7 +1415,11 @@ The rule treats a fn as a pass-through helper only when all of these hold, so it
   counts also when `let alias = error;` or a catch-all arm of a `match` on it, such as
   `other => other`, binds it, and when it is rebuilt in the variant that a `let`-`else` destructured
   it with, such as the `Error::Sql(error)` above. A converted parameter, such as `error.into()`, and
-  a call of another helper don't count.
+  a call of another helper don't count, and neither does the parameter's name where another binding
+  of it is in scope: a `let` of another value, such as
+  `let error = Error::Wrapped(Box::new(error));`, also in an inner block, or the pattern of an
+  `if let`, a `while let`, a `for` loop or a `match` arm, other than a catch-all arm of a `match` on
+  the name itself.
 * **Call site:** the helper is applied to the callee's error as `Err(name(e))` in an `Err(e)` arm of
   a `match` or an `if let` on the call, as `.map_err(name)` if it has no other parameter, or as
   `.map_err(|e| name(e, ..))`.
@@ -2034,7 +2042,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * Errors that flow through a variable, other than a binding of a call or of an error that a
   constructor or a resolved helper builds, are opaque. The rule requires no bullet for them, and
   [`errors-doc-opaque`](errors-doc-opaque.md) reports their sites for confirmation. Examples:
-  * A variable reassigned after its `let`.
+  * A variable reassigned after its `let`, such as the `r` of
+    `let mut r = first(); if c { r = second(); } r`, or a task handle assigned another handle.
   * An `Err(..)` bound with `let` and returned later, such as `let r = Err(Error::A); r`.
   * A binding of a `select!` arm, such as the `result` of `result = self.scan() => result?`.
   * A binding of an `if` or a `match` whose branches are different calls, such as
@@ -2123,6 +2132,11 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   When the function wraps, replaces or swallows them, suppress the findings of that call with a
   statement-level `allow(errors-doc)` whose reason says what the function does, and document the
   errors that really leave the fn.
+* A closure passed to such a function whose value is a call that can't fail, such as the comparator
+  of `items.binary_search_by(|item| item.id.cmp(&id)).map_err(..)` or the `|x| x.len()` of
+  `run(|x| x.len())`, is unwrapped all the same, so a bullet for the call, such as
+  ``[`cmp`]'s errors``, is required. Suppress the call's findings with a statement-level
+  `allow(errors-doc)` whose reason says that the closure can't fail.
 
 When the rule is wrong for a fn, suppress it with a reason, rather than bending the docstring. A
 user-facing facade over private items, such as a public fn that forwards a crate-private client

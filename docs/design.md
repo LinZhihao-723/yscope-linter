@@ -1311,8 +1311,10 @@ The hooks that drive classification:
   which only records nested callees.
 * `visit_expr_match` and `visit_expr_if` apply [match-forwarding](#match-forwarding), looking
   through `&&` let-chains.
-* `visit_local` records [`let` bindings](#bindings), and `visit_expr_assign` keeps a query builder
-  binding across `query = query.bind(..)`.
+* `visit_local` records [`let` bindings](#bindings), and `visit_expr_assign` records an assignment
+  (`record_assignment`): it keeps a query builder binding across `query = query.bind(..)`, and
+  otherwise ends the closure, error, call and sink bindings of the name and untraces a spawned
+  task's handle, so the name's later sites are opaque.
 * `visit_macro` dispatches to [macro handling](#macros).
 
 These hooks run at every depth, so nested scopes record their nested callees and their opaque sites,
@@ -1548,7 +1550,11 @@ Trait methods, trait impl methods, `let` closures and `self.name(..)` calls neve
   `let alias = param;` or a catch-all `alias => alias` arm of a `match` on it binds, or the variant
   that a top-level `let V(x) = param` (with or without `else`) matched, rebuilt around its binding
   (`DbError::Sql(error)` after `let DbError::Sql(error) = error else { .. };`), and no destructuring
-  or other arm pattern rebinds the name there. Conversions aren't peeled, so `error.into()` is no
+  or other binding of the name is in scope there. `PassThrough::new` collects these bindings with
+  their scopes (`RebindingCollector`): a top-level alias or destructuring of a parameter, and, as
+  `RebindingKind::Shadow`, any other `let` at any depth until its block ends, and the patterns of
+  `if let`, `while let`, `for` and `match` arms for their bodies, other than a catch-all arm that
+  binds the name of the `match`'s own scrutinee. Conversions aren't peeled, so `error.into()` is no
   pass. It gives the error parameter's index and the built errors (`PassThroughHelper`).
 
 A helper given a call's error is a pass-through only at the call sites of the format:
@@ -1748,11 +1754,10 @@ bullet for them is right even for recursion, and in the possible case the callee
   `.boxed_local()` (`passed_scope_position`), and a `let` closure binding passed by name
   (`named_closure_binding`), are `passed_scopes`, by position, when `runs_passed_scopes` lets the
   call run them. It doesn't for the methods whose closures get an item, a value or an error, which
-  have rules of their own (`ITEM_METHODS`, `OPTION_CLOSURE_METHODS`, the value methods, the error
-  adaptors, `SINK_METHODS` and `CLOSURE_ADAPTOR_METHODS`), for `OWN_RULE_FNS` (`timeout`,
-  `timeout_at`, `block_on`) and `SINK_FNS`, for a `SPAWN_FNS` call with one argument, which [Spawned
-  tasks](#spawned-tasks) traces, and for `RUN_ELSEWHERE_FNS` (`spawn_scoped`, `spawn_local`,
-  `spawn_on`).
+  have rules of their own (`ITEM_METHODS`, the value methods, the error adaptors, `SINK_METHODS` and
+  `CLOSURE_ADAPTOR_METHODS`), for `OWN_RULE_FNS` (`timeout`, `timeout_at`, `block_on`) and
+  `SINK_FNS`, for a `SPAWN_FNS` call with one argument, which [Spawned tasks](#spawned-tasks)
+  traces, and for `RUN_ELSEWHERE_FNS` (`spawn_scoped`, `spawn_local`, `spawn_on`).
 * Callable paths are the call's first spellings: a qualified path whose last segment isn't
   UpperCamelCase (`Self::init`, `JobExecutionState::ensure_running`), a free fn of the file that no
   parameter or `let` closure shadows, or a callable parameter of the fn. So
@@ -1783,13 +1788,14 @@ things differ:
   that a spawn runs sets no `unwrapped_value_site`, since its value is the `Result` that the outer
   `?` of `handle.await??` unwraps.
 * `exit_adaptor` holds the adaptor, composed with the one of an enclosing unwrapped scope
-  (`compose`): an outer adaptor that builds errors, is unknown or adds a context replaces the inner
-  one, and an outer conversion keeps an inner adaptor that maps the error itself. `record` maps each
-  obligation recorded at depth 0 by it (`map_exit`): a conversion converts an unchanged `Forward` or
-  `Direct`, unless the error is of the target type already; built errors make a callee an `Either`
-  and a `Direct` error `Mapping::Into`; an unknown mapper makes a callee an `EitherUnknown` and a
-  `Direct` error `Converted { target: None }`; and a context makes a callee a `Context` forward and
-  a `Direct` error what `context_mapping` gives. A `HelperError` stays as it is.
+  (`BoundAdaptor::compose`): an outer adaptor that builds errors, is unknown or adds a context
+  replaces the inner one, and an outer conversion keeps an inner adaptor that maps the error itself.
+  `record` maps each obligation recorded at depth 0 by it (`map_exit`): a conversion converts an
+  unchanged `Forward` or `Direct`, unless the error is of the target type already; built errors make
+  a callee an `Either` and a `Direct` error `Mapping::Into`; an unknown mapper makes a callee an
+  `EitherUnknown` and a `Direct` error `Converted { target: None }`; and a context makes a callee a
+  `Context` forward and a `Direct` error what `context_mapping` gives. A `HelperError` stays as it
+  is.
 
 #### Spawned tasks
 
@@ -1935,30 +1941,32 @@ with the description of that visit, whose bindings hide the closure's parameters
 The description names the site and the origin of its value, from `site_origin`: the origin that a
 binding records in `value_origins` ("`` `cursor`, bound from `store.open()` ``", "an item of `rx`",
 "a value bound by a pattern of `x`"), a parameter, a field, or the rendering of the expression with
-`syntax::expr_text::render`. A name without a recorded origin is `UNTRACED_ORIGIN` ("an error
-whose source can't be traced"), rather than the name again. Inside another origin, such as "an item
-of `rx`", `origin_of` gives such a name as itself. A pattern on a name gives that name's origin
-("a value bound by a pattern of the parameter `x`"), and is untraced if the name has none and the
+`syntax::expr_text::render`. A name without a recorded origin is `UNTRACED_ORIGIN` ("an error whose
+source can't be traced"), rather than the name again. Inside another origin, such as "an item of
+`rx`", `origin_of` gives such a name as itself. A pattern on a name gives that name's origin ("a
+value bound by a pattern of the parameter `x`"), and is untraced if the name has none and the
 pattern binds it again (`if let Some(e) = e`). A `let` whose initializer doesn't render is named by
 its kind (`bound_from`: "`` `r`, bound from an `if` ``"). At the `?` where the value of an in-place
 scope's `let` binding leaves (`in_place_try_exit_origins`, filled by `visit_stmts`), the scope's
-value is described through the binding: "`` `r?` forwards `r`, bound from an awaited async block,
-whose value is the parameter `x` ``". `visit_expr_method_call` records the origin of the
-parameters of the closures passed to each method call in `closure_contexts`, by the closure's
-position (`closure_param_origin`): "the error of" the receiver for the error parameter of
-`.or_else(..)` and `.map_or_else(..)`, and "an item of" the receiver for `ITEM_METHODS`. An
-assignment to a local binding, such as `event = parse();` after `let mut event = None;`, replaces
-its origin with `UNTRACED_ORIGIN`. Origins are for messages, with one other use: a name in
-`value_origins` is a local binding, so it shadows a callable parameter of that name
-(`callable_param_callee`) and a parameter's error-building method (`is_error_building_method_call`).
-Like the other binding maps, the origins of the names that a block's own `let` statements bind end
-with the block, so a later message, or a callable parameter after the block, sees the outer
-binding. A block whose value is classified after its visit binds its `let`s again with
-`bind_block_lets`. A site at
-a `?` is shown as the `?`'s operand as written, which `visit_expr_try` renders into
-`try_operand_texts` by the `?`'s position, so `r.map(..)?` isn't shown as the `r?` it is classified
-as. An operand that is a block, an `if`, a `match` or an async block is shown with its contents
-elided, such as `{ .. }?`.
+value is described through the binding:
+"`` `r?` forwards `r`, bound from an awaited async block, whose value is the parameter `x` ``".
+`visit_expr_method_call` records the origin of the parameters of the closures passed to each method
+call in `closure_contexts`, by the closure's position (`closure_param_origin`): "the error of" the
+receiver for the error parameter of `.or_else(..)` and `.map_or_else(..)`, and "an item of" the
+receiver for `ITEM_METHODS`. An assignment to a local binding, such as `event = parse();` after
+`let mut event = None;`, replaces its origin with `UNTRACED_ORIGIN`, and `bind_block_lets` records
+the assignments of a block's other statements again, in order, after the `let`s before them, so a
+block's value classified after its visit sees the assignment too:
+`let mut r = first(); if c { r = second(); } r` is an opaque site. Origins are for messages, with
+one other use: a name in `value_origins` is a local binding, so it shadows a callable parameter of
+that name (`callable_param_callee`) and a parameter's error-building method
+(`is_error_building_method_call`). Like the other binding maps, the origins of the names that a
+block's own `let` statements bind end with the block, so a later message, or a callable parameter
+after the block, sees the outer binding. A block whose value is classified after its visit binds its
+`let`s again with `bind_block_lets`. A site at a `?` is shown as the `?`'s operand as written, which
+`visit_expr_try` renders into `try_operand_texts` by the `?`'s position, so `r.map(..)?` isn't shown
+as the `r?` it is classified as. An operand that is a block, an `if`, a `match` or an async block is
+shown with its contents elided, such as `{ .. }?`.
 
 A postfix `?` in macro tokens is a `?` after an identifier or a parenthesized or bracketed group, so
 tracing's `?id` sigil in `tracing::info!(id = ?id)` doesn't count. Neither does a `?` after `impl`
