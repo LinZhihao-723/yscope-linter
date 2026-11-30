@@ -1680,9 +1680,6 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` `## Returned directly` documents nothing; add its bullets or remove the subsection `` | An empty subsection. | Remove it. |
 | `` start the bullet with a link to the error it documents, such as "* [`Error::NotFound`] if ..." `` | A `Returned directly` bullet without a linked head. | Link the error. |
 | `` a bullet documents one error; write a bullet for each of [`E::A`] and [`E::B`] `` | Several heads in one bullet. | Split the bullet. |
-| `` write the converted error as "* [`X::V`], as [`E`], if ..." `` | A head with `converted from`, `wrapping`, `(wrapped in ..)` or `(as ..)` after it. | Use the `as` clause. |
-| `` write "* [`g`]'s errors." under `## Forwarded from calls` `` | A bullet that starts with `Forwards`, such as ``* Forwards [`g`]'s return values on failure.``. A parameter keeps its code span, as "* `tx`'s errors.". | Use the wording. |
-| `` name the function whose errors are forwarded, as "* [`path::to::func`]'s errors." under `## Forwarded from calls` `` | A bullet that starts with `Forwards`, without a possessive link. | Name the function. |
 | `` this bullet names no function; write "* [`path::to::func`]'s errors." `` | A `Forwarded from calls` bullet that doesn't start with a link or a code span. | Name the function. |
 | `` this bullet names no function; write "* `decode`'s errors." `` | The same, when a code span in the bullet names a parameter of the fn. | Forward the parameter with a code span. |
 | `` a code span names a parameter, but `f` has no parameter `load`; link the function, as "* [`load`]'s errors." `` | A `Forwarded from calls` bullet that starts with a code span naming no parameter of the fn. | Link the function. |
@@ -1725,7 +1722,7 @@ fn submit(request: Request) -> Result<(), Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:7:1: DOC002 errors-doc: write "* [`validate`]'s errors." under `## Forwarded from calls`
+example.rs:7:1: DOC002 errors-doc: this bullet names no function; write "* [`path::to::func`]'s errors."
 example.rs:8:1: DOC002 errors-doc: write "* [`normalize`]'s errors.", followed by ", as [`E::V`]" if the errors are mapped explicitly
 example.rs:9:1: DOC002 errors-doc: name each `as` target with an intra-doc link, such as ", as [`Error::Sql`]"
 example.rs:10:1: DOC002 errors-doc: [`sqlx::Error`] documents an error rather than a forwarded call; move it to `Returned directly`
@@ -1733,6 +1730,7 @@ example.rs:11:1: DOC002 errors-doc: "[`tokio::task::JoinHandle`]'s errors" names
 example.rs:13:1: DOC002 errors-doc: the subsections go in the order `## Returned directly`, `## Forwarded from calls`, `## Forwarded from values`; move `## Returned directly` up
 example.rs:13:1: DOC002 errors-doc: write `### Returned directly` one level below the `Errors` header, as `## Returned directly`
 example.rs:15:1: DOC002 errors-doc: a bullet documents one error; write a bullet for each of [`Error::Empty`] and [`Error::Invalid`]
+example.rs:20:23: DOC002 errors-doc: `submit` forwards errors from `validate`, but `Forwarded from calls` has no bullet for it; add "* [`validate`]'s errors."
 ```
 
 A bullet that names no function documents nothing, so its call is reported as missing too:
@@ -1765,7 +1763,6 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
 | `` ... is either only a `## Returned directly` subsection or exactly "Implementations document their errors."; remove the prose before the subsections `` | Other prose before a declaration's subsections. | Remove the prose. |
 | `` a trait method declaration's contract has only a `## Returned directly` subsection; remove `## Forwarded from calls` `` | Another subsection in a declaration. | Remove it. |
 | `` a trait method declaration's contract lists errors, not forwarded calls; replace "[`g`]'s errors" with the errors it returns `` | A forwarded call under a declaration's `Returned directly`. | List the errors. |
-| `` a trait method declaration's contract lists errors, not forwarded calls; replace this bullet with the errors the method returns `` | A bullet that starts with `Forwards` in a declaration. | List the errors. |
 
 ### Other diagnostics
 

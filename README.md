@@ -49,8 +49,10 @@ its name or code.
 >   `## Forwarded from calls` and `## Forwarded from values`, and isn't recognized: a section
 >   without subsections documents nothing, so each of its bullets is reported as outside the
 >   subsections, and each error that its fn returns or forwards is reported as missing.
-> * ``Forwards [`f`]'s return values on failure.`` becomes ``[`f`]'s errors.`` under
->   `## Forwarded from calls`. Prose links, links in a condition and variant bullets no longer
+> * A forwarded call is documented by ``[`f`]'s errors.`` under `## Forwarded from calls`. A
+>   bullet in any other wording, such as ``Forwards [`f`]'s return values on failure.``, documents
+>   nothing and gets a generic format finding, as does a head followed by `converted from` or
+>   `wrapping` instead of an `as` clause, which documents only the head. Prose links, links in a condition and variant bullets no longer
 >   document a forwarded call: a call whose errors are mapped, such as with `.map_err(Error::Sql)`,
 >   needs ``[`f`]'s errors, as [`Error::Sql`].``, and a head under `## Returned directly` for the
 >   mapped variant, or one that names the function, is reported as misplaced, or for removal beside
@@ -76,9 +78,8 @@ its name or code.
 >   an `anyhow` fn, as `anyhow::Result<T>` is.
 > * A trait method declaration's section is either only a `## Returned directly` subsection or
 >   exactly `Implementations document their errors.`; other prose is reported.
-> * An `# Errors:` header with a colon is reported, the merged "lists N variants ... and forwards"
->   finding is replaced by its stale and missing findings, and every `errors-doc` message is
->   reworded, so a parser of the messages needs updating.
+> * An `# Errors:` header with a colon is reported, and every `errors-doc` message is reworded, so
+>   a parser of the messages needs updating.
 >
 > Phases B and C of [#23](https://github.com/y-scope/yscope-linter/issues/23) follow: the
 > presence rule of `## Forwarded from values` and the removal of the relaxations beside opaque

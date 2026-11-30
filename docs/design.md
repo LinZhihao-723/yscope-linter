@@ -928,9 +928,8 @@ and C](rules/errors-doc.md#pending-phases-b-and-c).
    header, which gets a finding that names the header's level.
 6. A trait method declaration (`FnItem::is_declaration`) gets `contract_findings`: its section is
    a contract, either only a `Returned directly` subsection, whose heads aren't compared with any
-   body, or exactly `IMPLEMENTATIONS_SENTENCE`. Prose before the subsections is reported, as are a
-   call bullet and a `Forwards` bullet, whose format message names the contract instead of
-   `Forwarded from calls`.
+   body, or exactly `IMPLEMENTATIONS_SENTENCE`. Prose before the subsections is reported, as is a
+   call bullet.
 7. A fn without a scanned block, such as an `impl Future` fn without an async tail, gets only the
    section's format findings.
 8. Any other fn's block is scanned by `body::scan`, and `FnCheck::findings` compares the section
@@ -1090,15 +1089,9 @@ that `split` takes for a subsection because its title resembles a known one, suc
 `read_direct_bullet` reads a `Returned directly` bullet into a `DirectBullet { head, as_targets,
 status, position }`:
 
-* A bullet that starts with the word `Forwards` or `Forward` gets an `OldForwardsBullet` finding,
-  and documents its first possessive reference as a call. The finding keeps the reference as a
-  `CalleeReference`, so its suggestion writes a parameter as a code span and a function as a link.
 * A link or a one-segment code span at the bullet's start followed by `'` documents a call, which
   `read_call_bullet` reads as misplaced.
 * The head is a link at the bullet's start, or the bullet gets `UnlinkedHead`.
-* ` converted from [`, ` wrapping [`, ` (wrapped in [` and ` (as [` after the head are the
-  converted forms that the `as` clause replaces: `OldConvertedHead` with the inner and outer errors, documented as the inner one
-  `as` the outer one.
 * Heads joined by `or`, `and` or commas get `MultipleHeads`, and each is documented.
 * An `as` clause, `, as [` followed by targets joined by ` or `, gives `as_targets`. A target that
   isn't a linked path, such as `[..]`, gets `UnlinkedAsTarget`. What follows is free text.
@@ -2854,9 +2847,8 @@ Cargo mode:
   inline and out-of-line modules is fixed by the parent-file lookup instead. Integration test crates
   under `tests/` are neither, so their helpers stay checked, which is why pattern-taking macros are
   handled.
-* Keeping a bullet that lists several callees, such as the old `Forwards the return values of:`
-  list. One bullet per callee lets each carry its own `as` clause, and the list of
-  `components/log-ingestor/src/ingestion_job/sqs_listener.rs` migrates to one bullet per callee.
+* Keeping a bullet that lists several callees. One bullet per callee lets each carry its own `as`
+  clause.
 * Checking `as` targets against implicit `?` conversions. It needs the callee's error type and the
   `From` impls of other files, and a plain `call()?` may convert nothing, so an `as` the rule
   can't check would read as checked.
@@ -2941,9 +2933,8 @@ Cargo mode:
 * Public facades that list leaf variants. `components/spider-client/src/client.rs` documents the
   leaf `ClientError` variants of each delegated call instead of forwarding the call. The format
   treats that as an exception the fn declares with `allow-item(errors-doc)` and a reason, since
-  telling a crate-private callee apart needs module and visibility resolution. The merged
-  delegation finding of the old format is gone: such a fn gets a stale finding per variant and a
-  missing finding per call.
+  telling a crate-private callee apart needs module and visibility resolution. Such a fn gets a
+  stale finding per variant and a missing finding per call.
 * A `NOTE:` paragraph followed by an unrelated sentence.
   `components/spider-storage/src/cache/job.rs` has a `// NOTE:` paragraph followed, with no blank
   line, by a sentence about `AcqRel`. The tool treats them as one paragraph and flags the short
