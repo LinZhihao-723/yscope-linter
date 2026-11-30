@@ -1170,7 +1170,8 @@ The fix adds ``* [`Error::Closed`] if the client is closed.`` under `Returned di
 ``* [`Client::start_job`]'s errors.`` under `Forwarded from calls`. The same holds for:
 
 * each closure of a call that takes several, such as `with_both(|| load(), |x| store(x))`;
-* a `let` closure passed by name, such as `retry(3, attempt)` or `retry(3, &attempt)`;
+* a `let` closure passed by name, such as `retry(3, attempt)` or `retry(3, &attempt)`, whose
+  findings are at the call, as for a closure written in it;
 * an async block written in the call, such as `self.spawn_body(async move { .. })`, also behind
   `Box::pin(..)` or `.boxed()`, and a closure whose body is one, but not an async block bound with
   `let` and passed by name;
@@ -1235,6 +1236,59 @@ $ yscope-linter example.rs
 example.rs:10:32: DOC002 errors-doc: `start` forwards errors from `start_job`, but `Forwarded from calls` has no bullet for it; add "* [`start_job`]'s errors."
 ```
 
+The findings of a `let` closure passed by name are at the call, not in the closure: at the call's
+`?`, or at the function's name when the call is the fn's tail or a `return` value. So the `allow`
+goes on the call's statement in that form too, and an `allow` on the `let` covers nothing:
+
+```rust
+/// Starts the job.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`retry_with_backoff`]'s errors, which replace the attempts' errors.
+fn start(&self) -> Result<(), Error> {
+    let attempt = || {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        self.client.start_job()
+    };
+    // yscope-linter: allow(errors-doc): it replaces the attempts' errors with its own
+    let job_id = retry_with_backoff(attempt)?;
+    Ok(job_id)
+}
+```
+
+Without the `allow`, both of the closure's exits are reported at the `?` of the call:
+
+```rust
+/// Starts the job.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`retry_with_backoff`]'s errors, which replace the attempts' errors.
+fn start(&self) -> Result<(), Error> {
+    let attempt = || {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        self.client.start_job()
+    };
+    let job_id = retry_with_backoff(attempt)?;
+    Ok(job_id)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:15:45: DOC002 errors-doc: `start` forwards errors from `start_job`, but `Forwarded from calls` has no bullet for it; add "* [`start_job`]'s errors."
+example.rs:15:45: DOC002 errors-doc: `start` returns [`Error::Closed`] directly, but `Returned directly` has no bullet for it; add "* [`Error::Closed`] if ..."
+```
+
 An `allow(errors-doc)` doesn't confirm an opaque site in the closure. Such a site is at the fn's own
 depth, so it needs its own `allow(errors-doc-opaque)`, and a confirmed one needs
 [`Forwarded from values`](#forwarded-from-values).
@@ -1271,16 +1325,19 @@ are attributed by fixed rules:
   doesn't respell the head. The spawn fn has no errors of its own, so a bullet for it, such as
   ``[`tokio::spawn`]'s errors.``, is stale.
 * **The task's own error** leaves the fn at the outer `?` of `handle.await??`, or as the value of a
-  tail `handle.await?`, and is forwarded from what the task runs: a call, such as
-  `spawn(run_indexer(cfg))`, forwards `run_indexer`, and so does a variable bound to a call, or a fn
-  path that the file declares, that is qualified or that names a callable parameter, such as
-  `spawn_blocking(compute)` with a `compute` of the file. A closure or an async block, such as
-  `spawn(async move { .. })` or `spawn_blocking(move || ..)`, is unwrapped like one that runs in
-  place: its exits are documented in the fn's subsections. The future wrappers `.instrument(..)`,
-  `.in_current_span()`, `.with_subscriber(..)`, `.with_current_subscriber()`, `.boxed()`,
-  `.boxed_local()` and `Box::pin(..)` around what the task runs don't count, so
-  `spawn(run_indexer(cfg).in_current_span())` forwards `run_indexer` too. A task that runs anything
-  else, such as a field or an imported fn named by an unqualified path, is an opaque site.
+  tail `handle.await?`, and is forwarded from what the task runs. It also leaves as the value of a
+  traced join under `.expect(..)` or `.unwrap()`, such as a tail `handle.join().expect(..)` or
+  `tokio::spawn(..).await.unwrap()?`, where the join error panics and needs no bullet. What the task
+  runs is documented by kind: a call, such as `spawn(run_indexer(cfg))`, forwards `run_indexer`, and
+  so does a variable bound to a call, or a fn path that the file declares, that is qualified or that
+  names a callable parameter, such as `spawn_blocking(compute)` with a `compute` of the file. A
+  closure or an async block, such as `spawn(async move { .. })` or `spawn_blocking(move || ..)`, is
+  unwrapped like one that runs in place: its exits are documented in the fn's subsections. The
+  future wrappers `.instrument(..)`, `.in_current_span()`, `.with_subscriber(..)`,
+  `.with_current_subscriber()`, `.boxed()`, `.boxed_local()` and `Box::pin(..)` around what the task
+  runs don't count, so `spawn(run_indexer(cfg).in_current_span())` forwards `run_indexer` too. A
+  task that runs anything else, such as a field or an imported fn named by an unqualified path, is
+  an opaque site.
 * **Traceable** means: the spawn fn or method is called with one argument, the call is the awaited
   or joined expression itself, as in `tokio::spawn(..).await`, or is bound with `let` and awaited or
   joined in the same fn, also through a reference, as in `(&mut handle).await`, and the `.await` or
@@ -1419,10 +1476,13 @@ The rule treats a fn as a pass-through helper only when all of these hold, so it
   of it is in scope: a `let` of another value, such as
   `let error = Error::Wrapped(Box::new(error));`, also in an inner block, or the pattern of an
   `if let`, a `while let`, a `for` loop or a `match` arm, other than a catch-all arm of a `match` on
-  the name itself.
+  the name itself. A `mut` binding of the parameter doesn't count either, since it may be assigned
+  or changed before it is returned: a `mut error` parameter, as in
+  `fn classify(mut error: Error) -> Error { .. error = Error::Other; error }`, a `let mut alias`, or
+  a `mut` field of a destructuring or arm.
 * **Call site:** the helper is applied to the callee's error as `Err(name(e))` in an `Err(e)` arm of
   a `match` or an `if let` on the call, as `.map_err(name)` if it has no other parameter, or as
-  `.map_err(|e| name(e, ..))`.
+  `.map_err(|e| name(e, ..))` where no `let` of the closure's body binds `e` again.
 
 A helper that fails any of these is a mapper of the call: the errors it builds are the call's `as`
 targets if the rule resolves it, and it is an unresolved mapper otherwise, whose bullet needs an

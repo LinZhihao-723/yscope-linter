@@ -1554,17 +1554,21 @@ Trait methods, trait impl methods, `let` closures and `self.name(..)` calls neve
   their scopes (`RebindingCollector`): a top-level alias or destructuring of a parameter, and, as
   `RebindingKind::Shadow`, any other `let` at any depth until its block ends, and the patterns of
   `if let`, `while let`, `for` and `match` arms for their bodies, other than a catch-all arm that
-  binds the name of the `match`'s own scrutinee. Conversions aren't peeled, so `error.into()` is no
-  pass. It gives the error parameter's index and the built errors (`PassThroughHelper`).
+  binds the name of the `match`'s own scrutinee. A `mut`, `ref` or subpattern binding is no plain
+  binding (`is_plain_binding`): a `mut` parameter has no name in `param_names`, and a `mut` alias,
+  destructured field or catch-all arm is a `Shadow`, since the value may be assigned or changed
+  before it is returned. Conversions aren't peeled, so `error.into()` is no pass. It gives the error
+  parameter's index and the built errors (`PassThroughHelper`).
 
 A helper given a call's error is a pass-through only at the call sites of the format:
 `record_err_helper_call` takes `Err(name(e))` where `e` is the binding of an `Err(e)` arm of a
 `match` or an `if let` on the call (`ErrBinding::is_arm`), unconverted and at the error parameter,
 and records the call's bound forward and a `Direct` for each built error. `classify_mapper` gives
 `Mapper::PassThrough { built }` for `.map_err(name)` of a helper without other parameters and for
-`.map_err(|e| name(e, ..))` with `e` at the error parameter, which `record_mapped_forward` records
-the same way. Any other helper given a call's error is a mapper: an `Either` with the errors it
-builds when `Mapper` resolves it, and an `EitherUnknown` otherwise. So
+`.map_err(|e| name(e, ..))` with `e` at the error parameter, unless a `let` of the closure's body
+binds `e` again (`let_bound_names`), which `record_mapped_forward` records the same way. Any other
+helper given a call's error is a mapper: an `Either` with the errors it builds when `Mapper`
+resolves it, and an `EitherUnknown` otherwise. So
 `Err(e) => return Err(self.classify(chunk, e).await)` in `match insert(..).await` maps `insert` into
 `classify`'s errors.
 
@@ -1752,12 +1756,13 @@ bullet for them is right even for recursion, and in the possible case the callee
 
 * A closure or an async block, also behind references, `Box::pin(..)`, `.boxed()` or
   `.boxed_local()` (`passed_scope_position`), and a `let` closure binding passed by name
-  (`named_closure_binding`), are `passed_scopes`, by position, when `runs_passed_scopes` lets the
-  call run them. It doesn't for the methods whose closures get an item, a value or an error, which
-  have rules of their own (`ITEM_METHODS`, the value methods, the error adaptors, `SINK_METHODS` and
-  `CLOSURE_ADAPTOR_METHODS`), for `OWN_RULE_FNS` (`timeout`, `timeout_at`, `block_on`) and
-  `SINK_FNS`, for a `SPAWN_FNS` call with one argument, which [Spawned tasks](#spawned-tasks)
-  traces, and for `RUN_ELSEWHERE_FNS` (`spawn_scoped`, `spawn_local`, `spawn_on`).
+  (`named_closure_binding`), are `passed_scopes`, by position and whether they are passed by name
+  (`PassedScope`), when `runs_passed_scopes` lets the call run them. It doesn't for the methods
+  whose closures get an item, a value or an error, which have rules of their own (`ITEM_METHODS`,
+  the value methods, the error adaptors, `SINK_METHODS` and `CLOSURE_ADAPTOR_METHODS`), for
+  `OWN_RULE_FNS` (`timeout`, `timeout_at`, `block_on`) and `SINK_FNS`, for a `SPAWN_FNS` call with
+  one argument, which [Spawned tasks](#spawned-tasks) traces, and for `RUN_ELSEWHERE_FNS`
+  (`spawn_scoped`, `spawn_local`, `spawn_on`).
 * Callable paths are the call's first spellings: a qualified path whose last segment isn't
   UpperCamelCase (`Self::init`, `JobExecutionState::ensure_running`), a free fn of the file that no
   parameter or `let` closure shadows, or a callable parameter of the fn. So
@@ -1778,8 +1783,8 @@ recursive call records no obligation and unwraps nothing.
 body at the current depth, with the closure's parameters hiding the outer bindings of their names,
 and the value and `return` values classified at the call's site (`in_place_return_site`). A closure
 whose body is an async block is visited through the block. A closure that returns an `Option` isn't
-unwrapped. The scope's own calls don't take the `binding_mapping` of the call it is passed to. Two
-things differ:
+unwrapped. The scope's own calls don't take the `binding_mapping` of the call it is passed to.
+Three things differ:
 
 * The closure's value may be a plain value, such as the `1` of `retry(|| 1)`, which the call turns
   into its `Ok` value, so `unwrapped_value_site` holds the call's site, and `record_opaque` records
@@ -1787,6 +1792,12 @@ things differ:
   first condition of the heuristic, and only exits reach `record_call`, which is the second. A task
   that a spawn runs sets no `unwrapped_value_site`, since its value is the `Result` that the outer
   `?` of `handle.await??` unwraps.
+* A `let` closure passed by name (`PassedScope::is_named`) is unwrapped with `exit_anchor` set to
+  the position of the call's obligation, unless an enclosing one is set already, and `record`
+  records every obligation of the closure there: at the call's `?`, or at the callee's name for a
+  tail or `return` value. So the statement-level `allow` on the call that the heuristic's
+  assumption asks for covers them, as it covers a closure written in the call. Opaque sites keep
+  their own positions, since each is confirmed on its own statement.
 * `exit_adaptor` holds the adaptor, composed with the one of an enclosing unwrapped scope
   (`BoundAdaptor::compose`): an outer adaptor that builds errors, is unknown or adds a context
   replaces the inner one, and an outer conversion keeps an inner adaptor that maps the error itself.

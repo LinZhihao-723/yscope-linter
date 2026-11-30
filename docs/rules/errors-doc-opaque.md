@@ -113,7 +113,7 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 | `Err(..)` of a value, or of a converted value | `Err(e)`, `Err(e.into())` |
 | An adaptor on a value that the rule can't resolve | `x.map_err(to_status)?`, `value.context("..")?`, `x.ok_or(e)?` |
 | A sink whose items the rule can't trace | `items.collect::<Result<Vec<_>, _>>()?` |
-| A value method that may return the receiver | `cached.clone()?`, `x.unwrap_or(y)?` |
+| A value method that may return the receiver, except `.expect(..)` and `.unwrap()` on a traced join | `cached.clone()?`, `x.unwrap_or(y)?` |
 
 Sites are reported at every depth of the fn's body:
 
