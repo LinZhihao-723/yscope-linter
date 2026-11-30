@@ -1189,7 +1189,7 @@ fn run(&self, job: Job) -> Result<(), Error> {
 ```console
 $ yscope-linter example.rs
 example.rs:3:1: DOC005 errors-doc-opaque: `run` forwards errors from values at 2 confirmed opaque sites on line 15, but `# Errors` has no `## Forwarded from values` subsection; add it as the last subsection, and describe those errors in it
-example.rs:7:1: DOC002 errors-doc: [`tokio::task::JoinError`] is documented under `Returned directly`, but `run` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `run` forwards carries it, move the bullet under `## Forwarded from values`
+example.rs:7:1: DOC002 errors-doc: [`tokio::task::JoinError`] is documented under `Returned directly`, but `run` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `run` forwards carries it, move the bullet under `Forwarded from values`
 ```
 
 The join error moves under `## Forwarded from values`. The `upload` bullet is kept, since the
@@ -1216,12 +1216,17 @@ fn run(&self, job: Job) -> Result<(), Error> {
 }
 ```
 
-A task that another fn spawns, whose handle the fn receives as a parameter or a field, or the
-futures of `select!` arms and of `tokio::join!(..)`, have no call the body forwards, so their
-callees' bullets are stale too, and their errors go under `## Forwarded from values` as well. Phase
-C of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23) will attribute
-the join error and the task's errors of a traceable handle, as [Pending: phase C](#pending-phase-c)
-lists.
+A task that the fn spawns from a call's future, such as `tokio::spawn(upload(job))`, has no call
+whose error leaves the fn or a nested scope of its body, so there the `upload` bullet is stale, and
+`upload`'s errors go under `## Forwarded from values` beside the join error. So do the errors of a
+task that another fn spawns, whose handle the fn receives as a parameter or a field, and those of
+the futures of `select!` arms and of `tokio::join!(..)`: the body forwards none of these calls, so
+their callees' bullets are stale too. Phase C of
+[y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23) will attribute the
+join error and the task's errors of a traceable handle, as [Pending: phase C](#pending-phase-c)
+lists. The bindings of `select!` arms and the outputs of `tokio::join!(..)` stay opaque after phase
+C: attributing them to their futures is a later change, which may move those bullets back under
+`## Forwarded from calls`.
 
 `Ok` and `Some` passed as a callable whose value a method may return, such as the `Ok` of
 `o.map_or_else(|| Err(Error::A), Ok)` or of `call().and_then(Ok)`, build no error, so they are no
@@ -1695,9 +1700,9 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
 | `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, or document the call that returns it under `Forwarded from calls` `` | See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Document the call that returns it, or remove the bullet. |
-| `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `f` forwards carries it, move the bullet under `## Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if the error leaves the fn through the site. |
+| `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `f` forwards carries it, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if the error leaves the fn through the site. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards `` | See [Stale `Forwarded from calls` bullets](#stale-forwarded-from-calls-bullets). The body never calls `g`, or calls it without forwarding its error. | Name the function that is forwarded, or remove the bullet. |
-| `` "[`g`]'s errors" names a function whose errors `f` never forwards from a call; remove the bullet, or, if a value that `f` forwards carries them, move the bullet under `## Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if `g`'s errors reach the fn in a value, such as a task handle or a `select!` arm's binding. |
+| `` "[`g`]'s errors" names a function whose errors `f` never forwards from a call; remove the bullet, or, if a value that `f` forwards carries them, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if `g`'s errors reach the fn in a value, such as a task handle or a `select!` arm's binding. |
 | `` "[`g`]'s errors" repeats an earlier bullet with the same `as` clause; remove it `` | Two bullets for the same call and mapping. | Remove one. |
 | `` "[`g`]'s errors" documents a forwarded call; move it to `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
 | `` [`E::V`] documents an error rather than a forwarded call; move it to `Returned directly` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
@@ -1865,6 +1870,9 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * The `anyhow` result type is recognized only as [`anyhow` fns](#anyhow-fns) describes.
 * Different functions with the same last segment, such as two `send` methods, satisfy each other's
   unqualified bullets.
+* A qualified head whose last segment is the name of the fn's own error type, such as
+  ``[`sqlx::Error`]`` or ``[`io::Error`]`` in a `Result<T, Error>` fn, is taken as the own type, so
+  it is never stale, even beside an opaque site or in a fn that returns no error.
 * Query builder types are known only for the `sqlx` fns listed above.
 * A callable argument named by an unqualified path that the file doesn't declare, such as
   `execute(cfg, imported_fn)`, isn't a spelling of the call. Forward `execute`.

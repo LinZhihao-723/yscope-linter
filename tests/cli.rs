@@ -1060,7 +1060,7 @@ fn errors_doc_opaque_confirmations_are_independent_of_errors_doc() {
              subsection; add it as the last subsection, and describe those errors in it",
             "a.rs:7:1: DOC002 errors-doc: \"[`Store::open`]'s errors\" names a function whose \
              errors `messages` never forwards from a call; remove the bullet, or, if a value that \
-             `messages` forwards carries them, move the bullet under `## Forwarded from values`",
+             `messages` forwards carries them, move the bullet under `Forwarded from values`",
             "a.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc-opaque covers no \
              finding on line 10; remove it",
             "a.rs:10:30: DOC002 errors-doc: `messages` forwards errors from `load`, but \
@@ -1238,10 +1238,10 @@ fn opaque_sites_keep_no_errors_doc_bullets() {
             "a.rs:7:1: DOC002 errors-doc: [`tokio::task::JoinError`] is documented under \
              `Returned directly`, but `finish` never returns it directly; remove the bullet, \
              document the call that returns it under `Forwarded from calls`, or, if a value that \
-             `finish` forwards carries it, move the bullet under `## Forwarded from values`",
+             `finish` forwards carries it, move the bullet under `Forwarded from values`",
             "a.rs:11:1: DOC002 errors-doc: \"[`run_indexer`]'s errors\" names a function whose \
              errors `finish` never forwards from a call; remove the bullet, or, if a value that \
-             `finish` forwards carries them, move the bullet under `## Forwarded from values`",
+             `finish` forwards carries them, move the bullet under `Forwarded from values`",
         ]
     );
 
@@ -1271,7 +1271,7 @@ fn opaque_sites_keep_no_errors_doc_bullets() {
             "a.rs:7:1: DOC002 errors-doc: [`tokio::task::JoinError`] is documented under \
              `Returned directly`, but `finish` never returns it directly; remove the bullet, \
              document the call that returns it under `Forwarded from calls`, or, if a value that \
-             `finish` forwards carries it, move the bullet under `## Forwarded from values`",
+             `finish` forwards carries it, move the bullet under `Forwarded from values`",
         ]
     );
 }

@@ -1056,7 +1056,7 @@ impl FnCheck<'_, '_> {
                     "remove the bullet, document the call that returns it under `{}`, or, if a \
                      value that `{fn_name}` forwards carries it, move the bullet under `{}`",
                     SubsectionKind::ForwardedFromCalls.title(),
-                    self.heading(SubsectionKind::ForwardedFromValues)
+                    SubsectionKind::ForwardedFromValues.title()
                 )
             } else {
                 format!(
@@ -1090,7 +1090,7 @@ impl FnCheck<'_, '_> {
                      from a call; remove the bullet, or, if a value that `{fn_name}` forwards \
                      carries them, move the bullet under `{}`",
                     bullet.reference(),
-                    self.heading(SubsectionKind::ForwardedFromValues)
+                    SubsectionKind::ForwardedFromValues.title()
                 )
             } else {
                 format!(
@@ -3781,7 +3781,7 @@ mod tests {
                 "7:1: [`tokio::task::JoinError`] is documented under `Returned directly`, but \
                  `subject` never returns it directly; remove the bullet, document the call that \
                  returns it under `Forwarded from calls`, or, if a value that `subject` forwards \
-                 carries it, move the bullet under `## Forwarded from values`"
+                 carries it, move the bullet under `Forwarded from values`"
             ]
         );
     }
@@ -3846,7 +3846,7 @@ mod tests {
             format!(
                 "{line}:1: \"[`{callee}`]'s errors\" names a function whose errors `subject` \
                  never forwards from a call; remove the bullet, or, if a value that `subject` \
-                 forwards carries them, move the bullet under `## Forwarded from values`"
+                 forwards carries them, move the bullet under `Forwarded from values`"
             )
         };
         assert_eq!(
@@ -3907,7 +3907,7 @@ mod tests {
                     "7:1: [`Error::A`] is documented under `Returned directly`, but `subject` \
                      never returns it directly; remove the bullet, document the call that returns \
                      it under `Forwarded from calls`, or, if a value that `subject` forwards \
-                     carries it, move the bullet under `## Forwarded from values`"
+                     carries it, move the bullet under `Forwarded from values`"
                 ],
                 "`{body}`"
             );
@@ -3965,10 +3965,10 @@ mod tests {
                 "7:1: [`tokio::task::JoinError`] is documented under `Returned directly`, but \
                  `subject` never returns it directly; remove the bullet, document the call that \
                  returns it under `Forwarded from calls`, or, if a value that `subject` forwards \
-                 carries it, move the bullet under `## Forwarded from values`",
+                 carries it, move the bullet under `Forwarded from values`",
                 "11:1: \"[`upload`]'s errors\" names a function whose errors `subject` never \
                  forwards from a call; remove the bullet, or, if a value that `subject` forwards \
-                 carries them, move the bullet under `## Forwarded from values`",
+                 carries them, move the bullet under `Forwarded from values`",
             ]
         );
     }
@@ -4969,7 +4969,7 @@ mod tests {
             let advice = if has_site {
                 "remove the bullet, document the call that returns it under `Forwarded from \
                  calls`, or, if a value that `subject` forwards carries it, move the bullet under \
-                 `## Forwarded from values`"
+                 `Forwarded from values`"
             } else {
                 "remove the bullet, or document the call that returns it under `Forwarded from \
                  calls`"
@@ -4983,7 +4983,7 @@ mod tests {
             format!(
                 "{line}:1: \"[`{callee}`]'s errors\" names a function whose errors `subject` \
                  never forwards from a call; remove the bullet, or, if a value that `subject` \
-                 forwards carries them, move the bullet under `## Forwarded from values`"
+                 forwards carries them, move the bullet under `Forwarded from values`"
             )
         };
         assert_eq!(
@@ -5009,6 +5009,16 @@ mod tests {
                 "    let r = Wrapper { inner: foo() };\n    r.inner?;\n    Ok(())"
             )),
             [stale_call(7, "foo")]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`upload`]'s errors."],
+                "    let handle = tokio::spawn(upload());
+    handle.await??;
+    Ok(())"
+            )),
+            [stale_call(7, "upload")]
         );
         assert_eq!(
             checked(&subject(
@@ -5065,7 +5075,7 @@ mod tests {
             [
                 "7:1: \"[`helper`]'s errors\" names a function whose errors `subject` never \
                  forwards from a call; remove the bullet, or, if a value that `subject` forwards \
-                 carries them, move the bullet under `## Forwarded from values`"
+                 carries them, move the bullet under `Forwarded from values`"
             ]
         );
         assert_eq!(
@@ -5079,7 +5089,7 @@ mod tests {
                 "7:1: [`Error::A`] is documented under `Returned directly`, but `subject` never \
                  returns it directly; remove the bullet, document the call that returns it under \
                  `Forwarded from calls`, or, if a value that `subject` forwards carries it, move \
-                 the bullet under `## Forwarded from values`"
+                 the bullet under `Forwarded from values`"
             ]
         );
     }

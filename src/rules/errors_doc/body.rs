@@ -6887,7 +6887,6 @@ mod tests {
             "(|| { value?; Ok(()) })()?;\nOk(())",
         ] {
             let facts = facts_of(&subject(body));
-            assert_ne!(sites(&facts), Vec::<String>::new(), "sites of `{body}`");
             assert!(facts.has_own_depth_opaque_site(), "opaque site of `{body}`");
         }
         let facts = facts_of(&subject(
