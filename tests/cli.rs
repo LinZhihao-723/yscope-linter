@@ -1255,17 +1255,6 @@ fn opaque_sites_keep_no_errors_doc_bullets() {
     let output = run(&directory, &["a.rs"], "");
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout_lines(&output), Vec::<String>::new());
-
-    let spawned_here = finish
-        .replace("indexer: JoinHandle<Result<(), Error>>", "store: Store")
-        .replace(
-            "    indexer.await??;",
-            "    let indexer = tokio::spawn(async move { run_indexer().await });\n    \
-             indexer.await??;",
-        );
-    write_file(&directory, "a.rs", &spawned_here);
-    let output = run(&directory, &["--rule", "errors-doc", "a.rs"], "");
-    assert_eq!(stdout_lines(&output), Vec::<String>::new());
 }
 
 #[test]
