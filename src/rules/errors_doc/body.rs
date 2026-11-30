@@ -8742,6 +8742,12 @@ mod tests {
                 "5:27 either store Error::R"
             ]
         );
+        assert_eq!(
+            positioned_obligations_of(&subject(&format!(
+                "{inner}match a {{\n    0 => inner(1),\n    _ => return inner(2),\n}}"
+            ))),
+            ["5:17 forward load", "5:17 forward store"]
+        );
         let direct = "let inner = |x: u32| { if x == 0 { return Err(Error::A); } Ok(()) };\n";
         assert_eq!(
             positioned_obligations_of(&subject(&format!("{direct}inner(1)?;\nreturn inner(2);"))),

@@ -131,10 +131,10 @@ its name or code.
 > [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). Phase C, in the note below,
 > attributes the join error and the task's errors of a traceable spawned task, which moves them back
 > under `## Returned directly` and `## Forwarded from calls`, and checks the closures passed to
-> calls. The sites of a `let` closure that the fn calls stay nested until
-> [#22](https://github.com/y-scope/yscope-linter/issues/22). The bindings of `select!` arms and the
-> outputs of `tokio::join!(..)` stay opaque; attributing them to their futures is a later change,
-> which may move their bullets back under `## Forwarded from calls`.
+> calls. The sites of a `let` closure that the fn calls by name in a return position are at its own
+> depth too, as a later note describes. The bindings of `select!` arms and the outputs of
+> `tokio::join!(..)` stay opaque; attributing them to their futures is a later change, which may
+> move their bullets back under `## Forwarded from calls`.
 
 > [!IMPORTANT]
 > Phase C of [#23](https://github.com/y-scope/yscope-linter/issues/23) checks the closures passed to
@@ -193,6 +193,38 @@ its name or code.
 > move the bullets of the task's calls back under `## Forwarded from calls`, and remove the unused
 > confirmations; and turn the plain bullets of calls whose helper is now a mapper into bullets with
 > `as` targets. See [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
+> [#22](https://github.com/y-scope/yscope-linter/issues/22) runs a `let` closure that the fn calls
+> by name in a return position as part of the fn, as it runs a closure called on the spot, and
+> reports the calls of a `let` binding of a fn path. A run that passed before may fail:
+>
+> * A `let` closure called by name in a return position, such as `inner` in
+>   `let inner = |x| { load(x)?; store(x) }; inner(1)?`, is part of the fn: its calls and the errors
+>   it builds need bullets, where only the call in its value did before. So `inner(1)?` now requires
+>   ``[`load`]'s errors.`` beside ``[`store`]'s errors.``, and a closure called inside another `let`
+>   closure counts too, so `let outer = |x| { inner(x)?; Ok(()) }; outer(1)?` requires both, where
+>   it required nothing.
+> * The closure's own error adaptors now map its calls, so
+>   `let create = |d| create_dir_all(d).context(".."); create(a)?` outside an `anyhow` fn requires
+>   ``[`create_dir_all`]'s errors, as [`anyhow::Error`].``, where ``[`create_dir_all`]'s errors.``
+>   passed.
+> * The closure's opaque sites are at the fn's own depth, so a confirmed one requires
+>   `## Forwarded from values`, and an unconfirmed one loses ", in a closure," from its message.
+> * The closure's findings are at the call, at its `?` or at the closure's name, so an
+>   `allow(errors-doc)` on the closure's `let` covers nothing and is reported as unused (`LNT003`).
+> * A call of a `let` binding of a fn path, such as `fetch(self, a)?` after
+>   `let fetch = Self::load;`, is reported with the new message "`f` calls `Self::load` through
+>   `fetch`, a `let` binding that `errors-doc` doesn't follow; call `Self::load` directly", and
+>   forwards nothing, so a bullet that only matched the binding's name, such as
+>   ``[`Other::fetch`]'s errors.``, is stale.
+>
+> To migrate: add bullets for the calls and errors of each `let` closure called by name in a return
+> position, with the `as` clause of the closure's own adaptor; add `## Forwarded from values` for
+> its confirmed opaque sites; move an `allow(errors-doc)` from the closure's `let` to the call's
+> statement; and call the fn path of each reported binding directly. A call under `.map_err(..)`,
+> `.context(..)` or `.with_context(..)`, or whose result the fn handles, keeps the closure's errors
+> to it. See [Closures called by name](docs/rules/errors-doc.md#closures-called-by-name).
 
 > [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
