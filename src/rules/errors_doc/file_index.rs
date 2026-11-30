@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use proc_macro2::Delimiter;
 use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
 use syn::visit::Visit;
@@ -31,12 +30,6 @@ pub struct FileIndex<'ast> {
     /// How often each identifier appears in the file, including inside macro invocations, which
     /// tells the names that a `use` item imports but the file never names again.
     identifier_counts: HashMap<String, usize>,
-
-    /// The last path segments and method names of the calls anywhere in the file, including the
-    /// calls inside macro invocations, such as `run` for `tokio::spawn(run(..))` or `send` for
-    /// `client.send(..)`, and the last path segments of the macros it invokes, with `!`, such as
-    /// `write!`.
-    called_names: HashSet<String>,
 
     /// The traits the file declares or implements.
     trait_names: HashSet<String>,
@@ -89,14 +82,6 @@ impl<'ast> FileIndex<'ast> {
         self.inherent_fns
             .get(type_name)
             .is_some_and(|fn_names| fn_names.contains(fn_name))
-    }
-
-    /// # Returns
-    ///
-    /// Whether some call anywhere in the file calls a fn or method named `name`, or invokes a macro
-    /// named `name` if it ends with `!`.
-    pub fn is_called(&self, name: &str) -> bool {
-        self.called_names.contains(name)
     }
 
     /// Builds the qualifier links of the file:
@@ -318,28 +303,14 @@ impl<'ast> FileIndex<'ast> {
             .push(HelperFn { owner, sig, block });
     }
 
-    /// Counts every identifier of `tokens`, including the ones in nested groups. An identifier
-    /// followed by a parenthesized group is also a called name.
+    /// Counts every identifier of `tokens`, including the ones in nested groups.
     fn add_token_identifiers(&mut self, tokens: &TokenStream) {
-        let mut previous_ident: Option<proc_macro2::Ident> = None;
         for token_tree in tokens.clone() {
             match token_tree {
-                TokenTree::Ident(ident) => {
-                    self.add_identifier(&ident);
-                    previous_ident = Some(ident);
-                    continue;
-                }
-                TokenTree::Group(group) => {
-                    if group.delimiter() == Delimiter::Parenthesis
-                        && let Some(ident) = previous_ident.take()
-                    {
-                        self.called_names.insert(ident.to_string());
-                    }
-                    self.add_token_identifiers(&group.stream());
-                }
+                TokenTree::Ident(ident) => self.add_identifier(&ident),
+                TokenTree::Group(group) => self.add_token_identifiers(&group.stream()),
                 TokenTree::Punct(_) | TokenTree::Literal(_) => {}
             }
-            previous_ident = None;
         }
     }
 
@@ -442,28 +413,11 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         syn::visit::visit_use_rename(self, use_rename);
     }
 
-    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(expr_path) = &*call.func
-            && let Some(segment) = expr_path.path.segments.last()
-        {
-            self.called_names.insert(segment.ident.to_string());
-        }
-        syn::visit::visit_expr_call(self, call);
-    }
-
-    fn visit_expr_method_call(&mut self, method_call: &'ast syn::ExprMethodCall) {
-        self.called_names.insert(method_call.method.to_string());
-        syn::visit::visit_expr_method_call(self, method_call);
-    }
-
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
         self.add_identifier(ident);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if let Some(segment) = mac.path.segments.last() {
-            self.called_names.insert(format!("{}!", segment.ident));
-        }
         self.add_token_identifiers(&mac.tokens);
         syn::visit::visit_macro(self, mac);
     }
@@ -653,30 +607,6 @@ mod tests {
             .expect("valid file");
         let qualifier_links = FileIndex::build(&syntax_tree).qualifier_links();
         assert!(!qualifier_links.are_linked("Cache", "Store"));
-    }
-
-    #[test]
-    fn called_names_come_from_calls_method_calls_macros_and_macro_tokens() {
-        let syntax_tree = syn::parse_file(
-            "fn run() {}\nfn f(client: Client) {\n    spawn(move || run_indexer(1));\n    \
-             client.poll_ready();\n    assert!(check(2), \"{}\", label);\n}",
-        )
-        .expect("valid file");
-        let file_index = FileIndex::build(&syntax_tree);
-        let called: Vec<bool> = [
-            "spawn",
-            "run_indexer",
-            "poll_ready",
-            "check",
-            "run",
-            "label",
-            "assert!",
-            "assert",
-        ]
-        .iter()
-        .map(|name| file_index.is_called(name))
-        .collect();
-        assert_eq!(called, [true, true, true, true, false, false, true, false]);
     }
 
     #[test]

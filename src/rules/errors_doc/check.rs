@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use crate::diagnostic::Diagnostic;
 use crate::diagnostic::Position;
+use crate::diagnostic::join_words;
 use crate::doc::doc_lines;
 use crate::file_context::FileContext;
 use crate::rules::RuleId;
@@ -149,8 +150,8 @@ impl FnCheck<'_, '_> {
     /// * A `HelperError` needs a bullet for an error of its type, or for any error if the type is
     ///   unknown.
     /// * The closure errors of a `HigherOrder` may be documented instead of its callee.
-    /// * A bullet that names no such error, isn't mentioned by the body and isn't kept by
-    ///   [`Self::is_kept_direct`] is stale. An unresolved mapper in the body keeps every bullet.
+    /// * A bullet that names no such error, isn't mentioned by the body and doesn't name the fn's
+    ///   own error type is stale.
     /// * A bullet that names an error the body maps a call's error into, or a function the body
     ///   forwards, documents the call, and is reported for removal beside the call's bullet.
     ///
@@ -177,7 +178,9 @@ impl FnCheck<'_, '_> {
     /// obligation, which leaves this one missing.
     ///
     /// A section without subsections in a fn whose body has an error source gets a finding, which
-    /// names `Forwarded from values` when the body's only error sources are opaque.
+    /// names `Forwarded from values` when the body's only error sources are opaque sites at its own
+    /// depth. A stale bullet in a fn with such a site is also told that it may move to
+    /// `Forwarded from values`.
     ///
     /// # Returns
     ///
@@ -1009,8 +1012,8 @@ impl FnCheck<'_, '_> {
     ///
     /// * A direct bullet whose head names a function that the body forwards, which documents a call
     ///   in the wrong subsection.
-    /// * Unless the body has an unresolved mapper, a direct bullet that pairs with no error and
-    ///   isn't kept by [`Self::is_kept_direct`]: if its head is an error that the body maps a
+    /// * A direct bullet that pairs with no error and doesn't name the fn's own error type, as
+    ///   [`Self::names_own_error_type`] decides: if its head is an error that the body maps a
     ///   call's error into, the call's bullet documents it; otherwise, unless the body mentions it,
     ///   it is stale.
     /// * A call bullet that pairs with no callee and whose callee [`Self::is_stale_forward`] finds
@@ -1038,7 +1041,7 @@ impl FnCheck<'_, '_> {
                 findings.push(self.callee_head_finding(bullet));
                 continue;
             }
-            if self.facts.has_opaque_error || self.is_kept_direct(bullet) {
+            if self.names_own_error_type(bullet) {
                 continue;
             }
             if let Some(mapped_call) = self.mapped_call_of(obligations, coverage, bullet_index) {
@@ -1048,14 +1051,26 @@ impl FnCheck<'_, '_> {
             if self.is_mentioned(&bullet.head) {
                 continue;
             }
+            let advice = if self.facts.has_own_depth_opaque_site() {
+                format!(
+                    "remove the bullet, document the call that returns it under `{}`, or, if a \
+                     value that `{fn_name}` forwards carries it, move the bullet under `{}`",
+                    SubsectionKind::ForwardedFromCalls.title(),
+                    self.heading(SubsectionKind::ForwardedFromValues)
+                )
+            } else {
+                format!(
+                    "remove the bullet, or document the call that returns it under `{}`",
+                    SubsectionKind::ForwardedFromCalls.title()
+                )
+            };
             findings.push(Finding {
                 position: bullet.position,
                 message: format!(
                     "[`{}`] is documented under `{}`, but `{fn_name}` never returns it directly; \
-                     remove the bullet, or document the call that returns it under `{}`",
+                     {advice}",
                     bullet.head,
-                    SubsectionKind::ReturnedDirectly.title(),
-                    SubsectionKind::ForwardedFromCalls.title()
+                    SubsectionKind::ReturnedDirectly.title()
                 ),
             });
         }
@@ -1069,6 +1084,14 @@ impl FnCheck<'_, '_> {
             }
             let message = if self.names_closure(&bullet.callee) {
                 self.closure_bullet_message(bullet)
+            } else if self.facts.has_own_depth_opaque_site() {
+                format!(
+                    "\"{}'s errors\" names a function whose errors `{fn_name}` never forwards \
+                     from a call; remove the bullet, or, if a value that `{fn_name}` forwards \
+                     carries them, move the bullet under `{}`",
+                    bullet.reference(),
+                    self.heading(SubsectionKind::ForwardedFromValues)
+                )
             } else {
                 format!(
                     "\"{}'s errors\" names a function whose errors `{fn_name}` never forwards",
@@ -1250,29 +1273,19 @@ impl FnCheck<'_, '_> {
             .any(|mention| self.fn_item.scope.matches_mention(documented, mention))
     }
 
-    /// Decides whether a direct bullet that the body doesn't return is kept anyway.
-    ///
-    /// The bullet is kept in these cases:
-    ///
-    /// * Its head names the fn's own error type, which the signature guarantees.
-    /// * The body has an opaque source, and its head names an error type rather than a variant,
-    ///   since the opaque source may produce that type.
-    ///
     /// # Returns
     ///
-    /// Whether the bullet is kept.
-    fn is_kept_direct(&self, bullet: &DirectBullet) -> bool {
-        let names_own_error_type =
-            self.fn_item
-                .own_error_type
-                .as_ref()
-                .is_some_and(|own_error_type| {
-                    self.fn_item
-                        .scope
-                        .matches_exactly(&bullet.head, own_error_type)
-                });
-        let names_error_type = !bullet.head.qualifier().is_some_and(is_upper_camel_case);
-        names_own_error_type || (self.facts.has_opaque_source && names_error_type)
+    /// Whether the head of `bullet` names the fn's own error type, which the signature guarantees,
+    /// so the bullet is never stale.
+    fn names_own_error_type(&self, bullet: &DirectBullet) -> bool {
+        self.fn_item
+            .own_error_type
+            .as_ref()
+            .is_some_and(|own_error_type| {
+                self.fn_item
+                    .scope
+                    .matches_exactly(&bullet.head, own_error_type)
+            })
     }
 
     /// Decides whether a call bullet's callee that no obligation names is stale.
@@ -1282,14 +1295,10 @@ impl FnCheck<'_, '_> {
     /// * It matches a nested callee: a callee whose error leaves a closure or an async block of the
     ///   body, such as a `?` inside an async block that the body hands to a helper, or the callee
     ///   of a possibly recursive call of a trait impl method.
-    /// * The body mentions it and has an opaque source or error, since the mentioned call's error
-    ///   may leave the fn through it.
-    /// * The body has an opaque source and the file calls it anywhere, since the `Result` that the
-    ///   opaque source forwards may come from that call, such as a task spawned by another fn whose
-    ///   join handle the body awaits.
     /// * It names a callable parameter of the fn that the body mentions.
     ///
-    /// A callee that the body only mentions, such as a call whose `Option` it checks, is stale.
+    /// A callee that the body only mentions, such as a call whose `Option` it checks, is stale,
+    /// even beside an opaque site, whose errors are documented under `Forwarded from values`.
     ///
     /// # Returns
     ///
@@ -1309,11 +1318,7 @@ impl FnCheck<'_, '_> {
                 .callable_params
                 .iter()
                 .any(|param| param == documented.last());
-        if self.facts.has_opaque_source && self.file_index.is_called(documented.last()) {
-            return false;
-        }
-        let has_opaque_site = self.facts.has_opaque_source || self.facts.has_opaque_error;
-        !((has_opaque_site || is_callable_param) && self.is_mentioned(documented))
+        !(is_callable_param && self.is_mentioned(documented))
     }
 
     /// # Returns
@@ -1606,7 +1611,7 @@ impl FnCheck<'_, '_> {
     /// The heading of the subsection of `kind`, one level below the section's header, such as
     /// `## Returned directly`.
     fn heading(&self, kind: SubsectionKind) -> String {
-        subsection_heading(self.section.level, kind)
+        kind.heading(self.section.level)
     }
 }
 
@@ -1785,7 +1790,7 @@ fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Findi
     let level = section.level;
     let contract_forms = format!(
         "either only a `{}` subsection or exactly \"{IMPLEMENTATIONS_SENTENCE}\"",
-        subsection_heading(level, SubsectionKind::ReturnedDirectly)
+        SubsectionKind::ReturnedDirectly.heading(level)
     );
     let mut findings: Vec<Finding> = format_findings(fn_item, section).collect();
     match section.shape {
@@ -1828,8 +1833,8 @@ fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Findi
                         message: format!(
                             "a trait method declaration's contract has only a `{}` subsection; \
                              remove `{}`",
-                            subsection_heading(level, SubsectionKind::ReturnedDirectly),
-                            subsection_heading(level, subsection.kind)
+                            SubsectionKind::ReturnedDirectly.heading(level),
+                            subsection.kind.heading(level)
                         ),
                     });
                 }
@@ -1952,17 +1957,6 @@ fn split_documented(
 
 /// # Returns
 ///
-/// `words` joined with commas and a final "and", such as "`a`, `b` and `c`".
-fn join_words(words: &[String]) -> String {
-    match words {
-        [] => String::new(),
-        [word] => word.clone(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
-    }
-}
-
-/// # Returns
-///
 /// `paths` as intra-doc links joined with `separator`, such as ``[`A`] or [`B`]``.
 fn join_links(paths: &[SymbolPath], separator: &str) -> String {
     paths
@@ -2031,28 +2025,20 @@ fn direct_suggestion(head: &SymbolPath, requirement: &AsRequirement) -> String {
 
 /// # Returns
 ///
-/// The heading of the subsection of `kind` in an `Errors` section at `level`, such as
-/// `## Returned directly` for `# Errors`.
-fn subsection_heading(level: usize, kind: SubsectionKind) -> String {
-    format!("{} {}", "#".repeat(level + 1), kind.title())
-}
-
-/// # Returns
-///
 /// The message of a format finding of `kind`, in the `Errors` section at `level` of `fn_item`. A
 /// bullet that names no function but names a parameter of the fn in a bare code span is told to
 /// forward that parameter, as [`unnamed_call_message`] words it.
 fn format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level: usize) -> String {
-    let directs = subsection_heading(level, SubsectionKind::ReturnedDirectly);
-    let calls = subsection_heading(level, SubsectionKind::ForwardedFromCalls);
-    let values = subsection_heading(level, SubsectionKind::ForwardedFromValues);
+    let directs = SubsectionKind::ReturnedDirectly.heading(level);
+    let calls = SubsectionKind::ForwardedFromCalls.heading(level);
+    let values = SubsectionKind::ForwardedFromValues.heading(level);
     match kind {
         FormatFindingKind::UnknownSubsection {
             title,
             suggestion: Some(suggestion),
         } => format!(
             "`{title}` isn't an `# Errors` subsection; write the heading as `{}`",
-            subsection_heading(level, *suggestion)
+            suggestion.heading(level)
         ),
         FormatFindingKind::UnknownSubsection {
             title,
@@ -2065,19 +2051,19 @@ fn format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level: usize) 
             "write `{} {}` one level below the `Errors` header, as `{}`",
             "#".repeat(*found),
             kind.title(),
-            subsection_heading(level, *kind)
+            kind.heading(level)
         ),
         FormatFindingKind::SubsectionOrder { kind } => format!(
             "the subsections go in the order `{directs}`, `{calls}`, `{values}`; move `{}` up",
-            subsection_heading(level, *kind)
+            kind.heading(level)
         ),
         FormatFindingKind::DuplicateSubsection { kind } => format!(
             "the section has a second `{}` subsection; merge them",
-            subsection_heading(level, *kind)
+            kind.heading(level)
         ),
         FormatFindingKind::EmptySubsection { kind } => format!(
             "`{}` documents nothing; add its bullets or remove the subsection",
-            subsection_heading(level, *kind)
+            kind.heading(level)
         ),
         FormatFindingKind::BulletOutsideSubsection => format!(
             "this bullet is outside the subsections and documents nothing; move it to `{directs}` \
@@ -2870,6 +2856,9 @@ mod tests {
             [
                 "11:1: `context` wraps errors from `load` in an [`anyhow::Error`], but its bullet \
                  says \", as [`Error`]\"; write \"* [`load`]'s errors, as [`anyhow::Error`].\"",
+                "22:1: [`Error::A`] is documented under `Returned directly`, but `helper` never \
+                 returns it directly; remove the bullet, or document the call that returns it \
+                 under `Forwarded from calls`",
                 "24:5: `helper` returns the [`db::Error`] that `db_error` builds, but `Returned \
                  directly` has no bullet for it; add a bullet for the variant `db_error` builds, \
                  or \"* [`db::Error`] if ...\"",
@@ -3773,7 +3762,7 @@ mod tests {
     }
 
     #[test]
-    fn own_type_and_opaque_source_type_bullets_are_never_stale() {
+    fn only_bullets_of_the_own_error_type_are_never_stale() {
         assert_eq!(
             checked(&subject(
                 &["[`Error`] if the DB is corrupted."],
@@ -3788,7 +3777,12 @@ mod tests {
                 &[],
                 "    handle.await?;\n    Ok(())"
             )),
-            Vec::<String>::new()
+            [
+                "7:1: [`tokio::task::JoinError`] is documented under `Returned directly`, but \
+                 `subject` never returns it directly; remove the bullet, document the call that \
+                 returns it under `Forwarded from calls`, or, if a value that `subject` forwards \
+                 carries it, move the bullet under `## Forwarded from values`"
+            ]
         );
     }
 
@@ -3832,7 +3826,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_sources_keep_only_calls_the_body_mentions_or_the_file_calls() {
+    fn opaque_sites_keep_no_call_bullets() {
         let calls = [
             "[`mentioned`]'s errors.",
             "[`Client::spawned_elsewhere`]'s errors.",
@@ -3848,11 +3842,19 @@ mod tests {
                 "    self.handle = spawn(mentioned());\n    self.handle.await??;\n    Ok(())"
             )
         );
+        let stale = |line: usize, callee: &str| {
+            format!(
+                "{line}:1: \"[`{callee}`]'s errors\" names a function whose errors `subject` \
+                 never forwards from a call; remove the bullet, or, if a value that `subject` \
+                 forwards carries them, move the bullet under `## Forwarded from values`"
+            )
+        };
         assert_eq!(
             checked(&opaque),
             [
-                "9:1: \"[`never_called`]'s errors\" names a function whose errors `subject` never \
-                 forwards"
+                stale(7, "mentioned"),
+                stale(8, "Client::spawned_elsewhere"),
+                stale(9, "never_called"),
             ]
         );
 
@@ -3868,7 +3870,10 @@ mod tests {
                 "    let (commit, cancel) = race();\n    assert_eq!(commit?, 1);\n    Ok(())"
             )
         );
-        assert_eq!(checked(&tuple_binding), Vec::<String>::new());
+        assert_eq!(
+            checked(&tuple_binding),
+            [stale(7, "race"), stale(8, "Client::spawned_elsewhere")]
+        );
 
         let attributed = format!(
             "{}{other_fn}",
@@ -3888,17 +3893,82 @@ mod tests {
     }
 
     #[test]
-    fn opaque_sources_keep_direct_variant_bullets_checked() {
+    fn opaque_errors_no_longer_disable_the_stale_direct_check() {
+        for body in [
+            "    handle.await?;\n    Ok(())",
+            "    x.map_err(to_status)?;\n    Ok(())",
+            "    Err(e.into())",
+            "    spawn(f).await?;\n    Ok(())",
+            "    Err(self.err.clone())",
+        ] {
+            assert_eq!(
+                checked(&subject(&["[`Error::A`] if a."], &[], body)),
+                [
+                    "7:1: [`Error::A`] is documented under `Returned directly`, but `subject` \
+                     never returns it directly; remove the bullet, document the call that returns \
+                     it under `Forwarded from calls`, or, if a value that `subject` forwards \
+                     carries it, move the bullet under `## Forwarded from values`"
+                ],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_mappers_still_need_their_call_bullet() {
+        let body = "    send().map_err(to_status)?;\n    Ok(())";
+        let stale_direct = "7:1: [`Error::A`] is documented under `Returned directly`, but \
+                            `subject` never returns it directly; remove the bullet, or document \
+                            the call that returns it under `Forwarded from calls`";
+        assert_eq!(
+            checked(&subject(&["[`Error::A`] if a."], &[], body)),
+            [
+                stale_direct.to_owned(),
+                "9:30: `subject` maps errors from `send` with `to_status`, which `errors-doc` \
+                 can't resolve, but `Forwarded from calls` has no bullet for it; add \"* \
+                 [`send`]'s errors, as [..].\", naming what the errors become in place of `[..]`"
+                    .to_owned(),
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`send`]'s errors, as [`Status`]."], body)),
+            Vec::<String>::new()
+        );
         assert_eq!(
             checked(&subject(
-                &["[`Error::Conflict`] if the key exists."],
-                &[],
-                "    handle.await?;\n    Ok(())"
+                &["[`Error::A`] if a."],
+                &["[`send`]'s errors, as [`Status`]."],
+                body
+            )),
+            [stale_direct]
+        );
+    }
+
+    #[test]
+    fn forwarded_from_values_documents_nothing_for_the_reverse_checks() {
+        let body = "    let (indexed, uploaded) = tokio::join!(indexer, uploader);\n    \
+                    indexed??;\n    uploaded??;\n    Ok(())";
+        let under_values = subject(&[], &[], body).replace(
+            "fn subject",
+            "///\n/// ## Forwarded from values\n///\n/// * The indexer's errors, as \
+             [`tokio::task::JoinError`].\n/// * The uploader's errors, from [`upload`].\nfn \
+             subject",
+        );
+        assert_eq!(checked(&under_values), Vec::<String>::new());
+        assert_eq!(
+            checked(&subject(
+                &["[`tokio::task::JoinError`] if a task panics."],
+                &["[`upload`]'s errors."],
+                body
             )),
             [
-                "7:1: [`Error::Conflict`] is documented under `Returned directly`, but `subject` \
-                 never returns it directly; remove the bullet, or document the call that returns \
-                 it under `Forwarded from calls`"
+                "7:1: [`tokio::task::JoinError`] is documented under `Returned directly`, but \
+                 `subject` never returns it directly; remove the bullet, document the call that \
+                 returns it under `Forwarded from calls`, or, if a value that `subject` forwards \
+                 carries it, move the bullet under `## Forwarded from values`",
+                "11:1: \"[`upload`]'s errors\" names a function whose errors `subject` never \
+                 forwards from a call; remove the bullet, or, if a value that `subject` forwards \
+                 carries them, move the bullet under `## Forwarded from values`",
             ]
         );
     }
@@ -4121,26 +4191,27 @@ mod tests {
         let opaque_only =
             "/// Forwards.\n///\n/// # Errors\n///\n/// Forwards errors that are received as \
              values.\nfn subject(r: Result<(), E>) -> Result<(), E> {\n    r?;\n    Ok(())\n}\n";
-        assert_eq!(
-            all_findings(opaque_only),
-            [
-                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
-                 the errors of the values it forwards under `## Forwarded from values`"
-            ]
+        let values_finding = "5:1: `subject` can fail, but its `# Errors` section has no \
+                              subsection; document the errors of the values it forwards under `## \
+                              Forwarded from values`";
+        assert_eq!(all_findings(opaque_only), [values_finding]);
+        let awaited_block =
+            opaque_only.replace("    r?;\n    Ok(())", "    async { r?; Ok(()) }.await");
+        assert_eq!(all_findings(&awaited_block), [values_finding]);
+        let ok_callable = opaque_only.replace(
+            "fn subject(r: Result<(), E>) -> Result<(), E> {\n    r?;\n    Ok(())",
+            "fn subject(o: Option<u32>) -> Result<u32, E> {\n    o.map_or_else(|| Ok(0), Ok)",
         );
+        assert_eq!(all_findings(&ok_callable), Vec::<String>::new());
         let returned_deref = "/// Returns.\n///\n/// # Errors\n///\n/// Returns what it \
                               holds.\nfn subject(s: S) -> Result<(), E> {\n    *s.boxed\n}\n";
-        assert_eq!(
-            all_findings(returned_deref),
-            [
-                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
-                 the errors of the values it forwards under `## Forwarded from values`"
-            ]
+        assert_eq!(all_findings(returned_deref), [values_finding]);
+        let nested_only = opaque_only.replace(
+            "fn subject(r: Result<(), E>) -> Result<(), E> {\n    r?;\n    Ok(())",
+            "fn subject(c: Cursor) -> Result<impl Iterator<Item = Result<u32, E>>, E> {\n    \
+             Ok(c.map(|r| {\n        r?;\n        Ok(1)\n    }))",
         );
-        let nested_only = "/// Maps.\n///\n/// # Errors\n///\n/// This method does not currently \
-                           return an error.\nfn subject(xs: X) -> Result<(), E> {\n    \
-                           xs.for_each(|x| { let _ = x?; Ok(()) });\n    Ok(())\n}\n";
-        assert_eq!(all_findings(nested_only), Vec::<String>::new());
+        assert_eq!(all_findings(&nested_only), Vec::<String>::new());
         let literal = "/// Does things.\n///\n/// # Errors\n///\n/// Fails with a unit error if \
                        `a` is set.\nfn subject() -> Result<(), ()> {\n    if a {\n        return \
                        Err(());\n    }\n    Ok(())\n}\n";
@@ -4615,6 +4686,9 @@ mod tests {
                 &["[`Status::Internal`] if the channel is closed."]
             )),
             [
+                "10:1: [`Status::Internal`] is documented under `Returned directly`, but \
+                 `subject` never returns it directly; remove the bullet, or document the call \
+                 that returns it under `Forwarded from calls`",
                 "13:16: `subject` returns the [`Error`] that `transport_error` builds, but \
                  `Returned directly` has no bullet for it; add a bullet for the variant \
                  `transport_error` builds, or \"* [`Error`] if ...\""
@@ -4890,14 +4964,35 @@ mod tests {
     }
 
     #[test]
-    fn opaque_sites_keep_type_heads_and_bullets_beside_unresolved_mappers() {
+    fn opaque_sites_and_unresolved_mappers_keep_no_bullets() {
+        let stale_direct = |head: &str, has_site: bool| {
+            let advice = if has_site {
+                "remove the bullet, document the call that returns it under `Forwarded from \
+                 calls`, or, if a value that `subject` forwards carries it, move the bullet under \
+                 `## Forwarded from values`"
+            } else {
+                "remove the bullet, or document the call that returns it under `Forwarded from \
+                 calls`"
+            };
+            format!(
+                "7:1: [`{head}`] is documented under `Returned directly`, but `subject` never \
+                 returns it directly; {advice}"
+            )
+        };
+        let stale_call = |line: usize, callee: &str| {
+            format!(
+                "{line}:1: \"[`{callee}`]'s errors\" names a function whose errors `subject` \
+                 never forwards from a call; remove the bullet, or, if a value that `subject` \
+                 forwards carries them, move the bullet under `## Forwarded from values`"
+            )
+        };
         assert_eq!(
             checked(&subject(
                 &["[`tokio::task::JoinError`] if the task panics."],
                 &[],
                 "    handle.await?;\n    Ok(())"
             )),
-            Vec::<String>::new()
+            [stale_direct("tokio::task::JoinError", true)]
         );
         assert_eq!(
             checked(&subject(
@@ -4905,7 +5000,7 @@ mod tests {
                 &["[`send`]'s errors, as [`Status`]."],
                 "    send().map_err(to_status)?;\n    Ok(())"
             )),
-            Vec::<String>::new()
+            [stale_direct("Error::A", false)]
         );
         assert_eq!(
             checked(&subject(
@@ -4913,7 +5008,7 @@ mod tests {
                 &["[`foo`]'s errors."],
                 "    let r = Wrapper { inner: foo() };\n    r.inner?;\n    Ok(())"
             )),
-            Vec::<String>::new()
+            [stale_call(7, "foo")]
         );
         assert_eq!(
             checked(&subject(
@@ -4922,7 +5017,7 @@ mod tests {
                 "    match load() {\n        Err(e) => Err(e.in_archive(1)),\n        Ok(v) => \
                  Ok(v),\n    }"
             )),
-            Vec::<String>::new()
+            [stale_direct("Error::A", false)]
         );
         assert_eq!(
             checked(&subject(
@@ -4942,7 +5037,7 @@ mod tests {
                 &[],
                 "    Err(self.err.clone())"
             )),
-            Vec::<String>::new()
+            [stale_direct("Error::A", true)]
         );
         let cloned_field_into = format!(
             "{}fn other() {{\n    helper();\n}}\n",
@@ -4952,11 +5047,11 @@ mod tests {
                 "    Err(self.err.clone().into())"
             )
         );
-        assert_eq!(checked(&cloned_field_into), Vec::<String>::new());
+        assert_eq!(checked(&cloned_field_into), [stale_call(7, "helper")]);
     }
 
     #[test]
-    fn opaque_sites_in_awaited_async_blocks_relax_nothing() {
+    fn stale_bullets_beside_sites_of_awaited_async_blocks_may_move_to_forwarded_from_values() {
         let tail_awaited = format!(
             "{}fn other() {{\n    helper();\n}}\n",
             subject(
@@ -4969,7 +5064,8 @@ mod tests {
             checked(&tail_awaited),
             [
                 "7:1: \"[`helper`]'s errors\" names a function whose errors `subject` never \
-                 forwards"
+                 forwards from a call; remove the bullet, or, if a value that `subject` forwards \
+                 carries them, move the bullet under `## Forwarded from values`"
             ]
         );
         assert_eq!(
@@ -4981,8 +5077,9 @@ mod tests {
             )),
             [
                 "7:1: [`Error::A`] is documented under `Returned directly`, but `subject` never \
-                 returns it directly; remove the bullet, or document the call that returns it \
-                 under `Forwarded from calls`"
+                 returns it directly; remove the bullet, document the call that returns it under \
+                 `Forwarded from calls`, or, if a value that `subject` forwards carries it, move \
+                 the bullet under `## Forwarded from values`"
             ]
         );
     }
