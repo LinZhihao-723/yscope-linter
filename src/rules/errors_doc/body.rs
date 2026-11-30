@@ -309,6 +309,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         literal_error_nesting: 0,
         closure_bindings: HashMap::new(),
         error_bindings: HashMap::new(),
+        helper_error_bindings: HashMap::new(),
         call_bindings: HashMap::new(),
         spawned_bindings: HashMap::new(),
         sink_bindings: HashSet::new(),
@@ -452,8 +453,8 @@ struct Callee {
     recursion: Recursion,
 
     /// The positions of the closures and async blocks passed to the call that are part of the fn
-    /// when the call's error leaves it, as [`BodyScanner::unwrap_passed_scopes`] describes, such
-    /// as the closure of `retry(|| ..)`.
+    /// when the call's error leaves it, such as the closure of `retry(|| ..)`, as
+    /// [`BodyScanner::unwrap_scope`] describes.
     passed_scopes: Vec<Position>,
 }
 
@@ -489,6 +490,15 @@ struct ClosureBinding {
     value_errors: Option<Vec<Spellings>>,
 }
 
+/// An error that a helper the scan doesn't resolve builds, bound with `let name = <helper call>;`.
+#[derive(Debug, Clone)]
+struct HelperErrorBinding {
+    helper: Spellings,
+
+    /// The helper's error type, as [`BodyScanner::helper_error_type`] finds it.
+    error_type: Option<SymbolPath>,
+}
+
 /// A name that a pattern binds, with the origin of its value for messages.
 struct BoundName {
     name: String,
@@ -499,6 +509,7 @@ struct BoundName {
 struct NameBindings {
     closure: Option<ClosureBinding>,
     error: Option<ErrorSet>,
+    helper_error: Option<HelperErrorBinding>,
     call: Option<CallBinding>,
     spawned: Option<SpawnedTask>,
     is_sink: bool,
@@ -634,8 +645,8 @@ impl Site {
 struct ErrBinding {
     call_binding: CallBinding,
 
-    /// Whether the pattern is an `Err(binding)` arm of a `match` or an `if let` on the call,
-    /// rather than a `let`-`else`, a binding of a `match`'s value or a closure parameter.
+    /// Whether the pattern is an `Err(binding)` arm of a `match` or an `if let` on the call, not a
+    /// `let`-`else`, a binding of a `match`'s value or a closure parameter.
     is_arm: bool,
 }
 
@@ -718,8 +729,8 @@ enum ScopeRef<'ast> {
     Async { expr_async: &'ast syn::ExprAsync },
 }
 
-/// Indexes the closures and async blocks of a fn's body by position, outside nested items and
-/// macro bodies, for [`BodyScanner::scope_index`].
+/// Indexes the closures and async blocks of a fn's body by position, outside nested items and macro
+/// bodies, for [`BodyScanner::scope_index`].
 ///
 /// # Type Parameters
 ///
@@ -731,8 +742,8 @@ struct ScopeIndexer<'ast> {
 impl<'ast> ScopeIndexer<'ast> {
     /// # Returns
     ///
-    /// The closures and async blocks of `block`, by the position of a closure's first `|` and of
-    /// an async block's `async`.
+    /// The closures and async blocks of `block`, by the position of each closure's first `|` and of
+    /// each async block's `async`.
     fn index(block: &'ast syn::Block) -> HashMap<Position, ScopeRef<'ast>> {
         let mut scope_indexer = Self {
             scopes: HashMap::new(),
@@ -810,13 +821,16 @@ struct BodyScanner<'context, 'ast> {
     /// The errors bound with `let name = <error constructor>;`, by name.
     error_bindings: HashMap<String, ErrorSet>,
 
+    /// The errors that unresolved helpers build, bound with `let name = <helper call>;`, by name,
+    /// such as `error` in `let error = self.error_here(..);`.
+    helper_error_bindings: HashMap<String, HelperErrorBinding>,
+
     /// The calls bound with `let name = <call>;`, by name.
     call_bindings: HashMap<String, CallBinding>,
 
-    /// The tasks bound with `let name = spawn(..);`, by name. Awaiting or joining a traced one in
-    /// a return position fails with a join error of a fixed head, and its own error is what it
-    /// runs. `?` converts the join errors of the others into some unknown variant of the fn's
-    /// error type.
+    /// The tasks bound with `let name = spawn(..);`, by name. A traced task awaited or joined in a
+    /// return position fails with a join error of a fixed head, and with what it runs. `?` turns
+    /// the join errors of the others into some unknown variant of the fn's error type.
     spawned_bindings: HashMap<String, SpawnedTask>,
 
     /// The names among [`Self::call_bindings`] bound with `let name = <sink call>;`, such as a
@@ -881,8 +895,8 @@ struct BodyScanner<'context, 'ast> {
     unwrapping: HashSet<Position>,
 
     /// The site where the value of the closure passed to a call being unwrapped leaves the fn, if
-    /// any. A value there that isn't error-shaped, such as a variable, is no opaque site, since
-    /// the closure may return a plain value.
+    /// any. A value there that isn't error-shaped, such as a variable, is no opaque site: the
+    /// closure may return a plain value.
     unwrapped_value_site: Option<Site>,
 
     /// The opaque sites, by position. A position visited at several depths, such as one in an
@@ -952,7 +966,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             BoundAdaptor::MapErr { mapper } => mapper,
         };
         match (mapper, kind) {
-            (Mapper::Identity | Mapper::PassThrough { .. }, kind) => kind,
             (
                 Mapper::Conversion { target },
                 ObligationKind::Forward {
@@ -1082,9 +1095,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Records `kind`, the obligation at `position` of a call whose error leaves the fn at `site`,
-    /// and unwraps the closures and async blocks at `passed_scopes` that the call is passed, with
-    /// the adaptor that maps the call's error as `kind` tells, as
-    /// [`Self::unwrap_passed_scopes`] describes.
+    /// and unwraps the closures and async blocks at `passed_scopes` that the call is passed, as
+    /// [`Self::unwrap_scope`] describes, with the adaptor that maps the call's error as `kind`
+    /// tells.
     fn record_call(
         &mut self,
         kind: ObligationKind,
@@ -1170,18 +1183,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
             ScopeRef::Closure { closure } => {
                 let bound_names = closure_bound_names(closure, None);
                 self.with_bound_names(bound_names, |body_scanner| {
-                    match passed_async_block(&closure.body) {
-                        Some(expr_async) => {
-                            body_scanner.visit_block(&expr_async.block);
-                            if !is_macro_value {
-                                body_scanner.classify_block_value(&expr_async.block, site);
-                            }
+                    if let Some(expr_async) = passed_async_block(&closure.body) {
+                        body_scanner.visit_block(&expr_async.block);
+                        if !is_macro_value {
+                            body_scanner.classify_block_value(&expr_async.block, site);
                         }
-                        None => {
-                            body_scanner.visit_expr(&closure.body);
-                            if !is_macro_value {
-                                body_scanner.classify_fallible(&closure.body, site);
-                            }
+                    } else {
+                        body_scanner.visit_expr(&closure.body);
+                        if !is_macro_value {
+                            body_scanner.classify_fallible(&closure.body, site);
                         }
                     }
                 });
@@ -1593,8 +1603,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Classifies an expression whose value leaves the fn at `site`. Every source that can't be
     /// named is an opaque site, which [`Self::record_opaque`] records:
     ///
-    /// * An async block awaited directly, such as `async { .. }.await`, runs in place, as
-    ///   [`Self::classify_in_place_async`] describes.
+    /// * An async block awaited directly, such as `async { .. }.await`, or run by `block_on(..)`,
+    ///   such as `rt.block_on(async { .. })`, runs in place, as [`Self::classify_in_place_async`]
+    ///   describes.
     /// * A variable bound to an in-place scope, such as `let x = async { .. }.await;`, under the
     ///   adaptors that [`peel_forwarding_adaptors`] peels, records nothing, since the scope's
     ///   errors are recorded where it runs.
@@ -1634,7 +1645,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
         {
             return;
         }
-        if let Some(expr_async) = awaited_async_block(expr) {
+        if let Some(expr_async) = awaited_async_block(expr).or_else(|| blocked_on_async_block(expr))
+        {
             self.classify_in_place_async(expr_async, site);
             return;
         }
@@ -1794,7 +1806,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Finds the result of a traced task in `expr`, after peeling error adaptors: the value of a
-    /// traced join under `?`, `.expect(..)` or `.unwrap()`, as [`Self::traced_join`] finds it,
+    /// traced join, as [`Self::traced_join`] finds it, under `?`, `.expect(..)` or `.unwrap()`,
     /// such as `handle.await?` in `handle.await??`.
     ///
     /// # Returns
@@ -3306,7 +3318,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     .error_bindings
                     .get(path.last())
                     .cloned()
-                    .unwrap_or_else(ErrorSet::value),
+                    .unwrap_or_else(|| {
+                        if self.helper_error_bindings.contains_key(path.last()) {
+                            ErrorSet::unknown()
+                        } else {
+                            ErrorSet::value()
+                        }
+                    }),
                 _ => ErrorSet::value(),
             },
             syn::Expr::Call(call) => match peel_parens(&call.func) {
@@ -3536,9 +3554,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Qualifies `path` as a pass-through helper, which hands back the error it is given or builds
     /// one: [`Self::qualified_helper`] finds it, [`pass_through::error_param`] finds its error
-    /// parameter, and each of its tail and `return` values is either the error parameter
-    /// unchanged, as [`PassThrough::passed_param`] decides, or an error it builds, and at least one
-    /// is the parameter.
+    /// parameter, and each of its tail and `return` values is the error parameter unchanged, as
+    /// [`PassThrough::passed_param`] decides, or an error it builds, with at least one of the
+    /// former.
     ///
     /// # Returns
     ///
@@ -3867,7 +3885,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Records the error that the helper call `built` builds as a `HelperError` at `position`, of
     /// the type that [`Self::helper_error_type`] finds with `converts`, if `error_set`, the errors
-    /// of `built`, are all unknown and [`Self::helper_callee`] finds its helper.
+    /// of `built`, are all unknown and [`Self::helper_callee`] finds its helper. A variable that
+    /// [`Self::helper_error_bindings`] binds to such a call records the call's `HelperError`.
     ///
     /// # Returns
     ///
@@ -3882,17 +3901,27 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if !error_set.errors.is_empty() || !error_set.has_unknown {
             return false;
         }
-        let Some(helper) = self.helper_callee(built) else {
-            return false;
+        let bound = match peel_clones(built) {
+            syn::Expr::Path(expr_path) => expr_path
+                .path
+                .get_ident()
+                .and_then(|ident| self.helper_error_bindings.get(&ident.to_string())),
+            _ => None,
         };
-        let error_type = self.helper_error_type(built, converts);
-        self.record(
-            ObligationKind::HelperError {
-                helper: helper.spellings,
-                error_type,
-            },
-            position,
-        );
+        let (helper, error_type) = if let Some(bound) = bound {
+            let error_type = if converts && !self.fn_item.is_anyhow {
+                self.fn_item.own_error_type.clone()
+            } else {
+                bound.error_type.clone()
+            };
+            (bound.helper.clone(), error_type)
+        } else {
+            let Some(helper) = self.helper_callee(built) else {
+                return false;
+            };
+            (helper.spellings, self.helper_error_type(built, converts))
+        };
+        self.record(ObligationKind::HelperError { helper, error_type }, position);
         true
     }
 
@@ -4215,6 +4244,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         NameBindings {
             closure: self.closure_bindings.remove(name),
             error: self.error_bindings.remove(name),
+            helper_error: self.helper_error_bindings.remove(name),
             call: self.call_bindings.remove(name),
             spawned: self.spawned_bindings.remove(name),
             is_sink: self.sink_bindings.remove(name),
@@ -4229,6 +4259,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
     fn restore_bindings(&mut self, name: String, bindings: NameBindings) {
         restore_binding(&mut self.closure_bindings, &name, bindings.closure);
         restore_binding(&mut self.error_bindings, &name, bindings.error);
+        restore_binding(
+            &mut self.helper_error_bindings,
+            &name,
+            bindings.helper_error,
+        );
         restore_binding(&mut self.call_bindings, &name, bindings.call);
         restore_binding(&mut self.builder_bindings, &name, bindings.builder);
         restore_binding(&mut self.value_origins, &name, bindings.value_origin);
@@ -4253,8 +4288,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// # Returns
     ///
     /// The callee of `expr`, after peeling conversions, if it calls a helper that builds errors: a
-    /// fn path that isn't an error constructor, a method of `self`, or a method that
-    /// [`Self::is_error_building_method_call`] accepts.
+    /// fn path that isn't an error constructor, a `let` closure binding, which is spelled by its
+    /// name, a method of `self`, or a method that [`Self::is_error_building_method_call`] accepts.
     fn helper_callee(&self, expr: &syn::Expr) -> Option<Callee> {
         let built = peel_conversions(expr);
         if is_error_constructor(built) {
@@ -4262,6 +4297,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         match built {
             syn::Expr::Call(call) => match peel_parens(&call.func) {
+                syn::Expr::Path(expr_path)
+                    if let Some(ident) = expr_path.path.get_ident()
+                        && self.closure_bindings.contains_key(&ident.to_string()) =>
+                {
+                    Some(Callee {
+                        spellings: Spellings::new(SymbolPath::single(&ident.to_string())),
+                        position: span::start_position(ident.span()),
+                        recursion: Recursion::No,
+                        passed_scopes: Vec::new(),
+                    })
+                }
                 syn::Expr::Path(expr_path) => self.path_callee(&expr_path.path),
                 _ => None,
             },
@@ -4544,15 +4590,58 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
-    /// Records the binding of `local` to a closure, a query builder, an error that a constructor or
-    /// a resolved helper builds, or a call, as [`Self::record_call_binding`] describes, and the
-    /// origin of every name its pattern binds. The `Err(binding)` of a `let`-`else` on a call binds
-    /// the call's error. If `is_in_place` is set, the initializer is an in-place scope that ran at
-    /// its site, so the name is bound in [`Self::in_place_bindings`]. A call of a constructor fn
-    /// such as `T::new(..)` is bound as both an error and a call, since the scan can't tell whether
-    /// it returns an error or a `Result`. A type annotation, as in `let r: Result<..> = load();`,
-    /// changes the binding only as [`Self::record_call_binding`] describes. A new binding of a name
-    /// replaces any earlier one.
+    /// Records the binding of `name` to `closure` with `let name = closure;`.
+    fn record_closure_binding(&mut self, name: String, closure: &syn::ExprClosure) {
+        let value_error_set = self.value_errors(closure_result(closure));
+        let closure_binding = ClosureBinding {
+            position: closure_position(closure),
+            error_set: self.classify_error(&closure.body, HelperMode::Off),
+            tail_callee: self.callee_of(closure_result(closure)),
+            value_errors: (!value_error_set.has_value)
+                .then(|| value_error_set.into_resolved_errors())
+                .flatten(),
+        };
+        self.facts.closure_names.insert(name.clone());
+        self.closure_bindings.insert(name, closure_binding);
+    }
+
+    /// Records the binding of `name` to the error that the call `init` of `helper` may build, with
+    /// `let name = init;`: the errors of an error-building helper, as [`Self::builder_helper`]
+    /// qualifies it, or else the helper's error, as [`Self::helper_error_bindings`] holds it.
+    ///
+    /// # Returns
+    ///
+    /// Whether the helper is an error-building helper. Any other helper may return a `Result`
+    /// instead, so the caller binds `name` to the call too.
+    fn record_helper_binding(&mut self, name: String, init: &syn::Expr, helper: Callee) -> bool {
+        if let Some(errors) = self
+            .classify_error(init, HelperMode::Builder)
+            .into_resolved_errors()
+        {
+            let error_set = ErrorSet {
+                errors,
+                ..ErrorSet::default()
+            };
+            self.error_bindings.insert(name, error_set);
+            return true;
+        }
+        let helper_error = HelperErrorBinding {
+            helper: helper.spellings,
+            error_type: self.helper_error_type(init, false),
+        };
+        self.helper_error_bindings.insert(name, helper_error);
+        false
+    }
+
+    /// Records the binding of `local` to a closure, a spawned task, a query builder, an error that
+    /// a constructor or a helper builds, or a call, as [`Self::record_call_binding`] describes, and
+    /// the origin of every name its pattern binds. The `Err(binding)` of a `let`-`else` on a call
+    /// binds the call's error. If `is_in_place` is set, the initializer is an in-place scope that
+    /// ran at its site, so the name is bound in [`Self::in_place_bindings`]. A call of a
+    /// constructor fn such as `T::new(..)` is bound as both an error and a call, since the scan
+    /// can't tell whether it returns an error or a `Result`. A type annotation, as in
+    /// `let r: Result<..> = load();`, changes the binding only as [`Self::record_call_binding`]
+    /// describes. A new binding of a name replaces any earlier one.
     ///
     /// # Returns
     ///
@@ -4577,17 +4666,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 };
                 self.spawned_bindings.insert(name, spawned_task);
             } else if let syn::Expr::Closure(closure) = init {
-                let value_error_set = self.value_errors(closure_result(closure));
-                let closure_binding = ClosureBinding {
-                    position: closure_position(closure),
-                    error_set: self.classify_error(&closure.body, HelperMode::Off),
-                    tail_callee: self.callee_of(closure_result(closure)),
-                    value_errors: (!value_error_set.has_value)
-                        .then(|| value_error_set.into_resolved_errors())
-                        .flatten(),
-                };
-                self.facts.closure_names.insert(name.clone());
-                self.closure_bindings.insert(name, closure_binding);
+                self.record_closure_binding(name, closure);
             } else if let Some(builder_type) = self.builder_type(init) {
                 self.builder_bindings.insert(name, builder_type);
             } else if is_error_constructor(init)
@@ -4608,16 +4687,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     };
                     self.call_bindings.insert(name, call_binding);
                 }
-            } else if self.helper_callee(init).is_some()
-                && let Some(errors) = self
-                    .classify_error(init, HelperMode::Builder)
-                    .into_resolved_errors()
-            {
-                let error_set = ErrorSet {
-                    errors,
-                    ..ErrorSet::default()
-                };
-                self.error_bindings.insert(name, error_set);
+            } else if let Some(helper) = self.helper_callee(init) {
+                if !self.record_helper_binding(name.clone(), init, helper)
+                    && local_init.diverge.is_none()
+                {
+                    self.record_call_binding(name, init, is_typed);
+                }
             } else if local_init.diverge.is_none() {
                 self.record_call_binding(name, init, is_typed);
             }
@@ -5885,6 +5960,25 @@ fn awaited_async_block(expr: &syn::Expr) -> Option<&syn::ExprAsync> {
         syn::Expr::Async(expr_async) => Some(expr_async),
         _ => None,
     }
+}
+
+/// # Returns
+///
+/// The async block that `expr` runs with `block_on(..)` or `.block_on(..)`, such as
+/// `rt.block_on(async { .. })`, after peeling parentheses, or [`None`] if it runs none.
+fn blocked_on_async_block(expr: &syn::Expr) -> Option<&syn::ExprAsync> {
+    let future = match peel_parens(expr) {
+        syn::Expr::Call(call) if call_path_last(call).is_some_and(|last| last == "block_on") => {
+            call.args.last()?
+        }
+        syn::Expr::MethodCall(method_call)
+            if method_call.method == "block_on" && method_call.args.len() == 1 =>
+        {
+            method_call.args.first()?
+        }
+        _ => return None,
+    };
+    passed_async_block(future)
 }
 
 /// # Returns
@@ -7319,7 +7413,12 @@ mod tests {
                 "`{helper}` called as `{call}`"
             );
         }
+    }
 
+    #[test]
+    fn helpers_at_other_locations_or_call_sites_are_mappers() {
+        let invalid_or_e = "fn classify(e: Error) -> Error {\n    if bad() {\n        return \
+                            Error::Invalid;\n    }\n    e\n}";
         let self_method = concat!(
             "impl S {\n",
             "    fn classify(&self, error: Error) -> Error {\n",
@@ -7348,8 +7447,7 @@ mod tests {
         let module_qualified = subject("insert(row).map_err(other::classify)");
         assert_eq!(obligations_of(&module_qualified), ["either-unknown insert"]);
         let let_else = format!(
-            "{}\n{}",
-            invalid_or("fn classify(e: Error) -> Error", "e"),
+            "{invalid_or_e}\n{}",
             subject("let Err(e) = insert(row) else {\nreturn Ok(());\n};\nErr(classify(e))")
         );
         assert_eq!(obligations_of(&let_else), ["either insert Error::Invalid"]);

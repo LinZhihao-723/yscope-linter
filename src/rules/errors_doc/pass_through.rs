@@ -1,8 +1,7 @@
-//! The rules of pass-through and error-building helpers: the signature of a helper fn that may
-//! hand back the error it is given, or that builds an error, and the outcomes of a helper that pass
-//! on the error it is given, such as the `return error;` and `DbError::Sql(error)` of a classifier
-//! that destructures its `error` parameter with `let DbError::Sql(error) = error else { return
-//! error; };`.
+//! The rules of pass-through and error-building helpers: the signature of a helper fn that may hand
+//! back the error it is given, or that builds an error, and the outcomes of a helper that pass on
+//! the error it is given, such as the `return error;` and `DbError::Sql(error)` of a classifier
+//! that destructures its `error` parameter with a `let`-`else` statement.
 
 use quote::ToTokens;
 use syn::visit::Visit;

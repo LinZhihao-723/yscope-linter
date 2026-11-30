@@ -304,9 +304,10 @@ impl FnCheck<'_, '_> {
                 let bullets = error_bullets(0);
                 state.paired_directs.extend(&bullets);
                 if bullets.is_empty() {
-                    state
-                        .findings
-                        .push(self.missing_direct_finding(obligation, error, mapping));
+                    let finding = self
+                        .mapped_target_finding(error, mapping, coverage, state)
+                        .unwrap_or_else(|| self.missing_direct_finding(obligation, error, mapping));
+                    state.findings.push(finding);
                     return;
                 }
                 let documenting: Vec<usize> = bullets
@@ -789,6 +790,53 @@ impl FnCheck<'_, '_> {
                 SubsectionKind::ForwardedFromCalls.title()
             ),
         }
+    }
+
+    /// Finds a well-formed direct bullet that pairs with no error and whose head names an error
+    /// that `mapping` maps the `Direct` error `error` into, such as ``[`Error::TaskJoin`]`` for a
+    /// join error mapped with `.map_err(Error::TaskJoin)`: the bullet documents the error by its
+    /// target. The bullet is recorded as reported in `state`.
+    ///
+    /// # Returns
+    ///
+    /// The finding that tells the bullet to name the error, with the target in its `as` clause, or
+    /// [`None`] if there is no such bullet.
+    fn mapped_target_finding(
+        &self,
+        error: &Spellings,
+        mapping: &Mapping,
+        coverage: &Coverage,
+        state: &mut CheckState,
+    ) -> Option<Finding> {
+        let Mapping::Into { errors } = mapping else {
+            return None;
+        };
+        let bullet_index = (0..self.section.direct_bullets.len()).find(|bullet_index| {
+            let bullet = &self.section.direct_bullets[*bullet_index];
+            bullet.status != BulletStatus::Malformed
+                && !coverage.directs.paired_docs.contains(bullet_index)
+                && !state.reported_directs.contains(bullet_index)
+                && errors.iter().any(|target| {
+                    target
+                        .paths()
+                        .iter()
+                        .any(|path| self.paths_match(path, &bullet.head))
+                })
+        })?;
+        state.reported_directs.insert(bullet_index);
+        let bullet = &self.section.direct_bullets[bullet_index];
+        let requirement = self.direct_requirement(error, mapping, error.primary());
+        Some(Finding {
+            position: bullet.position,
+            message: format!(
+                "[`{}`] is what `{}` maps [`{}`] into; replace the bullet with \"{}\"{}",
+                bullet.head,
+                self.fn_item.name,
+                error.primary(),
+                direct_suggestion(error.primary(), &requirement),
+                placeholder_hint(&requirement)
+            ),
+        })
     }
 
     /// Reports a mismatch: the first paired bullet that documents no other obligation and has no
