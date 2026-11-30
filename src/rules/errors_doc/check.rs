@@ -179,6 +179,10 @@ impl FnCheck<'_, '_> {
     /// whose `as` clause doesn't fit is reported at the bullet, unless it documents another
     /// obligation, which leaves this one missing.
     ///
+    /// A call of a `let` binding of a fn path, such as `fetch(self, a)` after
+    /// `let fetch = Self::load;`, gets a finding at the binding's name in the call, which asks for
+    /// the fn path to be called directly.
+    ///
     /// A section without subsections in a fn whose body has an error source gets a finding, which
     /// names `Forwarded from values` when the body's only error sources are opaque sites at its own
     /// depth. A stale bullet in a fn with such a site is also told that it may move to
@@ -195,7 +199,7 @@ impl FnCheck<'_, '_> {
             self.check_obligation(obligation_index, obligation, &coverage, &mut state);
         }
 
-        let mut findings = Vec::new();
+        let mut findings = self.fn_path_binding_call_findings();
         for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
             if bullet.status == BulletStatus::Misplaced
                 && state.reported_directs.insert(bullet_index)
@@ -256,7 +260,10 @@ impl FnCheck<'_, '_> {
             SectionShape::NoSubsections { .. } | SectionShape::Empty
         ) && !self.facts.is_infallible()
         {
-            let subsections = if obligations.is_empty() && !self.facts.has_literal_error {
+            let subsections = if obligations.is_empty()
+                && !self.facts.has_literal_error
+                && self.facts.fn_path_binding_calls.is_empty()
+            {
                 format!(
                     "the errors of the values it forwards under `{}`",
                     self.heading(SubsectionKind::ForwardedFromValues)
@@ -283,6 +290,28 @@ impl FnCheck<'_, '_> {
             self.facts.has_own_depth_opaque_site(),
         ));
         findings
+    }
+
+    /// # Returns
+    ///
+    /// A finding at each call of a `let` binding of a fn path, which asks for the fn path to be
+    /// called directly.
+    fn fn_path_binding_call_findings(&self) -> Vec<Finding> {
+        self.facts
+            .fn_path_binding_calls
+            .iter()
+            .map(|fn_path_binding_call| Finding {
+                position: fn_path_binding_call.position,
+                message: format!(
+                    "`{}` calls `{}` through `{}`, a `let` binding that `errors-doc` doesn't \
+                     follow; call `{}` directly",
+                    self.fn_item.name,
+                    fn_path_binding_call.path,
+                    fn_path_binding_call.name,
+                    fn_path_binding_call.path
+                ),
+            })
+            .collect()
     }
 
     /// Checks one obligation against the bullets it is paired with, records the bullets that
@@ -4959,6 +4988,52 @@ mod tests {
                  under `Forwarded from calls`",
                 "25:13: `subject` returns [`Error::Sql`] directly, but `Returned directly` has no \
                  bullet for it; add \"* [`Error::Sql`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_of_let_bound_fn_paths_are_reported() {
+        let fetch_pair = |bullet: &str| {
+            format!(
+                "impl Store {{\n    /// Fetches two records.\n    ///\n    /// # Errors\n    \
+                 ///\n    /// ## Forwarded from calls\n    ///\n    /// * {bullet}\n    fn \
+                 fetch_pair(&self, a: u64, b: u64) -> Result<(Record, Record), Error> {{\n        \
+                 let fetch = Self::load;\n        Ok((fetch(self, a)?, fetch(self, b)?))\n    \
+                 }}\n}}\n"
+            )
+        };
+        let reported = |column: u32| {
+            format!(
+                "11:{column}: `fetch_pair` calls `Self::load` through `fetch`, a `let` binding \
+                 that `errors-doc` doesn't follow; call `Self::load` directly"
+            )
+        };
+        assert_eq!(
+            checked(&fetch_pair("[`Other::fetch`]'s errors.")),
+            [
+                "8:5: \"[`Other::fetch`]'s errors\" names a function whose errors `fetch_pair` \
+                 never forwards"
+                    .to_owned(),
+                reported(13),
+                reported(30),
+            ]
+        );
+        assert_eq!(
+            checked(&fetch_pair("[`Self::load`]'s errors.")),
+            [reported(13), reported(30)]
+        );
+        assert_eq!(
+            all_findings(
+                "/// Reads the file.\n///\n/// # Errors\n///\n/// The file can't be read.\nfn \
+                 subject(p: &Path) -> Result<Vec<u8>, Error> {\n    let read = fs::read;\n    \
+                 read(p)\n}\n"
+            ),
+            [
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 its errors under `## Returned directly` and `## Forwarded from calls`",
+                "8:5: `subject` calls `fs::read` through `read`, a `let` binding that \
+                 `errors-doc` doesn't follow; call `fs::read` directly",
             ]
         );
     }

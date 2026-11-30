@@ -47,21 +47,30 @@ pub struct BodyFacts {
     pub mentions: HashSet<SymbolPath>,
 
     /// The callees whose errors leave a closure or an async block of the body, which would be
-    /// obligations if they left the fn, and the callees of possibly recursive calls, which a trait
-    /// impl method may forward.
+    /// obligations if they left the fn, the callees of possibly recursive calls, which trait impl
+    /// methods may forward, and the fn paths called by the calls in
+    /// [`Self::fn_path_binding_calls`].
     pub nested_callees: HashSet<SymbolPath>,
 
     /// The names that the body binds closures to with `let`, which are never callees.
     pub closure_names: HashSet<String>,
+
+    /// The calls of a `let` binding of a fn path, such as `fetch(self, a)` after
+    /// `let fetch = Self::load;`, at every depth of the body, in source order. The scan doesn't
+    /// follow such a binding to the fn it binds.
+    pub fn_path_binding_calls: Vec<FnPathBindingCall>,
 }
 
 impl BodyFacts {
     /// # Returns
     ///
-    /// Whether the body has no error source: no obligation, no literal error, and no opaque site at
-    /// the fn's own depth.
+    /// Whether the body has no error source: no obligation, no literal error, no opaque site at the
+    /// fn's own depth, and no call of a `let` binding of a fn path.
     pub fn is_infallible(&self) -> bool {
-        self.obligations.is_empty() && !self.has_literal_error && !self.has_own_depth_opaque_site()
+        self.obligations.is_empty()
+            && !self.has_literal_error
+            && !self.has_own_depth_opaque_site()
+            && self.fn_path_binding_calls.is_empty()
     }
 
     /// # Returns
@@ -91,6 +100,19 @@ pub struct OpaqueSite {
     /// The innermost nested scope the site is in, or [`None`] at the fn's own depth: the body and
     /// the scopes it runs directly, as [`BodyFacts::has_own_depth_opaque_site`] lists them.
     pub nested_scope: Option<NestedScopeKind>,
+}
+
+/// A call of a `let` binding of a fn path, which the scan doesn't follow to the fn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnPathBindingCall {
+    /// The position of the binding's name in the call.
+    pub position: Position,
+
+    /// The binding's name, such as `fetch`.
+    pub name: String,
+
+    /// The fn path that the binding binds, as written, such as `Self::load`.
+    pub path: String,
 }
 
 /// The kinds of nested scopes, whose `?` and `return` don't leave the fn.
@@ -310,6 +332,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         nested_scopes: Vec::new(),
         literal_error_nesting: 0,
         closure_bindings: HashMap::new(),
+        fn_path_bindings: HashMap::new(),
         error_bindings: HashMap::new(),
         helper_error_bindings: HashMap::new(),
         call_bindings: HashMap::new(),
@@ -335,6 +358,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         try_operand_texts: HashMap::new(),
         in_place_try_exit_origins: HashMap::new(),
         block_replaced_bindings: Vec::new(),
+        fn_path_binding_calls: BTreeMap::new(),
         facts: BodyFacts::default(),
     };
     if let Some(block) = fn_item.block {
@@ -347,6 +371,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         .into_values()
         .map(|recorded_site| recorded_site.opaque_site)
         .collect();
+    facts.fn_path_binding_calls = body_scanner.fn_path_binding_calls.into_values().collect();
     facts
 }
 
@@ -524,6 +549,17 @@ struct LetClosureExit {
     converts: bool,
 }
 
+/// What the scan knows about a fn path bound with `let name = path;`, such as
+/// `let fetch = Self::load;`.
+#[derive(Debug, Clone)]
+struct FnPathBinding {
+    /// The fn path, normalized with the fn's scope.
+    path: SymbolPath,
+
+    /// The fn path as written, for messages.
+    text: String,
+}
+
 /// An error that a helper the scan doesn't resolve builds, bound with `let name = <helper call>;`.
 #[derive(Debug, Clone)]
 struct HelperErrorBinding {
@@ -542,6 +578,7 @@ struct BoundName {
 /// The bindings of one name, as [`BodyScanner`] keeps them.
 struct NameBindings {
     closure: Option<ClosureBinding>,
+    fn_path: Option<FnPathBinding>,
     error: Option<ErrorSet>,
     helper_error: Option<HelperErrorBinding>,
     call: Option<CallBinding>,
@@ -911,6 +948,10 @@ struct BodyScanner<'context, 'ast> {
     /// The closures bound with `let name = |..| ..;`, by name.
     closure_bindings: HashMap<String, ClosureBinding>,
 
+    /// The fn paths bound with `let name = path;`, by name, as [`Self::fn_path_binding`] finds
+    /// them. A call of such a name forwards nothing and is reported instead.
+    fn_path_bindings: HashMap<String, FnPathBinding>,
+
     /// The errors bound with `let name = <error constructor>;`, by name.
     error_bindings: HashMap<String, ErrorSet>,
 
@@ -936,9 +977,9 @@ struct BodyScanner<'context, 'ast> {
     builder_bindings: HashMap<String, &'static str>,
 
     /// The names bound with `let` to an in-place scope whose value leaves the scope later, such as
-    /// `async { .. }.await`, `(|| ..)()` or `inner(1)` of a `let` closure `inner`. That scope ran
-    /// at the current depth, so its errors are already recorded, and the sites of the name record
-    /// nothing.
+    /// `async { .. }.await`, `(|| ..)()` or `inner(1)` of a `let` closure `inner`, or to a call of
+    /// a `let` binding of a fn path. Such a scope ran at the current depth, so its errors are
+    /// already recorded, and such a call is reported, so the sites of the name record nothing.
     in_place_bindings: HashSet<String>,
 
     /// The sites where the value of a `let` binding of an in-place scope leaves its scope, by the
@@ -1022,6 +1063,9 @@ struct BodyScanner<'context, 'ast> {
     /// For each block being visited, innermost last, the bindings that its `let` statements
     /// replaced, which are restored when the block ends.
     block_replaced_bindings: Vec<Vec<(String, NameBindings)>>,
+
+    /// The calls of the names of [`Self::fn_path_bindings`], by the position of the name.
+    fn_path_binding_calls: BTreeMap<Position, FnPathBindingCall>,
 
     facts: BodyFacts,
 }
@@ -1712,6 +1756,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A variable bound to an in-place scope, such as `let x = async { .. }.await;`, under the
     ///   adaptors that [`peel_forwarding_adaptors`] peels, records nothing, since the scope's
     ///   errors are recorded where it runs.
+    /// * A call of a `let` binding of a fn path, under error adaptors, records nothing, since the
+    ///   call is reported instead, as [`Self::fn_path_bindings`] describes.
     /// * A traced spawned task awaited or joined, as [`Self::traced_join`] finds it, under error
     ///   adaptors, fails with a join error of a fixed head, a `Direct` error mapped by the
     ///   outermost adaptor, as [`Self::record_join_failure`] records it. The task's own result, the
@@ -1749,6 +1795,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
             && let Some(ident) = expr_path.path.get_ident()
             && self.in_place_bindings.contains(&ident.to_string())
         {
+            return;
+        }
+        if self.is_fn_path_binding_call(expr) {
             return;
         }
         if let Some(expr_async) = awaited_async_block(expr).or_else(|| blocked_on_async_block(expr))
@@ -2237,8 +2286,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// across `query = query.bind(..)`, and a call binding assigned a call of the same callee with
     /// the same error adaptor, as [`CallBinding::is_same_call`] decides, such as the
     /// `result = attempt();` of a retry loop. A binding assigned another value is untraced from
-    /// then on: it is bound to no closure, error or call, and a spawned task's handle no longer
-    /// traces to its spawn call.
+    /// then on: it is bound to no closure, fn path, error or call, and a spawned task's handle no
+    /// longer traces to its spawn call.
     fn record_assignment(&mut self, expr_assign: &syn::ExprAssign) {
         let syn::Expr::Path(expr_path) = peel_parens(&expr_assign.left) else {
             return;
@@ -2262,6 +2311,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             self.builder_bindings.insert(name.clone(), builder_type);
         }
         self.closure_bindings.remove(&name);
+        self.fn_path_bindings.remove(&name);
         self.error_bindings.remove(&name);
         self.helper_error_bindings.remove(&name);
         self.call_bindings.remove(&name);
@@ -3450,7 +3500,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Names the fn that a call to `path` calls:
     ///
-    /// * `Ok`, `Some` and `Err` aren't callees.
+    /// * `Ok`, `Some` and `Err` aren't callees, and neither is a `let` binding of a fn path, as
+    ///   [`Self::fn_path_bindings`] describes.
     /// * A `let` closure binding gives the callee of the closure body's tail, if it has one, for a
     ///   call of the closure that isn't unwrapped, as [`Self::unwrap_let_closure_call`] describes.
     /// * A call of the scanned fn's own name is recursive if the path is unqualified and the
@@ -3463,6 +3514,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     fn path_callee(&self, path: &syn::Path) -> Option<Callee> {
         let symbol_path = self.symbol(path)?;
         if matches!(symbol_path.last(), "Ok" | "Some" | "Err") {
+            return None;
+        }
+        if symbol_path.len() == 1 && self.fn_path_bindings.contains_key(symbol_path.last()) {
             return None;
         }
         if symbol_path.len() == 1
@@ -4487,6 +4541,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     fn take_bindings(&mut self, name: &str) -> NameBindings {
         NameBindings {
             closure: self.closure_bindings.remove(name),
+            fn_path: self.fn_path_bindings.remove(name),
             error: self.error_bindings.remove(name),
             helper_error: self.helper_error_bindings.remove(name),
             call: self.call_bindings.remove(name),
@@ -4502,6 +4557,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Replaces the bindings of `name` with `bindings`.
     fn restore_bindings(&mut self, name: String, bindings: NameBindings) {
         restore_binding(&mut self.closure_bindings, &name, bindings.closure);
+        restore_binding(&mut self.fn_path_bindings, &name, bindings.fn_path);
         restore_binding(&mut self.error_bindings, &name, bindings.error);
         restore_binding(
             &mut self.helper_error_bindings,
@@ -4849,6 +4905,59 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.closure_bindings.insert(name, closure_binding);
     }
 
+    /// # Returns
+    ///
+    /// The fn path that the initializer `init` of a `let` binds, after peeling references, or
+    /// [`None`] if it binds no fn path. A fn path is a path whose last segment starts with a
+    /// lowercase letter or `_`, and that is qualified, such as `Self::load`, or isn't `self`, a
+    /// parameter of the fn or a local binding. A name bound to a fn path binds that fn path too. A
+    /// callable parameter and a `let` closure binding aren't fn paths.
+    fn fn_path_binding(&self, init: &syn::Expr) -> Option<FnPathBinding> {
+        let syn::Expr::Path(expr_path) = peel_references(init) else {
+            return None;
+        };
+        let path = &expr_path.path;
+        if let Some(ident) = path.get_ident()
+            && expr_path.qself.is_none()
+            && let Some(fn_path_binding) = self.fn_path_bindings.get(&ident.to_string())
+        {
+            return Some(fn_path_binding.clone());
+        }
+        let last = path.segments.last()?.ident.to_string();
+        if !last.starts_with(|first: char| first.is_lowercase() || first == '_') {
+            return None;
+        }
+        let is_qualified = expr_path.qself.is_some() || path.segments.len() > 1;
+        let is_local_name = last == "self"
+            || self.fn_item.param_names.contains(&last)
+            || self.value_origins.contains_key(&last)
+            || self.closure_bindings.contains_key(&last);
+        if !is_qualified && is_local_name {
+            return None;
+        }
+        Some(FnPathBinding {
+            path: self.symbol(path)?,
+            text: expr_text::path_text(path),
+        })
+    }
+
+    /// # Returns
+    ///
+    /// Whether `expr`, after peeling error adaptors, calls a `let` binding of a fn path by its
+    /// name, as [`Self::fn_path_bindings`] holds them.
+    fn is_fn_path_binding_call(&self, expr: &syn::Expr) -> bool {
+        let syn::Expr::Call(call) = peel_error_adaptors(expr) else {
+            return false;
+        };
+        let syn::Expr::Path(expr_path) = peel_parens(&call.func) else {
+            return false;
+        };
+        expr_path
+            .path
+            .get_ident()
+            .is_some_and(|ident| self.fn_path_bindings.contains_key(&ident.to_string()))
+    }
+
     /// Records the binding of `name` to the error that the call `init` of `helper` may build, with
     /// `let name = init;`: the errors of an error-building helper, as [`Self::builder_helper`]
     /// qualifies it, or else the helper's error, as [`Self::helper_error_bindings`] holds it.
@@ -4877,15 +4986,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
         false
     }
 
-    /// Records the binding of `local` to a closure, a spawned task, a query builder, an error that
-    /// a constructor or a helper builds, or a call, as [`Self::record_call_binding`] describes, and
-    /// the origin of every name its pattern binds. The `Err(binding)` of a `let`-`else` on a call
-    /// binds the call's error. If `is_in_place` is set, the initializer is an in-place scope that
-    /// ran at its site, so the name is bound in [`Self::in_place_bindings`]. A call of a
-    /// constructor fn such as `T::new(..)` is bound as both an error and a call, since the scan
-    /// can't tell whether it returns an error or a `Result`. A type annotation, as in
-    /// `let r: Result<..> = load();`, changes the binding only as [`Self::record_call_binding`]
-    /// describes. A new binding of a name replaces any earlier one.
+    /// Records the binding of `local` to a closure, a spawned task, a fn path, as
+    /// [`Self::fn_path_binding`] finds it, a query builder, an error that a constructor or a helper
+    /// builds, or a call, as [`Self::record_call_binding`] describes, and the origin of every name
+    /// its pattern binds. A call of a `let` binding of a fn path binds the name in
+    /// [`Self::in_place_bindings`]. The `Err(binding)` of a `let`-`else` on a call binds the call's
+    /// error. If `is_in_place` is set, the initializer is an in-place scope that ran at its site,
+    /// so the name is bound in [`Self::in_place_bindings`]. A call of a constructor fn such as
+    /// `T::new(..)` is bound as both an error and a call, since the scan can't tell whether it
+    /// returns an error or a `Result`. A type annotation, as in `let r: Result<..> = load();`,
+    /// changes the binding only as [`Self::record_call_binding`] describes. A new binding of a name
+    /// replaces any earlier one.
     ///
     /// # Returns
     ///
@@ -4896,6 +5007,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         {
             let name = pat_ident.ident.to_string();
             let is_typed = matches!(local.pat, syn::Pat::Type(_));
+            let fn_path_binding = self.fn_path_binding(&local_init.expr);
             let replaced = vec![(name.clone(), self.take_bindings(&name))];
             self.value_origins
                 .insert(name.clone(), bound_from(&name, &local_init.expr));
@@ -4911,6 +5023,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 self.spawned_bindings.insert(name, spawned_task);
             } else if let syn::Expr::Closure(closure) = init {
                 self.record_closure_binding(name, closure);
+            } else if let Some(fn_path_binding) = fn_path_binding {
+                self.fn_path_bindings.insert(name, fn_path_binding);
+            } else if self.is_fn_path_binding_call(init) {
+                self.in_place_bindings.insert(name);
             } else if let Some(builder_type) = self.builder_type(init) {
                 self.builder_bindings.insert(name, builder_type);
             } else if is_error_constructor(init)
@@ -5236,6 +5352,29 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             self.facts.mentions.insert(path);
         }
         syn::visit::visit_expr_path(self, expr_path);
+    }
+
+    /// Records a call of a `let` binding of a fn path, as [`Self::fn_path_binding_calls`] holds
+    /// them, and the fn path as a nested callee.
+    fn visit_expr_call(&mut self, call: &'node syn::ExprCall) {
+        if let syn::Expr::Path(expr_path) = peel_parens(&call.func)
+            && let Some(ident) = expr_path.path.get_ident()
+            && let Some(fn_path_binding) = self.fn_path_bindings.get(&ident.to_string())
+        {
+            self.facts
+                .nested_callees
+                .insert(fn_path_binding.path.clone());
+            let position = span::start_position(ident.span());
+            let fn_path_binding_call = FnPathBindingCall {
+                position,
+                name: ident.to_string(),
+                path: fn_path_binding.text.clone(),
+            };
+            self.fn_path_binding_calls
+                .entry(position)
+                .or_insert(fn_path_binding_call);
+        }
+        syn::visit::visit_expr_call(self, call);
     }
 
     /// Records the method as a mention, and what the call tells about the closures passed to it.
@@ -6765,6 +6904,23 @@ mod tests {
                 format!(
                     "{}:{} {described}",
                     obligation.position.line, obligation.position.column
+                )
+            })
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The calls of `let` bindings of fn paths in the fn `subject` in `source_text`, each as
+    /// `line:column name path`.
+    fn fn_path_binding_calls_of(source_text: &str) -> Vec<String> {
+        facts_of(source_text)
+            .fn_path_binding_calls
+            .iter()
+            .map(|call| {
+                format!(
+                    "{}:{} {} {}",
+                    call.position.line, call.position.column, call.name, call.path
                 )
             })
             .collect()
@@ -8750,6 +8906,137 @@ mod tests {
         let facts = facts_of(&subject(&format!("{inner}inner(1).ok();\nOk(())")));
         assert_eq!(sites(&facts), ["2:29 Closure"]);
         assert!(!facts.has_own_depth_opaque_site());
+    }
+
+    #[test]
+    fn calls_of_let_bound_fn_paths_are_reported_not_followed() {
+        let fetch_pair = concat!(
+            "impl Store {\n",
+            "    fn subject(&self, a: u64, b: u64) -> Result<(Record, Record), Error> {\n",
+            "        let fetch = Self::load;\n",
+            "        Ok((fetch(self, a)?, fetch(self, b)?))\n",
+            "    }\n",
+            "}\n",
+        );
+        let facts = facts_of(fetch_pair);
+        assert_eq!(facts.obligations, []);
+        assert_eq!(sites(&facts), Vec::<String>::new());
+        assert!(!facts.is_infallible());
+        assert!(
+            facts
+                .nested_callees
+                .contains(&SymbolPath::parse("Self::load").expect("valid path"))
+        );
+        assert_eq!(
+            fn_path_binding_calls_of(fetch_pair),
+            ["4:13 fetch Self::load", "4:30 fetch Self::load"]
+        );
+
+        for (body, expected) in [
+            (
+                "let read = fs::read;\nread(p)?;\nOk(())",
+                "3:1 read fs::read",
+            ),
+            (
+                "let f = fs::read;\nlet g = f;\ng(p)?;\nOk(())",
+                "4:1 g fs::read",
+            ),
+            ("let f = parse;\nf(p)?;\nOk(())", "3:1 f parse"),
+            (
+                "let f = &<T as Load>::load;\nf(p)?;\nOk(())",
+                "3:1 f Load::load",
+            ),
+            (
+                "let f = fs::read;\nf(p).context(\"c\")?;\nOk(())",
+                "3:1 f fs::read",
+            ),
+            (
+                "let f = fs::read;\nlet r = f(p);\nr?;\nOk(())",
+                "3:9 f fs::read",
+            ),
+            ("let f = fs::read;\nf(p).ok();\nOk(())", "3:1 f fs::read"),
+            (
+                "let f = fs::read;\nf(p).map_err(Error::Io)",
+                "3:1 f fs::read",
+            ),
+            (
+                "let f = fs::read;\nlet v = ps.iter().map(|p| f(p));\ndrop(v);\nOk(())",
+                "3:27 f fs::read",
+            ),
+        ] {
+            let source_text = subject(body);
+            let facts = facts_of(&source_text);
+            assert_eq!(facts.obligations, [], "obligations of `{body}`");
+            assert_eq!(sites(&facts), Vec::<String>::new(), "sites of `{body}`");
+            assert_eq!(
+                fn_path_binding_calls_of(&source_text),
+                [expected],
+                "`{body}`"
+            );
+        }
+
+        let load = concat!(
+            "impl Store {\n",
+            "    fn subject(&self) -> Result<(), Error> {\n",
+            "        let load = Self::load;\n",
+            "        load(self)\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(fn_path_binding_calls_of(load), ["4:9 load Self::load"]);
+        assert_eq!(obligations_of(load), Vec::<String>::new());
+    }
+
+    #[test]
+    fn let_bindings_of_values_parameters_variants_and_closures_are_no_fn_paths() {
+        for (source_text, expected) in [
+            (
+                subject("let v = make();\nlet f = v;\nf()?;\nOk(())"),
+                vec!["forward f"],
+            ),
+            (
+                "fn subject(cb: impl Fn() -> Result<(), Error>) -> Result<(), Error> {\nlet f = \
+                 cb;\nf()?;\nOk(())\n}"
+                    .to_owned(),
+                vec!["forward f"],
+            ),
+            (
+                subject("let f = Error::Io;\nreturn Err(f(e));"),
+                vec!["helper-error f ?"],
+            ),
+            (
+                subject("let c = || load();\nlet f = c;\nf()?;\nOk(())"),
+                vec!["forward f"],
+            ),
+            (
+                subject("let f = fs::read;\nlet f = |p| load(p);\nf(1)?;\nOk(())"),
+                vec!["forward load"],
+            ),
+            (
+                subject("let f = fs::read;\nf = other;\nf(p)?;\nOk(())"),
+                vec!["forward f"],
+            ),
+        ] {
+            let facts = facts_of(&source_text);
+            assert_eq!(facts.fn_path_binding_calls, [], "`{source_text}`");
+            assert_eq!(obligations_of(&source_text), expected, "`{source_text}`");
+        }
+    }
+
+    #[test]
+    fn let_bound_fn_paths_passed_by_name_or_matched_are_not_followed() {
+        let passed = subject(
+            "let f = fs::read;\nlet v = ps.iter().map(f).collect::<Result<Vec<_>, _>>()?;\nOk(())",
+        );
+        assert_eq!(obligations_of(&passed), Vec::<String>::new());
+        assert_eq!(sites_of(&passed), ["3:56"]);
+        assert_eq!(fn_path_binding_calls_of(&passed), Vec::<String>::new());
+        let matched = subject(
+            "let f = fs::read;\nmatch f(p) {\n    Ok(v) => Ok(v),\n    Err(e) => \
+             Err(Error::W(e)),\n}",
+        );
+        assert_eq!(obligations_of(&matched), ["direct Error::W"]);
+        assert_eq!(fn_path_binding_calls_of(&matched), ["3:7 f fs::read"]);
     }
 
     #[test]

@@ -1730,6 +1730,54 @@ fn statement_allow_on_the_call_covers_a_let_closure_called_by_name() {
 }
 
 #[test]
+fn calls_of_let_bound_fn_paths_are_reported_at_each_call() {
+    let directory = test_directory("calls_of_let_bound_fn_paths_are_reported_at_each_call");
+    let source_text = concat!(
+        "impl Store {\n",
+        "    /// Fetches two records.\n",
+        "    ///\n",
+        "    /// # Returns\n",
+        "    ///\n",
+        "    /// A tuple on success, containing:\n",
+        "    ///\n",
+        "    /// * The first record.\n",
+        "    /// * The second record.\n",
+        "    ///\n",
+        "    /// # Errors\n",
+        "    ///\n",
+        "    /// ## Forwarded from calls\n",
+        "    ///\n",
+        "    /// * [`Self::load`]'s errors.\n",
+        "    fn fetch_pair(&self, a: u64, b: u64) -> Result<(Record, Record), Error> {\n",
+        "        let fetch = Self::load;\n",
+        "        Ok((fetch(self, a)?, fetch(self, b)?))\n",
+        "    }\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let message = "DOC002 errors-doc: `fetch_pair` calls `Self::load` through `fetch`, a `let` \
+                   binding that `errors-doc` doesn't follow; call `Self::load` directly";
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [
+            format!("a.rs:18:13: {message}"),
+            format!("a.rs:18:30: {message}")
+        ]
+    );
+
+    let fixed = source_text
+        .replace("        let fetch = Self::load;\n", "")
+        .replace(
+            "fetch(self, a)?, fetch(self, b)?",
+            "Self::load(self, a)?, Self::load(self, b)?",
+        );
+    write_file(&directory, "a.rs", &fixed);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+}
+
+#[test]
 fn traced_spawns_leave_their_confirmations_and_values_subsection_unused() {
     let directory =
         test_directory("traced_spawns_leave_their_confirmations_and_values_subsection_unused");
