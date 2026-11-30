@@ -267,19 +267,23 @@ An `allow` above a fn's docstring, or between the docstring and the `fn` line, c
 `errors-doc` finding of the fn:
 
 ```rust
-/// Runs the callback.
+use crate::steps::compress;
+
+/// Runs the compression step.
 ///
 /// # Errors
 ///
 /// ## Forwarded from calls
 ///
-/// * The callback's errors.
-// yscope-linter: allow(errors-doc): the errors come from the callback the caller provides
-fn run(callback: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
-    callback()?;
-    load()
+/// * [`compress`]'s errors.
+// yscope-linter: allow(errors-doc): `execute` returns the errors of the step it runs
+fn run(config: &Config) -> Result<(), Error> {
+    execute(config, compress)
 }
 ```
+
+Without it, the bullet for `compress` would be stale and `execute` missing, since a fn passed by an
+imported name isn't a spelling of the call.
 
 The next unit starts right after the suppression. So an `allow` followed by an empty line covers
 only that empty line, and the comment below it is still checked:

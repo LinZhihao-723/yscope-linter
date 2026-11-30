@@ -1420,7 +1420,42 @@ A head is never stale in these cases:
   `tokio::task::JoinError`. This relaxation is [pending](#pending-phases-b-and-c) too.
 
 A variant that a call's error is mapped into, such as the `X::InvalidId` of `.map_err(X::from)`, is
-documented by the call's bullet with an `as` clause, not by a head: a head for it is stale.
+documented by the call's bullet with an `as` clause, not by a head: a head for it is stale. So is a
+head for an error that a mapper spells, such as the `Error::Sql` of `.map_err(Error::Sql)`, when the
+call has its bullet: the finding names the bullet that documents it. Without the call's bullet, the
+head is in the [wrong place](#wrong-placement).
+
+A head that names a function the body forwards, such as ``[`load`] if loading fails``, is never an
+error. Next to the call's bullet it is reported for removal; without it, it is in the wrong place.
+
+### Bullets that document nothing
+
+A bullet paired with an error or a call of the body still documents nothing when its `as` clause
+fits none of the ways the body maps it. Each mapping of a call needs its own bullet, so a second
+bullet for an unmapped call, or one for an unconverted error, is reported for removal:
+
+```rust
+/// Loads the job.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`load`]'s errors.
+/// * [`load`]'s errors, as [`Error::Load`].
+fn run(&self, job: Job) -> Result<(), Error> {
+    load(&job)?;
+    Ok(())
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:8:1: DOC002 errors-doc: "[`load`]'s errors, as [`Error::Load`]" documents nothing: `run` forwards errors from `load` without mapping them explicitly; remove the bullet
+```
+
+When no bullet of a call fits, the first one is reported for its `as` clause instead, as
+[The `as` clause](#the-as-clause) shows.
 
 ### Stale `Forwarded from calls` bullets
 
@@ -1472,6 +1507,9 @@ belongs to, and documents what it names, so the body's error isn't reported as m
   has no bullet, such as ``[`Error::Sql`]`` for `.map_err(Error::Sql)`, documents the mapped call.
   The finding says which bullet replaces it, and a head for the errors of several calls gets one
   finding.
+* A head under `Returned directly` that names a function the body forwards, when the call has no
+  bullet, such as ``[`load`] if loading fails``, documents the call. The finding says which bullet
+  replaces it.
 
 ```rust
 /// Runs the job.
@@ -1583,6 +1621,12 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` "[`g`]'s errors" documents a forwarded call; move it to `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
 | `` [`E::V`] documents an error rather than a forwarded call; move it to `Returned directly` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
 | `` [`E::V`] is what `f` maps `g`'s errors into; replace the bullet with "* [`g`]'s errors, as [`E::V`]." under `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Replace the bullet. |
+| `` [`g`] names a function whose errors `f` forwards rather than an error; replace the bullet with "* [`g`]'s errors." under `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Replace the bullet. |
+| `` [`E::V`] is what `f` maps `g`'s errors into, which "* [`g`]'s errors, as [`E::V`]." documents under `Forwarded from calls`; remove the bullet `` | A head for a mapped error beside the call's bullet. See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Remove the bullet. |
+| `` [`g`] names a function rather than an error, and `Forwarded from calls` documents the errors that `f` forwards from it; remove the bullet `` | A head that names a forwarded function beside the call's bullet. | Remove the bullet. |
+| `` "[`g`]'s errors, as [`E::V`]" documents nothing: `f` forwards errors from `g` without mapping them explicitly; remove the bullet `` | See [Bullets that document nothing](#bullets-that-document-nothing). The message describes each way the body maps `g`'s errors. | Remove the bullet. |
+| `` "[`E::A`], as [`X`]" documents nothing: `f` returns [`E::A`] directly without converting it; remove the bullet `` | The same for a direct bullet. | Remove the bullet. |
+| `` "`attempt`'s errors" names a closure, which is never a callee; document the calls whose errors `attempt` returns, which `f` forwards `` | A call bullet that names a closure the body binds with `let`, linked or in a code span. | Document the closure's calls. |
 
 ### Format findings
 
@@ -1612,7 +1656,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` name each `as` target with an intra-doc link, such as ", as [`Error::Sql`]" `` | An `as` target that isn't a link, such as `[..]`. | Link the target. |
 | `` list the bullets without `as` before the bullets with `as`; move this bullet up `` | A bullet without `as` after one with `as`. | Reorder the bullets. |
 | `` the docstring has a second `# Errors` section at the same level; merge them `` | Two `Errors` headers of the same level. | Merge the sections. |
-| `` write the header as `# Errors`, without the colon `` | An `# Errors:` header in a docstring without an `# Errors` section. | Remove the colon. |
+| `` write the header as `# Errors`, without the colon `` | An `# Errors:` or `# Errors :` header in a docstring without an `# Errors` section. The message keeps the header's level, such as `## Errors`. | Remove the colon. |
 
 The subsection headings in the messages use the section's level, such as `###` under `## Errors`.
 
@@ -1791,6 +1835,20 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   * A method of an error received as a value, such as `Err(error.in_archive(..))` after
     `if let Some(error) = run.error.take()`.
 * A `break Err(..)` value of a loop is neither checked nor an opaque site.
+* An adaptor applied to an awaited async block, as in `async { load().await }.await.map_err(..)`,
+  is read as building its mapped errors directly, so the fn is told to add
+  ``* [`Error::Io`] if ..`` under `Returned directly` instead of
+  ``* [`load`]'s errors, as [`Error::Io`].``. Map the call inside the block instead. In the same
+  way, `.collect::<Result<..>>().map_err(..)` maps the errors of `collect`, not of the calls whose
+  items it collects.
+* A closure passed to a call, such as the `|| read(p).map_err(Error::Io)` of
+  `retry(|| read(p).map_err(Error::Io))?`, makes the call's bullet accept either no `as` clause or
+  one naming the closure's errors, until [phase C](#pending-phases-b-and-c) checks such closures.
+  An adaptor of a closure value that converts or adds a context, such as
+  `retry(|| read(p).context(..))?`, maps the call as it maps `read`.
+* A section in the old format gets only its migration finding, so a statement-level
+  `allow(errors-doc)` in the fn covers nothing and is reported as an unused suppression until the
+  section is migrated.
 * A binding of a sink call without a type annotation, such as
   `let ids = items.map(parse).collect::<Result<Vec<_>, _>>(); ids?`, forwards the sink, `collect`,
   instead of `parse`. Apply `?` to the sink itself, which forwards `parse`.

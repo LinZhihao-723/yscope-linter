@@ -924,8 +924,8 @@ and C](rules/errors-doc.md#pending-phases-b-and-c).
 3. It builds the [`FileIndex`](#file-index) and its qualifier links.
 4. `items::collect` walks the file for checkable fns.
 5. For each fn, `doc_lines::collect` and `errors_section::parse` find its section. A fn without one
-   is skipped, unless `errors_section::misspelled_header` finds an `# Errors:` header, which gets a
-   finding.
+   is skipped, unless `errors_section::misspelled_header` finds an `# Errors:` or `# Errors :`
+   header, which gets a finding that names the header's level.
 6. A trait method declaration (`FnItem::is_declaration`) gets `contract_findings`: its section is
    a contract, either only a `Returned directly` subsection, whose heads aren't compared with any
    body, or exactly `IMPLEMENTATIONS_SENTENCE`. Prose before the subsections other than the old
@@ -970,7 +970,8 @@ Each `FnItem` records:
 * `is_declaration`: whether the fn is a trait method without a default body. An `impl Future` fn
   without an async tail has no block either, but isn't a declaration.
 * `own_error_type`: the `Result`'s second generic argument (`CacheError` in
-  `Result<Vec<Publication>, CacheError>`), or `anyhow::Error` for a one-argument `anyhow::Result`,
+  `Result<Vec<Publication>, CacheError>`), with `Self` spelled as the impl's self type (`Error` for
+  `Result<T, Self>` in `impl Error`), or `anyhow::Error` for a one-argument `anyhow::Result`,
   and for a one-argument `Result` where `anyhow::Result` is imported under its own name. The import
   is found by `imports_anyhow_result` in the `use` trees of the file and of the inline modules
   around the fn; a rename, a glob and a type alias don't count.
@@ -1083,15 +1084,18 @@ violation and a second subsection of a kind get findings, and the second's bulle
 an empty `Returned directly` or `Forwarded from calls`, and a `Forwarded from values` without
 content, get findings. `Returns an error if:` and bullets in the preamble get findings; other
 preamble prose is kept in `preamble_prose` for the contract check. `Forwarded from values` content
-and the prose of every subsection aren't read.
+and the prose of every subsection aren't read. A header deeper than a `Forwarded from values` header
+that `split` takes for a subsection because its title resembles a known one, such as
+`### Forwarded From Calls`, is content of `Forwarded from values` unless its title is exact.
 
 `read_direct_bullet` reads a `Returned directly` bullet into a `DirectBullet { head, as_targets,
 status, position }`:
 
 * A bullet that starts with the word `Forwards` or `Forward` gets an `OldForwardsBullet` finding,
   and documents its first possessive reference as a call.
+* A link or a one-segment code span at the bullet's start followed by `'` documents a call, which
+  `read_call_bullet` reads as misplaced.
 * The head is a link at the bullet's start, or the bullet gets `UnlinkedHead`.
-* A head followed by `'` documents a call, which `read_call_bullet` reads as misplaced.
 * ` converted from [`, ` wrapping [`, ` (wrapped in [` and ` (as [` after the head are the old
   converted forms: `OldConvertedHead` with the inner and outer errors, documented as the inner one
   `as` the outer one.
@@ -1381,7 +1385,7 @@ earlier bindings:
   a `.map_err(f)` with its `Mapper`, or a context. A use of the binding records the forward mapped
   as the adaptor maps it (`record_bound_forward`), so `let r = run().map_err(Error::Io); r?` needs
   ``as [`Error::Io`]``, as `run().map_err(Error::Io)?` does. So do the `match` and `if let`
-  bindings below, `err_binding_callees` entries included. An adaptor at the use, as in
+  bindings below, `err_binding_calls` entries included. An adaptor at the use, as in
   `r.map_err(Error::Io)?` or `r.context(..)?` on a call binding `r`, maps the bound call. A type
   annotation (`let result: Result<u8, Error> = run();`) keeps it the same way, except for a sink
   call such as `.collect()`, whose errors come from its items, which stays unbound and so an opaque
@@ -1392,10 +1396,10 @@ earlier bindings:
 * A `match` on a call whose arms all diverge (`return`, `break`, `continue`, a `panic!`-like macro
   or `bail!`, or a block that ends with one) but those that return their binding unchanged
   (`kept_binding_match_call`): a catch-all `r => r` arm keeps the call's callee as a call
-  binding, and an `Err(e) => e` arm keeps it as an `err_binding_callees` entry of the name. An
+  binding, and an `Err(e) => e` arm keeps it as an `err_binding_calls` entry of the name. An
   earlier arm without a guard that takes every error (`catches_every_error`: `Err(_)`, `Err(..)`,
   `Err(e)` or `Err(e @ _)`) leaves only `Ok` values to the kept arm, so the `match` keeps nothing.
-* A `let Err(e) = call() else { .. };` puts `e` in `err_binding_callees` with the call's callee.
+* A `let Err(e) = call() else { .. };` puts `e` in `err_binding_calls` with the call's callee.
 
 A binding stores only these summaries, computed when the `let` is visited, never syntax.
 
@@ -1447,7 +1451,7 @@ errors, plus two flags: an unknown branch (a helper or mapper it can't resolve) 
 
 An `Err(arg)` in a return position then records:
 
-* For an `arg` that is, after conversions and `.clone()`, an `err_binding_callees` name (an
+* For an `arg` that is, after conversions and `.clone()`, an `err_binding_calls` name (an
   `Err(e)` pattern of a call in an enclosing arm or `if let`, a `let`-`else`, or a kept-binding
   `match`): a `Forward` of that callee. For a method of such a name, an `Either { callee,
   [anyhow::Error] }` under `.context(..)` or `.with_context(..)`, and an `EitherUnknown` for any
@@ -1637,6 +1641,13 @@ spellings of callable arguments:
 * A call of a `let` closure binding gives the callee of the closure body's tail. So `fetch(1)?`
   after `let fetch = |key| load(key);` forwards `load`. A closure can't be named in a doc link, so
   the binding itself is never a callee.
+* A closure or `async` block passed to a call, whose value has a callee, makes that callee the
+  call's first spelling (`with_callable_args`), and the value's error adaptor the `Callee`'s
+  `value_adaptor`. A forward of the call whose error leaves unchanged is recorded as that adaptor
+  maps it (`record_bound_forward`), so `retry(|| read().context(..))?` is a `Context` forward of
+  `read|retry`, and `retry(|| read().map_err(Error::from))?` a conversion into `Error`. An adaptor
+  that builds errors, such as `.map_err(Error::Io)`, puts them in the closure errors of a
+  `HigherOrder` instead.
 * `Ok`, `Some`, `Err`, value methods and calls of anything other than a path have no callee.
 
 A call of the scanned fn itself forwards nothing. A call whose last segment is the fn's name is
@@ -1701,9 +1712,9 @@ DecodeError { fn from(e: ProtocolError) -> Self { Self::Invalid(e) } }`:
 The conversion applies at a `?` site to `Direct`, `Either` and closure errors, and to an `Err(..)`
 whose argument is converted. Errors whose type has no such conversion in the file keep their
 spellings. An `Either`'s errors keep the mapper's spelling first (`convert_mapped`), since its `as`
-clause names the explicit mapping. In an `anyhow` fn no conversion of the file applies, since
-`FileIndex::convert` matches the target's last segment, and a file's `Error` enum isn't
-`anyhow::Error`.
+clause names the explicit mapping. In an `anyhow` fn no conversion of the file applies:
+`convert_error` skips the lookup, because `FileIndex::convert` matches only the target's last
+segment, which a file's `Error` enum would match.
 
 A conversion is explicit when the code spells it (`.into()`, `Into::into`, `From::from`, `X::from`,
 `Box::new`), and implicit at a `?`. `BodyScanner::explicit_conversion` gives the target of an
@@ -1899,7 +1910,10 @@ leaves out an `EitherUnknown`'s mapper description and keeps the mapping, so eac
 once, at its first site, and a callee forwarded with two mappings is two obligations. All matching
 uses the two-pass `SymbolScope::pair`, whose `Pairing` also keeps the pairs of keys: errors of
 `Direct` and `HigherOrder` obligations against direct bullet heads, errors of `Either` obligations
-against the same heads (for misplacement), and callees against call bullets.
+against the same heads (for misplacement), callees against call bullets, and callees against the
+direct heads whose last segment isn't UpperCamelCase (`callee_heads`, for misplacement). An `as`
+target `Self` matches a name of `Self`, so ``as [`Self`]`` and ``as [`Error`]`` are the same in
+`impl Error`.
 
 Each obligation is documented by a paired bullet whose `as` clause fits its `AsRequirement`, or by
 any paired bullet that is misplaced or malformed:
@@ -1910,7 +1924,10 @@ any paired bullet that is misplaced or malformed:
   documented by a spelling other than its wrapper needs the wrapper as its target.
 * `Forward { mapping }` and `HigherOrder { mapping }`: as for `Direct`, and `Context` needs
   ``[`anyhow::Error`]``, or nothing in an `anyhow` fn. In an `anyhow` fn, a `Context` is also
-  documented by an `anyhow::Error` head, since its receiver may be an `Option`.
+  documented by an `anyhow::Error` head, since its receiver may be an `Option`. A `HigherOrder`
+  whose result leaves `Unchanged` takes `AbsentOrTargets` with its closure errors: no `as`, or one
+  that names them, as for `retry(|| read().map_err(Error::Io))?`, whose closure maps `read`'s
+  errors. Phase C's closure rule replaces this.
 * `Either { errors }`: `Targets`, matched both ways: each documented target names one of the errors,
   and each error is named.
 * `EitherUnknown`: `Unchecked`, any `as` clause with a link.
@@ -1919,20 +1936,34 @@ any paired bullet that is misplaced or malformed:
 * `HelperError { error_type }`: a head that names `error_type` or one of its variants, or any head
   when `error_type` is unknown. A call bullet never documents it.
 
-When paired bullets exist but none fits, the first one gets an `as` finding, unless it documents
-another obligation or is already reported: then the obligation is missing. When no call bullet
-exists for an `Either`, a placed head that names one of its errors and no `Direct` error is a
-mapped placement: one finding per head, naming each call whose errors it stands for, with the bullet
-that replaces it.
+Every paired bullet that fits documents the obligation. When paired bullets exist but none fits,
+the first one that documents no other obligation and has no finding gets an `as` finding; if there
+is none, the obligation is missing. When no call bullet exists for an `Either`, a placed head that
+names one of its errors and no `Direct` error is a mapped placement: one finding per head, naming
+each call whose errors it stands for, with the bullet that replaces it. When no call bullet exists
+for a `Forward`, an `Either` or an `EitherUnknown`, a placed head that pairs with its callee in
+`callee_heads` and with no error is a callee placement (`record_callee_placement`), with the call
+bullet that replaces it.
+
+After the mismatches, `extra_bullet_findings` reports each placed bullet that is paired, a direct
+bullet with a `Direct` error or a call bullet with a callee, but documents no obligation and has no
+finding: its `as` clause fits none of the ways the body maps what it names, which the message lists.
+This is the other direction of the one-bullet-per-mapping rule.
 
 Reverse checks find stale documentation, for placed bullets only:
 
-* A direct bullet is stale when its head pairs with no `Direct`, `HigherOrder` or `HelperError`
-  error, isn't matched by a mention and isn't kept by `is_kept_direct`: a head that names the fn's
-  own error type, or one that names an error type rather than a variant beside an `OpaqueSource`
-  site. A body with an `OpaqueError` site disables the check. These two relaxations are phase B's to
-  remove. A head for a variant that a call's error is mapped into, such as `X::V` for
-  `.map_err(X::from)`, isn't kept: the call's bullet documents it with `as`.
+* A direct bullet that pairs with no `Direct`, `HigherOrder` or `HelperError` error, but pairs with
+  a callee in `callee_heads`, names a function: it is reported for removal beside the call's
+  bullet.
+* Any other direct bullet is stale when its head pairs with no `Direct`, `HigherOrder` or
+  `HelperError` error, isn't matched by a mention and isn't kept by `is_kept_direct`: a head that
+  names the fn's own error type, or one that names an error type rather than a variant beside an
+  `OpaqueSource` site. A body with an `OpaqueError` site disables the check. These two relaxations
+  are phase B's to remove. A head for a variant that a call's error is mapped into, such as `X::V`
+  for `.map_err(X::from)`, isn't kept: the call's bullet documents it with `as`. A head that pairs
+  with an `Either`'s error, such as `Error::Sql` for `.map_err(Error::Sql)`, is reported before the
+  mention check, since the mapper mentions it, with the call bullet that documents it
+  (`mapped_call_of`).
 * A call bullet is stale when no callee pairs with it and `is_stale_forward` holds. A callee is
   kept in these cases:
   * A nested callee matches it, exactly or loosely, such as a `?` inside the async block the body
@@ -1942,6 +1973,12 @@ Reverse checks find stale documentation, for placed bullets only:
   * The body mentions it and has an opaque site, or has an `OpaqueSource` site and the file calls
     its last segment anywhere (`FileIndex::is_called`). These relaxations are phase B's to remove.
 * A second placed call bullet with the same callee and `as` targets is reported.
+* A call bullet that names a closure the body binds with `let` (`BodyFacts::closure_names`) is told
+  that a closure is never a callee, whether it is linked or, without a parameter of the name, a
+  code span.
+
+Messages quote a call bullet's reference as written, a link or a code span
+(`CallBullet::reference`).
 
 Misplaced bullets are reported at the bullet with the subsection they belong to. A `ProseOnly` or
 `Empty` section in a fn whose body isn't infallible gets a no-subsection finding, and the comparison
@@ -1950,7 +1987,8 @@ still runs, so each missing finding names its bullet.
 Positions: missing findings are at the obligation's position. Stale, misplacement, `as` and format
 findings are at the bullet's first doc line and column. Section findings are at the header or the
 section's first line. The messages are built in `check.rs` (`missing_direct_finding`,
-`missing_call_finding`, `mismatch_finding`, `mapped_placement_finding`, `stale_findings`,
+`missing_call_finding`, `mismatch_finding`, `mapped_placement_finding`, `extra_bullet_findings`,
+`record_callee_placement`, `stale_findings`,
 `contract_findings` and `format_message`), and name callees as the body writes them (`Self::load`,
 `Type::func` or a bare method name).
 
