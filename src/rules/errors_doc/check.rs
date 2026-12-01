@@ -7563,4 +7563,41 @@ mod tests {
         );
         assert_eq!(checked(source_text), Vec::<String>::new());
     }
+
+    #[test]
+    fn bindings_of_values_that_are_always_ok_need_no_bullet() {
+        let source_text = concat!(
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn count(items: &[u8], wide: bool) -> Result<usize, Outer> {\n",
+            "    check(items)?;\n",
+            "    let len: Result<usize, Inner> = Ok(items.len());\n",
+            "    let width: Result<usize, Inner> = if wide { Ok(2) } else { Ok(1) };\n",
+            "    let depth: Result<usize, Inner> = match items.first() {\n",
+            "        Some(_) => Ok(1),\n",
+            "        None => { Ok(0) }\n",
+            "    };\n",
+            "    Ok(len? * width? + depth?)\n",
+            "}\n",
+            "\n",
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn count_all(items: &[u8]) -> Result<usize, Outer> {\n",
+            "    check(items)?;\n",
+            "    let len = Ok(items.len());\n",
+            "    len\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
 }

@@ -1164,9 +1164,11 @@ struct BodyScanner<'context, 'ast> {
     builder_bindings: HashMap<String, &'static str>,
 
     /// The names bound with `let` to an in-place scope whose value leaves the scope later, such as
-    /// `async { .. }.await`, `(|| ..)()` or `inner(1)` of a `let` closure `inner`, or to a call of
-    /// a `let` binding of a fn path. Such a scope ran at the current depth, so its errors are
-    /// already recorded, and such a call is reported, so the sites of the name record nothing.
+    /// `async { .. }.await`, `(|| ..)()` or `inner(1)` of a `let` closure `inner`, to a call of a
+    /// `let` binding of a fn path, or to a value that is always `Ok(..)`, as [`is_always_ok`]
+    /// decides. Such a scope ran at the current depth, so its errors are already recorded, such a
+    /// call is reported, and such a value carries no error, so the sites of the name record
+    /// nothing.
     in_place_bindings: HashSet<String>,
 
     /// Where the value of each `let` binding of an in-place scope leaves its scope, by the `let`'s
@@ -6004,7 +6006,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 .insert(name.clone(), bound_from(&name, &local_init.expr));
             let init = peel_parens(&local_init.expr);
             let awaited_init = peel_await_and_parens(init);
-            if is_in_place || continues_in_place {
+            let is_always_ok = local_init.diverge.is_none()
+                && is_immutable_ident(&local.pat)
+                && is_always_ok(init);
+            if is_in_place || continues_in_place || is_always_ok {
                 self.in_place_bindings.insert(name);
             } else if let Some(RewrappedBinding::SpawnedTask(spawned_task)) = rewrapped_binding {
                 self.spawned_bindings.insert(name, spawned_task);
@@ -6958,6 +6963,54 @@ fn is_diverging(expr: &syn::Expr) -> bool {
         },
         _ => false,
     }
+}
+
+/// # Returns
+///
+/// Whether `expr` is always an `Ok(..)`, so it carries no error: an `Ok(..)` call, a block or an
+/// `unsafe` block whose tail is always one, or an `if` with an `else` or a `match` whose every
+/// branch is always one or diverges, as [`is_diverging`] decides, with at least one that is.
+fn is_always_ok(expr: &syn::Expr) -> bool {
+    let is_ok_or_diverging = |branch: &syn::Expr| is_always_ok(branch) || is_diverging(branch);
+    let has_ok = |branches: &[&syn::Expr]| branches.iter().any(|branch| is_always_ok(branch));
+    match peel_parens(expr) {
+        syn::Expr::Call(call) => is_constructor_path(&call.func, "Ok"),
+        syn::Expr::Block(expr_block) if expr_block.label.is_none() => {
+            blocks::tail(&expr_block.block).is_some_and(is_always_ok)
+        }
+        syn::Expr::Unsafe(expr_unsafe) => {
+            blocks::tail(&expr_unsafe.block).is_some_and(is_always_ok)
+        }
+        syn::Expr::If(expr_if) => {
+            let Some((_, else_branch)) = &expr_if.else_branch else {
+                return false;
+            };
+            let Some(then_value) = blocks::tail(&expr_if.then_branch) else {
+                return false;
+            };
+            let branches = [then_value, &**else_branch];
+            branches.iter().all(|branch| is_ok_or_diverging(branch)) && has_ok(&branches)
+        }
+        syn::Expr::Match(expr_match) => {
+            let branches: Vec<&syn::Expr> = expr_match.arms.iter().map(|arm| &*arm.body).collect();
+            branches.iter().all(|branch| is_ok_or_diverging(branch)) && has_ok(&branches)
+        }
+        _ => false,
+    }
+}
+
+/// # Returns
+///
+/// Whether `pat` binds a single name that can't be assigned again, as `name` or `name: T` without
+/// `mut`, `ref` or a subpattern.
+fn is_immutable_ident(pat: &syn::Pat) -> bool {
+    matches!(
+        peel_pat_type(pat),
+        syn::Pat::Ident(pat_ident)
+            if pat_ident.mutability.is_none()
+                && pat_ident.by_ref.is_none()
+                && pat_ident.subpat.is_none()
+    )
 }
 
 /// # Returns
@@ -10108,7 +10161,7 @@ mod tests {
                 "std::thread::scope(|scope| {",
                 "    let child = spawn_child().context(\"c\")?;",
                 "    drop(child);",
-                "    let result: anyhow::Result<()> = Ok(());",
+                "    let result: anyhow::Result<()> = pending;",
                 "    result.context(\"r\")",
                 "})",
             ]
@@ -15026,6 +15079,49 @@ mod tests {
                 "{body}"
             );
             assert_eq!(sites_of(&source_text), [expected], "{body}");
+        }
+    }
+
+    #[test]
+    fn bindings_of_values_that_are_always_ok_are_no_sites() {
+        for (body, expected) in [
+            ("let r = Ok(1);\nr?;\nOk(())", vec![]),
+            (
+                "let r: Result<u8, Inner> = Result::Ok(1);\nr?;\nOk(())",
+                vec![],
+            ),
+            ("let r = { let n = len(); Ok(n) };\nr?;\nOk(())", vec![]),
+            (
+                "let r = if a { Ok(1) } else if b { return Err(Error::A) } else { Ok(2) \
+                 };\nr?;\nOk(())",
+                vec!["direct Error::A"],
+            ),
+            (
+                "let r = match x { Some(v) => Ok(v), None => panic!(\"none\") };\nr?;\nOk(())",
+                vec![],
+            ),
+            ("let r = Ok(1);\nr", vec![]),
+            ("let r = Ok(1);\nr.context(\"c\")?;\nOk(())", vec![]),
+            (
+                "let r = Ok(1);\nlet r = load();\nr?;\nOk(())",
+                vec!["forward load"],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
+        for body in [
+            "let r = if a { Ok(1) } else { load() };\nr?;\nOk(())",
+            "let r = if a { Ok(1) };\nr?;\nOk(())",
+            "let mut r = Ok(1);\nr?;\nOk(())",
+            "let r = Ok(1) else { return Ok(()); };\nr?;\nOk(())",
+            "let r = match x { _ => return Ok(()) };\nr?;\nOk(())",
+            "let r = Err(Error::A);\nr?;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), Vec::<String>::new(), "{body}");
+            assert_eq!(sites_of(&source_text), ["3:2"], "{body}");
         }
     }
 }

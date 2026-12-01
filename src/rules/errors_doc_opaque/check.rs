@@ -1365,4 +1365,104 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn bindings_of_values_that_are_always_ok_are_no_sites() {
+        let source_text = concat!(
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn count(items: &[u8], wide: bool) -> Result<usize, Outer> {\n",
+            "    check(items)?;\n",
+            "    let len: Result<usize, Inner> = Ok(items.len());\n",
+            "    let width: Result<usize, Inner> = if wide { Ok(2) } else { Ok(1) };\n",
+            "    let depth: Result<usize, Inner> = match items.first() {\n",
+            "        Some(_) => Ok(1),\n",
+            "        None => { Ok(0) }\n",
+            "    };\n",
+            "    Ok(len? * width? + depth?)\n",
+            "}\n",
+            "\n",
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn count_all(items: &[u8]) -> Result<usize, Outer> {\n",
+            "    check(items)?;\n",
+            "    let len = Ok(items.len());\n",
+            "    len\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bindings_of_values_that_may_be_errors_stay_sites() {
+        let source_text = concat!(
+            "/// Loads the size.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn size(cached: bool) -> Result<u8, Outer> {\n",
+            "    let r = if cached { Ok(1) } else { load(2) };\n",
+            "    Ok(r?)\n",
+            "}\n",
+            "\n",
+            "/// Runs the steps.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn run_steps(steps: &[Step]) -> Result<(), Error> {\n",
+            "    check(steps)?;\n",
+            "    let mut result = Ok(());\n",
+            "    for step in steps {\n",
+            "        if let Err(error) = step.run() {\n",
+            "            result = Err(error);\n",
+            "        }\n",
+            "    }\n",
+            "    result\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:9: `r?` forwards `r`, bound from an `if`, which `errors-doc` can't attribute; \
+                 confirm that `# Errors` documents its errors with `// yscope-linter: \
+                 allow(errors-doc-opaque): <reason>` on its statement, or name its source, such \
+                 as with `.map_err(..)`",
+                "28:5: `result` returns an error whose source can't be traced, which `errors-doc` \
+                 can't attribute; confirm that `# Errors` documents its errors with `// \
+                 yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its \
+                 source, such as with `.map_err(..)`",
+            ]
+        );
+    }
+
+    #[test]
+    fn forwarded_from_values_of_an_always_ok_binding_is_unneeded() {
+        let confirmed =
+            format!("    let r: Result<u8, Inner> = Ok(1);\n    r?; {ALLOW}\n    Ok(())\n");
+        assert_eq!(
+            finished(&values_subject(true, &confirmed)),
+            [
+                "9:1: `subject` has no opaque site at its own depth, so `## Forwarded from \
+                 values` documents no error that leaves it; remove the subsection",
+                "15:9: LNT003 this suppression of errors-doc-opaque covers no finding on line 15; \
+                 remove it",
+            ]
+        );
+    }
 }
