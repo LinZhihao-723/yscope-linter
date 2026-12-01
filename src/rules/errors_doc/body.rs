@@ -566,9 +566,8 @@ enum Recursion {
 /// `|..| Type::ctor(..)` is.
 #[derive(Debug, Clone)]
 struct ClosureBinding {
-    /// The position of the closure's first `|`, which identifies it, or of the start of the
-    /// constructor fn's path.
-    position: Position,
+    /// What the binding binds.
+    kind: ClosureBindingKind,
 
     /// The errors the closure's body evaluates to, with its parameters hiding outer bindings, when
     /// the closure is used as an error mapper, or as an error factory when all of them are built.
@@ -582,21 +581,29 @@ struct ClosureBinding {
     /// forwards where the fn runs its value as a future, as in `c().await` after
     /// `let c = || load().boxed();`, where it is the callee of `load` rather than of `boxed`.
     future_tail_callee: Option<Callee>,
+}
 
-    /// The errors that the closure's value returns directly, such as `Error::A` for
-    /// `|| Err(Error::A)`, which a call of the closure that isn't unwrapped returns, if there are
-    /// some and all of them are known.
-    value_errors: Option<Vec<Spellings>>,
+/// What a [`ClosureBinding`] binds.
+#[derive(Debug, Clone)]
+enum ClosureBindingKind {
+    /// A closure.
+    Closure {
+        /// The position of the closure's first `|`, which identifies it.
+        position: Position,
 
-    /// The explicit conversion that the closure's body is, as [`BodyScanner::explicit_conversion`]
-    /// finds it, which a call of the closure as an error factory makes, such as the conversion of
-    /// `|| Outer::from(Error::A)` into `Outer`.
-    conversion: Option<Mapping>,
+        /// The errors that the closure's value returns directly, such as `Error::A` for
+        /// `|| Err(Error::A)`, which a call of the closure that isn't unwrapped returns, if there
+        /// are some and all of them are known.
+        value_errors: Option<Vec<Spellings>>,
 
-    /// Whether the binding is of a constructor fn's path rather than of a closure, as
-    /// [`BodyScanner::constructor_path_binding`] finds it, so that no closure of the body is at
-    /// [`Self::position`].
-    is_fn_path: bool,
+        /// The explicit conversion that the closure's body is, as
+        /// [`BodyScanner::explicit_conversion`] finds it, which a call of the closure as an error
+        /// factory makes, such as the conversion of `|| Outer::from(Error::A)` into `Outer`.
+        conversion: Option<Mapping>,
+    },
+
+    /// A type's constructor fn path, as [`BodyScanner::constructor_path_binding`] finds it.
+    ConstructorPath,
 }
 
 /// A `let` closure that a call by name in a return position unwrapped, with how the errors that
@@ -941,7 +948,7 @@ struct SpawnedTask {
 
 /// The result of a traced task that runs a closure or an async block of the body, bound with `let`,
 /// as [`BodyScanner::scope_result_bindings`] keeps it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ScopeResult {
     /// The position of the closure's first `|` or of the async block's `async`.
     position: Position,
@@ -2394,16 +2401,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if let Some(ident) = expr_path.path.get_ident() {
             let name = ident.to_string();
             if let Some(closure_binding) = self.closure_bindings.get(&name) {
-                if closure_binding.is_fn_path {
-                    return closure_binding.tail_callee.clone().map_or(
-                        TaskSource::Unknown,
-                        |callee| TaskSource::Call {
+                return match closure_binding.kind {
+                    ClosureBindingKind::Closure { position, .. } => TaskSource::Scope { position },
+                    ClosureBindingKind::ConstructorPath => closure_binding
+                        .tail_callee
+                        .clone()
+                        .map_or(TaskSource::Unknown, |callee| TaskSource::Call {
                             call_binding: CallBinding::unadapted(callee),
-                        },
-                    );
-                }
-                return TaskSource::Scope {
-                    position: closure_binding.position,
+                        }),
                 };
             }
             if let Some(call_binding) = self.call_bindings.get(&name) {
@@ -2542,16 +2547,18 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// The errors that `call` returns directly if it calls a closure bound with `let` and isn't
     /// unwrapped, as [`Self::classify_let_closure_call`] describes, as
-    /// [`ClosureBinding::value_errors`] holds them, or [`None`] otherwise.
+    /// [`ClosureBindingKind::Closure`] holds them, or [`None`] otherwise.
     fn closure_value_errors(&self, call: &syn::ExprCall) -> Option<Vec<Spellings>> {
         let syn::Expr::Path(expr_path) = peel_parens(&call.func) else {
             return None;
         };
         let ident = expr_path.path.get_ident()?;
-        self.closure_bindings
-            .get(&ident.to_string())?
-            .value_errors
-            .clone()
+        let ClosureBindingKind::Closure { value_errors, .. } =
+            &self.closure_bindings.get(&ident.to_string())?.kind
+        else {
+            return None;
+        };
+        value_errors.clone()
     }
 
     /// # Returns
@@ -2760,7 +2767,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return None;
         };
         let name = expr_path.path.get_ident()?.to_string();
-        let position = self.closure_bindings.get(&name)?.position;
+        let ClosureBindingKind::Closure { position, .. } = self.closure_bindings.get(&name)?.kind
+        else {
+            return None;
+        };
         if !self.nested_scopes.is_empty() {
             return None;
         }
@@ -3554,13 +3564,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Classifies the value of `inner?`, the expression `expr` whose value leaves the fn at `site`:
     /// the operand of an outer `?`, or a tail or `return` value, such as `return x?`, whose value
-    /// is the `Result` inside `x`. It forwards the timed-out call when `inner`'s chain starts with
-    /// `timeout(_, x)` or `timeout_at(_, x)`, also behind future wrappers, as [`chain_root`] finds
-    /// it, and runs `x` in place, as [`Self::classify_in_place_async`] describes, when it is an
-    /// async block, also behind a future wrapper, as [`run_async_block`] finds it. It is an opaque
-    /// site otherwise, unless `inner` is an `Err(..)` value, which diverges at the inner `?` and so
-    /// leaves no `Result` to return. The result of a traced task, which [`Self::classify_fallible`]
-    /// classifies before, is never such an opaque site.
+    /// is the `Result` inside `x`. It forwards the timed-out call when `inner` runs `timeout(_, x)`
+    /// or `timeout_at(_, x)`, as [`timed_out_future`] finds it, also run by `block_on(..)`, such as
+    /// `rt.block_on(timeout(d, f))`, or else when `inner`'s chain starts with such a call, also
+    /// behind future wrappers, as [`chain_root`] finds it. It runs `x` in place, as
+    /// [`Self::classify_in_place_async`] describes, when it is an async block, also behind a future
+    /// wrapper, as [`run_async_block`] finds it. It is an opaque site otherwise, unless `inner` is
+    /// an `Err(..)` value, which diverges at the inner `?` and so leaves no `Result` to return. The
+    /// result of a traced task, which [`Self::classify_fallible`] classifies before, is never such
+    /// an opaque site.
     fn classify_inner_try(&mut self, expr: &syn::Expr, inner_try: &syn::ExprTry, site: Site) {
         let root = chain_root(&inner_try.expr);
         let timed_out_call = timed_out_future(&inner_try.expr).or_else(|| match &*root {
@@ -3797,11 +3809,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     position,
                     is_named: false,
                 });
-            } else if let Some(closure_binding) = self.named_closure_binding(arg)
-                && !closure_binding.is_fn_path
+            } else if let Some(ClosureBinding {
+                kind: ClosureBindingKind::Closure { position, .. },
+                ..
+            }) = self.named_closure_binding(arg)
             {
                 callee.passed_scopes.push(PassedScope {
-                    position: closure_binding.position,
+                    position: *position,
                     is_named: true,
                 });
             }
@@ -4790,7 +4804,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   `Err(too_large())` builds, as [`Self::resolve_helper`] resolves it, are returned directly
     ///   too. The helper returns an error rather than a `Result`, so it can't fail and is never a
     ///   callee to forward.
-    /// * A value, such as `Err(error)` or `Err(error.into())`, is an opaque site.
+    /// * An operator expression, or a name bound to one, such as `Err(a + b)` or `Err(total)` after
+    ///   `let total = a + b;`, is returned directly as the fn's own error type when the `Err(..)`
+    ///   is returned from the fn itself, not at a `?` or in a scope being unwrapped, as
+    ///   [`Self::builds_own_error`] decides.
+    /// * Any other value, such as `Err(error)` or `Err(error.into())`, is an opaque site.
     /// * An unknown helper is an opaque site too, unless the helper call's errors are all unknown.
     ///   That call is a `HelperError` instead, of the type that [`Self::helper_error_type`] finds.
     fn record_err_call(&mut self, call: &syn::ExprCall, site: Site) {
@@ -4905,9 +4923,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// # Returns
     ///
     /// The explicit conversion of the value of the error factory that `expr` calls after peeling
-    /// `.await` and parentheses, as [`ClosureBinding::conversion`] holds it, such as the conversion
-    /// into `Outer` of `too_large()` after `let too_large = || Outer::from(Error::TooLarge);`, or
-    /// [`None`] if `expr` calls no error factory or the factory's value isn't converted.
+    /// `.await` and parentheses, as [`ClosureBindingKind::Closure`] holds it, such as the
+    /// conversion into `Outer` of `too_large()` after
+    /// `let too_large = || Outer::from(Error::TooLarge);`, or [`None`] if `expr` calls no error
+    /// factory or the factory's value isn't converted.
     fn factory_conversion(&self, expr: &syn::Expr) -> Option<Mapping> {
         let syn::Expr::Call(call) = peel_await_and_parens(expr) else {
             return None;
@@ -4923,7 +4942,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if !closure_binding.error_set.is_built() {
             return None;
         }
-        closure_binding.conversion.clone()
+        let ClosureBindingKind::Closure { conversion, .. } = &closure_binding.kind else {
+            return None;
+        };
+        conversion.clone()
     }
 
     /// Classifies `helper_call`, the argument of the `Err(..)` at `position` that leaves the fn at
@@ -5845,7 +5867,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             TaskSource::Call { call_binding } => {
                 let call_binding = CallBinding {
-                    adaptor: adaptor.compose(call_binding.adaptor.clone()),
+                    adaptor: adaptor.compose(call_binding.adaptor),
                     ..call_binding
                 };
                 self.call_bindings.insert(name, call_binding);
@@ -5934,15 +5956,16 @@ impl<'ast> BodyScanner<'_, 'ast> {
             })
         };
         let closure_binding = ClosureBinding {
-            position: closure_position(closure),
+            kind: ClosureBindingKind::Closure {
+                position: closure_position(closure),
+                value_errors: (!value_error_set.has_value)
+                    .then(|| value_error_set.into_resolved_errors())
+                    .flatten(),
+                conversion: self.explicit_conversion(&closure.body),
+            },
             error_set,
             tail_callee: tail_callee(self.callee_of(closure_result(closure))),
             future_tail_callee: tail_callee(self.callee_in(closure_result(closure), true)),
-            value_errors: (!value_error_set.has_value)
-                .then(|| value_error_set.into_resolved_errors())
-                .flatten(),
-            conversion: self.explicit_conversion(&closure.body),
-            is_fn_path: false,
         };
         self.facts.closure_names.insert(name.clone());
         self.closure_bindings.insert(name, closure_binding);
@@ -6003,7 +6026,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return self
                 .closure_bindings
                 .get(&ident.to_string())
-                .filter(|closure_binding| closure_binding.is_fn_path)
+                .filter(|closure_binding| {
+                    matches!(closure_binding.kind, ClosureBindingKind::ConstructorPath)
+                })
                 .cloned();
         }
         if is_conversion_fn(init) {
@@ -6014,7 +6039,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return None;
         }
         Some(ClosureBinding {
-            position: span::start_position(expr_path.span()),
+            kind: ClosureBindingKind::ConstructorPath,
             error_set: self.classify_constructor(
                 path,
                 &syn::punctuated::Punctuated::new(),
@@ -6022,9 +6047,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             ),
             tail_callee: self.path_callee(&expr_path.path, false),
             future_tail_callee: self.path_callee(&expr_path.path, true),
-            value_errors: None,
-            conversion: None,
-            is_fn_path: true,
         })
     }
 
@@ -15063,6 +15085,35 @@ mod tests {
                 ],
             ),
             (
+                "let h = tokio::spawn(work());\nstd::pin::pin!(timeout(d, \
+                 Box::pin(h))).await???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
+        for body in [
+            "timeout(d, h).await???;\nOk(())",
+            "let h = tokio::spawn(work(), 1);\ntimeout(d, h).await???;\nOk(())",
+            "let mut h = tokio::spawn(work());\nh = other();\ntimeout(d, h).await???;\nOk(())",
+            "let h = tokio::spawn(work());\ntimeout(d, h).await.map(f)???;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), ["forward timeout"], "{body}");
+            assert_eq!(sites_of(&source_text).len(), 2, "{body}");
+        }
+    }
+
+    #[test]
+    fn task_handles_run_under_an_adapted_or_blocked_on_timeout_are_traced() {
+        for (body, expected) in [
+            (
                 "let h = tokio::task::spawn_blocking(|| load());\ntimeout(d, h).await.map_err(|_| \
                  Error::Timeout)???;\nOk(())",
                 vec![
@@ -15085,6 +15136,51 @@ mod tests {
                 vec!["forward work", "direct tokio::task::JoinError"],
             ),
             (
+                "let h = tokio::spawn(work());\ntimeout(d, h).await.unwrap()??;\nOk(())",
+                vec!["forward work", "direct tokio::task::JoinError"],
+            ),
+            (
+                "let h = tokio::spawn(work());\ntimeout(d, h).await.context(\"c\")???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout in context",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\ntimeout(d, h).await.inspect(f)???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\ntimeout(d, h).await.inspect_err(f)???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\nfutures::executor::block_on(timeout(d, \
+                 h))???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\nblock_on(rt, timeout(d, h))???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+            (
                 "let h = tokio::spawn(work());\nrt.block_on(timeout(d, h))???;\nOk(())",
                 vec![
                     "forward work",
@@ -15096,16 +15192,6 @@ mod tests {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), expected, "{body}");
             assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
-        }
-        for body in [
-            "timeout(d, h).await???;\nOk(())",
-            "let h = tokio::spawn(work(), 1);\ntimeout(d, h).await???;\nOk(())",
-            "let mut h = tokio::spawn(work());\nh = other();\ntimeout(d, h).await???;\nOk(())",
-            "let h = tokio::spawn(work());\ntimeout(d, h).await.map(f)???;\nOk(())",
-        ] {
-            let source_text = subject(body);
-            assert_eq!(obligations_of(&source_text), ["forward timeout"], "{body}");
-            assert_eq!(sites_of(&source_text).len(), 2, "{body}");
         }
     }
 
@@ -15147,6 +15233,16 @@ mod tests {
             (
                 "let h = tokio::spawn(work());\nlet h = h.await.unwrap();\nh",
                 vec!["2:22 forward work"],
+            ),
+            (
+                "let h = tokio::spawn(work());\nlet r = h.await.expect(\"no \
+                 panic\").map_err(Error::Work);\nr?;\nOk(())",
+                vec!["4:2 either work Error::Work"],
+            ),
+            (
+                "let h = tokio::spawn(work().map_err(Error::Work));\nlet r = h.await.expect(\"no \
+                 panic\").context(\"c\");\nr?;\nOk(())",
+                vec!["4:2 forward work in context"],
             ),
             (
                 "let h = tokio::spawn(async move { load().await });\nlet r = \
@@ -15204,6 +15300,15 @@ mod tests {
             (
                 "rt.block_on(timeout(d, async { load().await }))??;\nOk(())",
                 vec!["2:49 forward load", "2:48 forward timeout"],
+            ),
+            (
+                "block_on(timeout(d, async { load().await }))??;\nOk(())",
+                vec!["2:46 forward load", "2:45 forward timeout"],
+            ),
+            (
+                "match timeout(d, load()).await.inspect_err(f) {\n    Ok(r) => r,\n    Err(_) => \
+                 Err(Error::Timeout),\n}",
+                vec!["2:18 forward load", "4:15 direct Error::Timeout"],
             ),
             (
                 "while let Ok(r) = timeout(d, load()).await {\n    r?;\n}\nOk(())",
@@ -15280,6 +15385,11 @@ mod tests {
                 "let r = match x { Some(v) => Ok(v), None => panic!(\"none\") };\nr?;\nOk(())",
                 vec![],
             ),
+            (
+                "let r = match x { Some(v) => unsafe { Ok(v) }, None => panic!(\"none\") \
+                 };\nr?;\nOk(())",
+                vec![],
+            ),
             ("let r = Ok(1);\nr", vec![]),
             ("let r = Ok(1);\nr.context(\"c\")?;\nOk(())", vec![]),
             (
@@ -15304,6 +15414,32 @@ mod tests {
             assert_eq!(obligations_of(&source_text), Vec::<String>::new(), "{body}");
             assert_eq!(sites_of(&source_text), ["3:2"], "{body}");
         }
+    }
+
+    #[test]
+    fn shadowed_operator_and_task_result_bindings_end_with_their_scope() {
+        for (body, expected) in [
+            (
+                "let total = a + b;\nlet c = |total: u8| total;\nErr(total)",
+                vec!["4:1 direct Error"],
+            ),
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet r = \
+                 h.await.unwrap();\nlet r = other();\nr",
+                vec!["4:9 forward other"],
+            ),
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet r = \
+                 h.await.unwrap();\nlet c = |r: u8| r;\nr",
+                vec!["2:35 forward load"],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(positioned_obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
+        let source_text = subject("let total = a + b;\nlet total = load();\nErr(total)");
+        assert!(!obligations_of(&source_text).contains(&"direct Error".to_owned()));
     }
 
     #[test]

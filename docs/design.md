@@ -1444,13 +1444,13 @@ the statement:
 * A type's constructor fn path (`let to_error = DecodeError::new;`, `constructor_path_binding`): a
   path without a qualified self type that `is_type_constructor_path` accepts, the test that
   `classify_constructor` uses for `T::ctor(..)`, other than a conversion fn (`is_conversion_fn`), is
-  a `ClosureBinding` with `is_fn_path` set, checked before `fn_path_binding`. Its position is the
-  path's start, which `scope_index` doesn't hold, so `called_let_closure` never unwraps it; its
+  a `ClosureBinding` of kind `ClosureBindingKind::ConstructorPath`, checked before
+  `fn_path_binding`. It has no closure position, so `called_let_closure` never unwraps it; its
   `error_set` is `classify_constructor`'s for an argument-less call; and its callees are
   `path_callee`'s. So it builds, maps and forwards as `|e| DecodeError::new(e)` does. `task_source`
-  gives a `TaskSource::Call` of its callee, since a `TaskSource::Scope` at its position would be
-  dropped by `unwrap_scope`, and `with_passed_scopes` passes it as no scope. A plain name bound to
-  such a binding clones it. `facts.closure_names` doesn't get it.
+  gives a `TaskSource::Call` of its callee, since it has no scope for a `TaskSource::Scope`, and
+  `with_passed_scopes` passes it as no scope. A plain name bound to such a binding clones it.
+  `facts.closure_names` doesn't get it.
 * A value that is always `Ok(..)` (`is_always_ok`: an `Ok(..)` call, a block whose tail is one, or
   an `if` with an `else` or a `match` whose every branch is one or diverges, with at least one that
   is), bound to a name that can't be assigned again (`is_immutable_ident`) without an `else`, goes
