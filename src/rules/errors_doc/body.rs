@@ -875,6 +875,16 @@ enum RewrappedBinding {
     SpawnedTask(SpawnedTask),
 }
 
+/// What `let name = init;` binds `name` to when `init` calls a helper, as
+/// [`BodyScanner::record_helper_binding`] records it.
+enum HelperBinding {
+    /// The error that an error-building helper builds.
+    Error,
+
+    /// The error that an error factory or any other helper may build, or a `Result` it may return.
+    ErrorOrResult,
+}
+
 /// What a traced spawned task runs.
 #[derive(Debug, Clone)]
 enum TaskSource {
@@ -5477,10 +5487,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// # Returns
     ///
-    /// Whether the helper is an error-building helper. Any other helper, including an error
-    /// factory, whose value may be a constructor call that returns a `Result`, may return a
-    /// `Result` instead, so the caller binds `name` to the call too.
-    fn record_helper_binding(&mut self, name: String, init: &syn::Expr, helper: Callee) -> bool {
+    /// What `name` is bound to: [`HelperBinding::ErrorOrResult`] for an error factory, whose value
+    /// may be a constructor call that returns a `Result`, and for any other helper that isn't
+    /// error-building, so the caller binds `name` to the call too.
+    fn record_helper_binding(
+        &mut self,
+        name: String,
+        init: &syn::Expr,
+        helper: Callee,
+    ) -> HelperBinding {
         if let Some(errors) = self
             .classify_error(init, HelperMode::Builder)
             .into_resolved_errors()
@@ -5494,14 +5509,18 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 peel_conversions(init),
                 syn::Expr::Call(call) if self.named_closure_binding(&call.func).is_some()
             );
-            return !is_factory_call;
+            return if is_factory_call {
+                HelperBinding::ErrorOrResult
+            } else {
+                HelperBinding::Error
+            };
         }
         let helper_error = HelperErrorBinding {
             helper: helper.spellings,
             error_type: self.helper_error_type(init, false),
         };
         self.helper_error_bindings.insert(name, helper_error);
-        false
+        HelperBinding::ErrorOrResult
     }
 
     /// Records the binding of `local` to a closure, also behind the future wrappers that
@@ -5585,8 +5604,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         .insert(name, CallBinding::unadapted(callee));
                 }
             } else if let Some(helper) = self.helper_callee(init) {
-                if !self.record_helper_binding(name.clone(), init, helper)
-                    && local_init.diverge.is_none()
+                if matches!(
+                    self.record_helper_binding(name.clone(), init, helper),
+                    HelperBinding::ErrorOrResult
+                ) && local_init.diverge.is_none()
                 {
                     self.record_call_binding(name, init, is_typed);
                 }
@@ -11234,6 +11255,24 @@ mod tests {
             assert_eq!(
                 obligations_of(&with_factory),
                 ["helper-error too_large ?"],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn bindings_of_error_factory_names_inside_their_use_keep_the_factory() {
+        const FACTORY: &str = "let too_large = || Error::TooLarge { max };\n";
+        for body in [
+            "x.ok_or_else(|| {\nlet too_large = || other();\ntoo_large()\n})?;\nOk(())",
+            "Err({\nlet too_large = || other();\ntoo_large()\n})",
+            "Err(match x {\nSome(too_large) => too_large(),\nNone => too_large(),\n})",
+            "while let Some(too_large) = x {\nreturn Err(too_large());\n}\nOk(())",
+        ] {
+            let source_text = subject(&format!("{FACTORY}{body}"));
+            assert_eq!(
+                obligations_of(&source_text),
+                ["direct Error::TooLarge"],
                 "`{body}`"
             );
         }
