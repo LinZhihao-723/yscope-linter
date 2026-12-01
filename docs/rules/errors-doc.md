@@ -883,9 +883,9 @@ An unqualified name, such as the `transport_error` of `transport_error(..)` or t
   around it that declares a fn of that name. A fn of a nested module, such as one in a
   `#[cfg(test)] mod tests`, is out of scope.
 * No parameter of the fn and no local binding in effect at the name has that name. A `let`, a `for`
-  pattern, a `match` arm's pattern, an `if let` pattern and a closure's parameter shadow the fn from
-  their binding until their block, loop, arm or closure ends, so the initializer of
-  `let wrap = wrap(e);` still names the fn.
+  pattern, a `match` arm's pattern, an `if let` or `while let` pattern and a closure's parameter
+  shadow the fn from their binding until their block, loop, arm or closure ends, so the initializer
+  of `let wrap = wrap(e);` still names the fn.
 
 Any other unqualified name is resolved as one that the file doesn't declare, such as a mapper that
 the rule can't resolve:
@@ -2723,8 +2723,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   required under `Returned directly`. Make every branch an error to have them checked. A binding of
   the factory's name inside the `Err(..)` argument or the `.ok_or_else(|| ..)` closure that calls
   it, such as a `let`, a `match` arm or an `if let` pattern, as in
-  `Err(match x { Some(f) => f(), None => f() })`, or a `while let` pattern around the call, doesn't
-  hide the factory, so the call is read as building the factory's error. Rename the inner binding.
+  `Err(match x { Some(f) => f(), None => f() })`, doesn't hide the factory, so the call is read as
+  building the factory's error. Rename the inner binding.
 * An adaptor applied to an awaited async block, as in `async { load().await }.await.map_err(..)`,
   also behind a [future wrapper](#future-wrappers), is read as building its mapped errors
   directly, so the fn is told to add ``* [`Error::Io`] if ..`` under `Returned directly` instead of
@@ -2769,8 +2769,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   callee, so the collected value is an opaque site, and a bullet for `fs::read` is stale. A `match`
   on a call of such a binding that passes the error on, as in
   `match read(p) { Err(e) => return Err(e), .. }`, has an opaque site at `Err(e)` beside the call's
-  finding. A name that the rule doesn't know as a local binding, such as one that a `while let`
-  pattern binds, is taken as a fn path when a `let` binds it and the `let`'s name is called.
+  finding. A name that the rule doesn't know as a local binding, such as one that a `select!` arm
+  binds, is taken as a fn path when a `let` binds it and the `let`'s name is called.
 * An async block bound with `let` and passed to a call by name, as in
   `let fut = async { .. }; call(fut)`, isn't unwrapped: its calls are nested callees, and its errors
   aren't required. Pass the block inline.
@@ -2800,9 +2800,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   through, so the call forwards `timeout` or `block_in_place`, and the outer `?` of
   `timeout(d, fut).await??` is an opaque site. Pass an async block or a closure, as in
   `timeout(d, async { fut.await }).await??` or `block_in_place(|| compute())`.
-* The bindings of `while let` patterns and of `select!` arms don't shadow a same-file fn, so
-  `while let Some(wrap) = rx.recv() { load().map_err(wrap)?; }` maps into what the file's `wrap`
-  builds. Rename the binding.
+* The bindings of `select!` arms don't shadow a same-file fn, so the `load().map_err(wrap)?` of an
+  arm `Some(wrap) = rx.recv() => ..` maps into what the file's `wrap` builds. Rename the binding.
 * The scope of an unqualified name is read from the file's inline modules only. A fn of a module
   around the calling fn is in scope without a `use super::*;`, and a `use` of a nested module's fn,
   as in `use inner::wrap;`, isn't followed, so such a name is resolved as one that the file doesn't

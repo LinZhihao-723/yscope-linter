@@ -1605,9 +1605,9 @@ owner is that name; and when no fn fits a qualified path, every fn with that nam
 `free_fns(name)` is empty when `is_local_binding(name)` holds, that is when a parameter, a name a
 parameter's pattern binds (`pattern_param_names`), a `value_origins` entry or a `let` closure has
 that name, and is `FileIndex::free_fns_in_scope(name, &fn_item.module_path)` otherwise. The walk
-binds a `let` from its statement to the end of its block, and a `for`, `match` arm, `if let` or
-closure parameter pattern for its body (`with_bound_names`), so a lookup during the walk sees the
-bindings in effect at the name. `callable_path`, `helper_fns`, `qualified_helper` and
+binds a `let` from its statement to the end of its block, and a `for`, `match` arm, `if let`,
+`while let` or closure parameter pattern for its body (`with_bound_names`), so a lookup during the
+walk sees the bindings in effect at the name. `callable_path`, `helper_fns`, `qualified_helper` and
 `fn_path_binding` all read it.
 
 The error-building and pass-through helpers need more, so that the rule never guesses which fn runs.
@@ -3133,8 +3133,8 @@ Matching:
   `timeout(d, fut).await??` is an opaque site.
 * Scope is read from inline modules only: `free_fns_in_scope` takes a fn of an enclosing module
   without a `use super::*;`, doesn't follow a `use` of a nested module's fn, and takes a fn item in
-  another fn's body as in scope module-wide. `while let` patterns and `select!` arm bindings aren't
-  in `value_origins`, so they don't shadow a same-file fn.
+  another fn's body as in scope module-wide. `select!` arm bindings aren't in `value_origins`, so
+  they don't shadow a same-file fn.
 * A constructor wrapped in a variant and returned directly, `Err(E::V(String::new()))`, keeps the
   constructor as its primary spelling, so the suggestion names ``[`String`], as [`E::V`]``. Only a
   mapper's `as` targets start at the wrapper (`Spellings::target_paths`).
@@ -3154,7 +3154,7 @@ Matching:
   name is missed. Only `let name = <fn path>;` binds a fn path: an alias of a callable parameter or
   of a `let` closure is followed nowhere and forwards the alias, a binding of a fn path passed by
   name (`.map(read)`) names no callee, and a name that `value_origins` misses, such as one a
-  `while let` binds, is taken as a fn path. An async block bound with `let` and passed by name
+  `select!` arm binds, is taken as a fn path. An async block bound with `let` and passed by name
   (`let fut = async { .. }; call(fut)`) isn't unwrapped, since only closures have `let` bindings
   that keep their position, so its calls are nested callees.
 * The heuristic of [Closures passed to calls](#closures-passed-to-calls) assumes that a function

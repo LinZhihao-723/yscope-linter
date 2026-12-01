@@ -2005,7 +2005,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             syn::Expr::Block(expr_block) => self.classify_block_value(&expr_block.block, site),
             syn::Expr::Unsafe(expr_unsafe) => self.classify_block_value(&expr_unsafe.block, site),
             syn::Expr::If(expr_if) => {
-                let bound_names = self.if_let_bound_names(expr_if);
+                let bound_names = self.let_condition_bound_names(&expr_if.cond);
                 let err_bindings = self.if_let_err_bindings(expr_if);
                 self.with_bound_names(bound_names, |body_scanner| {
                     body_scanner.with_err_bindings(err_bindings, true, |body_scanner| {
@@ -4925,10 +4925,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// # Returns
     ///
-    /// The names that the patterns of `expr_if`'s `let` expressions bind, as
-    /// [`Self::pattern_bound_names`] finds them.
-    fn if_let_bound_names(&self, expr_if: &syn::ExprIf) -> Vec<BoundName> {
-        let_chain(&expr_if.cond)
+    /// The names that the patterns of the `let` expressions of the condition `cond` of an `if` or a
+    /// `while` bind, as [`Self::pattern_bound_names`] finds them.
+    fn let_condition_bound_names(&self, cond: &syn::Expr) -> Vec<BoundName> {
+        let_chain(cond)
             .into_iter()
             .flat_map(|expr_let| self.pattern_bound_names(&expr_let.pat, &expr_let.expr))
             .collect()
@@ -5952,7 +5952,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             self.visit_attribute(attr);
         }
         self.visit_expr(&expr_if.cond);
-        let bound_names = self.if_let_bound_names(expr_if);
+        let bound_names = self.let_condition_bound_names(&expr_if.cond);
         let err_bindings = self.if_let_err_bindings(expr_if);
         self.with_bound_names(bound_names, |body_scanner| {
             body_scanner.with_err_bindings(err_bindings, true, |body_scanner| {
@@ -5962,6 +5962,20 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         if let Some((_, else_branch)) = &expr_if.else_branch {
             self.visit_expr(else_branch);
         }
+    }
+
+    fn visit_expr_while(&mut self, expr_while: &'node syn::ExprWhile) {
+        for attr in &expr_while.attrs {
+            self.visit_attribute(attr);
+        }
+        if let Some(label) = &expr_while.label {
+            self.visit_label(label);
+        }
+        self.visit_expr(&expr_while.cond);
+        let bound_names = self.let_condition_bound_names(&expr_while.cond);
+        self.with_bound_names(bound_names, |body_scanner| {
+            body_scanner.visit_block(&expr_while.body);
+        });
     }
 
     /// Records the path as a mention.
@@ -8677,6 +8691,11 @@ mod tests {
             ),
             (
                 "",
+                "while let Some(wrap) = mappers.next() { load().map_err(wrap)?; }",
+                unknown_mapper,
+            ),
+            (
+                "",
                 "match mapper { Some(wrap) => load().map_err(wrap)?, None => 0 };",
                 unknown_mapper,
             ),
@@ -8721,6 +8740,7 @@ mod tests {
             "{\n    let wrap = mapper();\n}\nload().map_err(wrap)?;",
             "for wrap in mappers {}\nload().map_err(wrap)?;",
             "if let Some(wrap) = mapper {}\nload().map_err(wrap)?;",
+            "while let Some(wrap) = mappers.next() {}\nload().map_err(wrap)?;",
             "let c = |wrap: Mapper| wrap;\nload().map_err(wrap)?;",
         ] {
             let source_text =
@@ -10088,6 +10108,11 @@ mod tests {
                 ["2:29 Closure", "5:16"],
             ),
             (
+                "let r = inner(1);\nif r.is_err() { warn(); }\nwhile let Some(r) = next() { r?; \
+                 }\nOk(())",
+                ["2:29 Closure", "5:31"],
+            ),
+            (
                 "let r = inner(1);\nif r.is_err() { warn(); }\nmatch a {\n    Some(r) => { r?; \
                  }\n    None => {}\n}\nOk(())",
                 ["2:29 Closure", "6:19"],
@@ -10101,12 +10126,6 @@ mod tests {
             );
             assert_eq!(sites_of(&source_text), expected_sites, "`{call}`");
         }
-        let source_text = subject(&format!(
-            "{inner}let r = inner(1);\nif r.is_err() {{ warn(); }}\nwhile let Some(r) = next() {{ \
-             r?; }}\nOk(())"
-        ));
-        assert_eq!(obligations_of(&source_text), ["forward store"]);
-        assert_eq!(sites_of(&source_text), ["2:29 Closure"]);
     }
 
     #[test]
@@ -11619,6 +11638,7 @@ mod tests {
             "{factory}too_large = other;\nErr(too_large())",
             "{factory}match x {\nSome(too_large) => Err(too_large()),\nNone => Ok(()),\n}",
             "{factory}let f = |too_large| Err(too_large());\nf(1)",
+            "{factory}while let Some(too_large) = x {\nreturn Err(too_large());\n}\nOk(())",
             "{\n{factory}}\nErr(too_large())",
         ] {
             let with_factory = subject(&body.replace("{factory}", FACTORY));
@@ -11648,7 +11668,6 @@ mod tests {
             "x.ok_or_else(|| {\nlet too_large = || other();\ntoo_large()\n})?;\nOk(())",
             "Err({\nlet too_large = || other();\ntoo_large()\n})",
             "Err(match x {\nSome(too_large) => too_large(),\nNone => too_large(),\n})",
-            "while let Some(too_large) = x {\nreturn Err(too_large());\n}\nOk(())",
         ] {
             let source_text = subject(&format!("{FACTORY}{body}"));
             assert_eq!(

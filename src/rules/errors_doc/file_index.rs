@@ -518,7 +518,7 @@ pub struct HelperFn<'ast> {
 
     /// The index of the inline module the fn is declared in, as [`FileIndex::free_fns_in_scope`]
     /// reads it.
-    pub module_index: usize,
+    module_index: usize,
 
     pub sig: &'ast syn::Signature,
     pub block: &'ast syn::Block,
