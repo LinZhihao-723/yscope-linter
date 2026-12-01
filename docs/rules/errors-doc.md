@@ -868,6 +868,9 @@ mapping, and each bullet there must name a function whose errors the body forwar
   as an in-place scope under `.map_err(f)` without the `let` does.
 * An awaited callable parameter, such as `fut.await?` with
   `fut: impl Future<Output = Result<..>>`, which forwards `fut`.
+* A future wrapper around any of these, such as `Box::pin(call()).await?` or
+  `let f = call().boxed(); f.await?`, which forwards what it wraps, as [Future
+  wrappers](#future-wrappers) describes.
 * `.map_err(f)`, `.context(..)` and `.with_context(..)`, which map the call's error. See [The `as`
   clause](#the-as-clause).
 * Methods that keep the receiver's error: `.map(..)`, `.inspect(..)` and `.inspect_err(..)`.
@@ -1409,9 +1412,9 @@ The fix adds ``* [`Error::Closed`] if the client is closed.`` under `Returned di
   findings are at the call, as for a closure written in it, also under an error adaptor at the call,
   unlike a `let` closure that the fn calls by name itself, as in `attempt()?`, which [Closures
   called by name](#closures-called-by-name) describes;
-* an async block written in the call, such as `self.spawn_body(async move { .. })`, also behind
-  `Box::pin(..)` or `.boxed()`, and a closure whose body is one, but not an async block bound with
-  `let` and passed by name;
+* an async block written in the call, such as `self.spawn_body(async move { .. })`, also behind a
+  [future wrapper](#future-wrappers), such as `Box::pin(..)` or `.boxed()`, and a closure whose body
+  is one, but not an async block bound with `let` and passed by name;
 * a closure passed to a call inside an unwrapped closure, as in `outer(|| inner(|| load()))`, as
   long as each call is in a return position.
 
@@ -1570,11 +1573,10 @@ are attributed by fixed rules:
   names a callable parameter, such as `spawn_blocking(compute)` with a `compute` of the file. A
   closure or an async block, such as `spawn(async move { .. })` or `spawn_blocking(move || ..)`, is
   unwrapped like one that runs in place: its exits are documented in the fn's subsections. The
-  future wrappers `.instrument(..)`, `.in_current_span()`, `.with_subscriber(..)`,
-  `.with_current_subscriber()`, `.boxed()`, `.boxed_local()` and `Box::pin(..)` around what the task
-  runs don't count, so `spawn(run_indexer(cfg).in_current_span())` forwards `run_indexer` too. A
-  task that runs anything else, such as a field or an imported fn named by an unqualified path, is
-  an opaque site.
+  [future wrappers](#future-wrappers) around what the task runs don't count, so
+  `spawn(run_indexer(cfg).in_current_span())` forwards `run_indexer` too. A task that runs anything
+  else, such as a field, an imported fn named by an unqualified path, or a closure or an async block
+  inside a macro's arguments, as in `spawn(pin!(async { .. }))`, is an opaque site.
 * **Traceable** means: the spawn fn or method is called with one argument, the call is the awaited
   or joined expression itself, as in `tokio::spawn(..).await`, or is bound with `let` and awaited or
   joined in the same fn, also through a reference, as in `(&mut handle).await`, and the `.await` or
@@ -1614,12 +1616,91 @@ it carries: a handle that the fn receives as a parameter or reads from a field, 
 collection, the result of a `JoinSet`'s `join_next()`, and the handle of a spawn call with several
 arguments.
 
+### Future wrappers
+
+A future wrapper turns a future into another one with the same output. These are the wrappers, also
+nested in any order, as in `Box::pin(x.boxed())`:
+
+* `Box::pin(x)` and `Box::new(x)`;
+* `pin!(x)`, `std::pin::pin!(x)` and `core::pin::pin!(x)`;
+* `x.boxed()` and `x.boxed_local()`;
+* `x.instrument(..)`, `x.in_current_span()`, `x.with_subscriber(..)` and
+  `x.with_current_subscriber()`.
+
+A wrapped future is the future `x` it wraps, so a wrapper is never a callee: it adds no errors, and
+a bullet for it, such as ``[`Box::pin`]'s errors.``, is stale. This holds wherever the rule meets a
+future:
+
+* awaited, as in `Box::pin(call()).await?` or a tail `call().boxed().await`;
+* under an error adaptor, before or after the `.await`, as in `Box::pin(call()).await.context(..)?`;
+* bound with `let` and awaited later, as in `let f = Box::pin(call()); f.await?`;
+* in a `match` or an `if let` on the awaited value that passes the error on, as in
+  `match Box::pin(call()).await { Err(e) => Err(e), .. }`;
+* among the futures of `try_join!(..)`, `timeout(..)` and `block_on(..)`;
+* around an async block passed to a call, as [Closures passed to a
+  call](#closures-passed-to-a-call) describes;
+* around what a spawned task runs, as [Spawned tasks](#spawned-tasks) describes.
+
+```rust
+/// Prepares the children.
+///
+/// # Returns
+///
+/// The prepared children on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`Box::pin`]'s errors.
+pub async fn prepare(submission: Submission) -> Result<Vec<PreparedChild>, Error> {
+    let mut children = Vec::new();
+    let prepared_child_future = Box::pin(PreparedChild::create(submission));
+    children.push(prepared_child_future.await?);
+    let checked = Box::pin(check(&children)).await.map_err(Error::Check);
+    checked?;
+    Ok(children)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:11:1: DOC002 errors-doc: "[`Box::pin`]'s errors" names a function whose errors `prepare` never forwards
+example.rs:15:46: DOC002 errors-doc: `prepare` forwards errors from `PreparedChild::create`, but `Forwarded from calls` has no bullet for it; add "* [`PreparedChild::create`]'s errors."
+example.rs:17:12: DOC002 errors-doc: `prepare` maps errors from `check` into [`Error::Check`], but `Forwarded from calls` has no bullet for it; add "* [`check`]'s errors, as [`Error::Check`]."
+```
+
+The fix replaces the `Box::pin` bullet with ``* [`PreparedChild::create`]'s errors.`` and
+``* [`check`]'s errors, as [`Error::Check`].``: an adaptor maps the wrapped future's errors as it
+maps the call without the wrapper, so the bullet takes the same `as` clause, also when the adaptor
+is inside the wrapper, as in `Box::pin(check(&children).map_err(Error::Check)).await?`.
+
+What the wrapped future is decides what the wrapper forwards:
+
+* A call or a macro forwards its callee, as without the wrapper.
+* A binding of a call forwards the call, as in `let f = load(); Box::pin(f).await?`.
+* A callable parameter forwards the parameter, as `fut.await?` does, so `Box::pin(fut).await?` with
+  `fut: impl Future<Output = Result<..>>` forwards `fut`.
+* An async block awaited directly runs in place, as `async { .. }.await` does, so
+  `Box::pin(async { .. }).await?` needs bullets for the block's calls and errors, and none for
+  `Box::pin`.
+* Anything else is an [opaque site](#opaque-sites): a parameter that isn't callable, a field or a
+  binding of a value, as in `Box::pin(self.fut).await?` or `let f = Box::pin(fut); f.await?`, and an
+  async block bound with `let`, as in `let f = Box::pin(async { .. }); f.await?`, as
+  `let f = async { .. }; f.await?` is.
+
+`Box::new(..)` around a closure, as in `retry(Box::new(|| ping()))`, boxes a callable, not a future,
+so the closure isn't unwrapped. A boxed call of the fn itself, such as
+`Box::pin(self.walk(child)).await?` in `walk`, is [recursion](#recursion), and needs no bullet.
+`tokio::pin!(f);` is a statement that pins `f` under its own name, so `f` stays the binding it was.
+
 ### Opaque sites
 
 Some errors leave the fn from a source the rule can't name. Each place where one does is an opaque
 site:
 
-* `?` on a variable or a field, such as `self.pending?`, or on an index or a dereference.
+* `?` on a variable or a field, such as `self.pending?`, or on an index or a dereference, also
+  behind a [future wrapper](#future-wrappers), such as `Box::pin(self.fut).await?`.
 * An awaited task handle that the rule can't trace to its spawn call, as [Spawned
   tasks](#spawned-tasks) lists, such as the `handle` parameter of `handle.await?`.
 * The outer `?` of `x??`, except for `timeout(..)` and a traced task, and a returned `x?`, such as a
@@ -2322,7 +2403,7 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
 ## Migrating
 
 A section may get new findings from the rules for closures passed to calls, `let` closures called by
-name, spawned tasks and pass-through helpers:
+name, spawned tasks, future wrappers and pass-through helpers:
 
 * For a closure or an async block passed to a call in a return position, add a bullet for each call
   and error that leaves the closure, beside the call's bullet, with the call's `as` clause. Where
@@ -2343,6 +2424,14 @@ name, spawned tasks and pass-through helpers:
   `## Forwarded from values` back under `## Forwarded from calls`, and remove a bullet for the spawn
   fn. Remove the `allow(errors-doc-opaque)` on the `.await` or `.join()` statement, which is now
   reported as unused, and `## Forwarded from values` if nothing else needs it.
+* For a [future wrapper](#future-wrappers) around an awaited, bound or matched call, replace the
+  wrapper's bullet, such as ``[`Box::pin`]'s errors.``, with a bullet for the wrapped call, with the
+  `as` clause of its adaptor. For an async block that the fn awaits behind a wrapper, or passes to a
+  call behind `Box::new(..)` or a tracing wrapper such as `.instrument(..)`, add a bullet for each
+  call and error that leaves the block. For a wrapper around a value that isn't a call, a binding of
+  one or a callable parameter, such as `Box::pin(self.fut).await?` or
+  `let f = Box::pin(async { .. }); f.await?`, confirm the new opaque site, or await the async block
+  in place.
 * For a helper that isn't a pass-through helper any more, such as an `async` one or a `self.`
   method, replace the call's plain bullet and the heads of the helper's errors with one bullet for
   the call with those errors as its `as` targets. For an error-building helper that doesn't qualify,
@@ -2376,7 +2465,18 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * A fn path passed to a call as a callable, such as `Self::init` in `get_or_try_init(Self::init)`,
   isn't unwrapped: it is another spelling of the call, which a bullet for either documents.
 * Closures and async blocks inside macro bodies, such as those of `select!` arms or `try_join!`
-  futures, aren't unwrapped when passed to a call.
+  futures, aren't unwrapped when passed to a call. So an async block or a closure inside `pin!(..)`
+  isn't unwrapped when it is passed to a call, and a task that runs one is an opaque site. Use
+  `Box::pin(..)` there. Awaited directly or by `try_join!`, as in `pin!(async { .. }).await?`, the
+  block runs in place.
+* A [future wrapper](#future-wrappers) around an async block bound with `let`, as in
+  `let f = Box::pin(async { .. }); f.await?`, is an opaque site, as an async block bound with `let`
+  is. Await the block in place instead. The value of a closure that returns a wrapped async block,
+  as in `let c = || Box::pin(async { .. }); c().await?`, and an error adaptor on an awaited wrapped
+  async block, as in `Box::pin(async { .. }).await.context(..)?`, still forward the wrapper beside
+  the block's calls, so they need a bullet for `Box::pin`.
+* Future wrappers are matched by name, so a fn's own `boxed()`, `instrument(..)` or `pin!` is taken
+  as a wrapper, and `x.boxed()?` classifies `x`.
 * An awaited spawn call with several arguments is an untraced task, also when one of them is a
   closure, as in `tokio_retry::Retry::spawn(strategy, || async { .. }).await`, whose closure stays
   nested. A custom `spawn(..)` or `spawn_blocking(..)` with one argument is traced as a task, and a

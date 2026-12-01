@@ -231,6 +231,42 @@ its name or code.
 > [Closures called by name](docs/rules/errors-doc.md#closures-called-by-name).
 
 > [!IMPORTANT]
+> [#28](https://github.com/y-scope/yscope-linter/issues/28) treats a future wrapped in
+> `Box::pin(..)`, `Box::new(..)`, `pin!(..)`, `.boxed()`, `.boxed_local()` or a tracing wrapper
+> such as `.instrument(..)` as the future it wraps, with one list of wrappers for awaited futures,
+> async blocks passed to calls and spawned tasks. A run that passed before may fail:
+>
+> * An awaited, `let`-bound, matched or spawned wrapped call forwards the call, mapped as its
+>   adaptor maps it, so `let f = Box::pin(PreparedChild::create(s)); f.await?` requires
+>   ``[`PreparedChild::create`]'s errors.``, and `Box::pin(load()).await.map_err(Error::Io)?`
+>   requires ``[`load`]'s errors, as [`Error::Io`].``. A bullet for the wrapper, such as
+>   ``[`Box::pin`]'s errors.``, ``[`boxed`]'s errors.``, ``[`std::pin::pin!`]'s errors.`` or
+>   ``[`instrument`]'s errors.``, is stale, and a finding for a tail wrapped call moves to the
+>   call's name.
+> * `Box::pin(..)`, `.boxed()` and the other wrappers around a value that isn't a call, a binding of
+>   one or a callable parameter, such as `Box::pin(self.fut).await?` or
+>   `let f = Box::pin(fut); f.await?` on a parameter that isn't callable, are now `DOC005` opaque
+>   sites, where they forwarded the wrapper. So is an async block behind a wrapper bound with `let`,
+>   as in `let f = Box::pin(async { .. }); f.await?`.
+> * An async block awaited behind a wrapper, as in `Box::pin(async { .. }).await?`, runs in place:
+>   its calls and errors need bullets, its opaque sites are at the fn's own depth, and a bullet for
+>   the wrapper is stale.
+> * An async block passed to a call behind `Box::new(..)` or a tracing wrapper, as in
+>   `retry(Box::new(async { .. }))` or `retry(async { .. }.instrument(span))`, is now unwrapped too,
+>   so its calls and errors need bullets.
+> * A task that runs a closure or an async block inside `pin!(..)`, as in
+>   `tokio::spawn(pin!(async { .. })).await??`, is an opaque site, where it forwarded
+>   `std::pin::pin!`.
+> * A boxed call of the fn itself, such as `Box::pin(self.walk(child)).await?` in `walk`, is
+>   recursion, so a bullet for `Box::pin` or for the fn is stale.
+>
+> To migrate: replace each wrapper's bullet with a bullet for the wrapped call, with the `as` clause
+> of its adaptor; add bullets for the calls and errors of the async blocks that are now unwrapped;
+> and confirm the new opaque sites, or await a bound async block in place. See [Future
+> wrappers](docs/rules/errors-doc.md#future-wrappers) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >
