@@ -201,6 +201,39 @@ impl fmt::Display for SymbolPath {
 
 /// # Returns
 ///
+/// Whether `path` is rooted: it starts with `::`, `crate` or `super`.
+pub fn is_rooted_syn_path(path: &syn::Path) -> bool {
+    path.leading_colon.is_some()
+        || path
+            .segments
+            .first()
+            .is_some_and(|segment| segment.ident == "crate" || segment.ident == "super")
+}
+
+/// # Returns
+///
+/// Whether the path written in doc text `text` is rooted: after the disambiguator and the
+/// qualified self that [`SymbolPath::parse`] rewrites, it starts with `::`, `crate` or `super`.
+pub fn is_rooted_text(text: &str) -> bool {
+    let mut text = text.trim();
+    if let Some((disambiguator, rest)) = text.split_once('@')
+        && is_identifier(disambiguator)
+    {
+        text = rest;
+    }
+    let Some(rewritten) = rewrite_qualified_self(text) else {
+        return false;
+    };
+    let rewritten = rewritten.trim_start();
+    rewritten.starts_with("::")
+        || rewritten
+            .split("::")
+            .next()
+            .is_some_and(|first| matches!(first.trim(), "crate" | "super"))
+}
+
+/// # Returns
+///
 /// Whether `name` is in upper camel case: it starts with an uppercase letter and has no underscore.
 pub fn is_upper_camel_case(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase) && !name.contains('_')
@@ -325,6 +358,38 @@ mod tests {
             "<Server as Trait",
         ] {
             assert_eq!(SymbolPath::parse(text), None, "parsing `{text}`");
+        }
+    }
+
+    #[test]
+    fn rooted_paths_start_with_a_leading_colon_crate_or_super() {
+        for text in [
+            "crate::store::load",
+            "super::load",
+            "::std::fs::read",
+            "fn@crate::load",
+            "<Server as crate::Loader>::load",
+        ] {
+            assert!(is_rooted_text(text), "`{text}`");
+        }
+        for text in [
+            "self::load",
+            "load",
+            "storage::load",
+            "crates::load",
+            "<Server as Loader>::load",
+        ] {
+            assert!(!is_rooted_text(text), "`{text}`");
+        }
+        for (text, is_rooted) in [
+            ("crate::store::load", true),
+            ("super::load", true),
+            ("::std::fs::read", true),
+            ("self::load", false),
+            ("storage::load", false),
+        ] {
+            let syn_path: syn::Path = syn::parse_str(text).expect("valid path");
+            assert_eq!(is_rooted_syn_path(&syn_path), is_rooted, "`{text}`");
         }
     }
 

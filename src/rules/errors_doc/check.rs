@@ -11,6 +11,7 @@ use crate::file_context::FileContext;
 use crate::rules::RuleId;
 use crate::rules::errors_doc::body;
 use crate::rules::errors_doc::body::BodyFacts;
+use crate::rules::errors_doc::body::CalleeSpellings;
 use crate::rules::errors_doc::body::Mapping;
 use crate::rules::errors_doc::body::Obligation;
 use crate::rules::errors_doc::body::ObligationKind;
@@ -531,10 +532,10 @@ impl FnCheck<'_, '_> {
                     .kind
                     .callee()
                     .into_iter()
-                    .flat_map(Spellings::paths)
-                    .map(move |path| KeyedPath {
+                    .flat_map(CalleeSpellings::paths)
+                    .map(move |callee_path| KeyedPath {
                         key: obligation_index,
-                        path,
+                        path: &callee_path.path,
                     })
             })
             .collect();
@@ -774,8 +775,8 @@ impl FnCheck<'_, '_> {
         };
         state.reported_directs.insert(bullet_index);
         let replacement = MappedCall {
-            callee: callee.primary().clone(),
-            suggestion: self.call_suggestion(callee.primary(), &requirement),
+            callee: callee.primary().path.clone(),
+            suggestion: self.call_suggestion(&callee.primary().path, &requirement),
         };
         match state
             .mapped_placements
@@ -1233,7 +1234,7 @@ impl FnCheck<'_, '_> {
             .map(|(error_key, _)| error_key.obligation_index)
             .min()?;
         let kind = &obligations[obligation_index].kind;
-        let callee = kind.callee()?.primary();
+        let callee = &kind.callee()?.primary().path;
         let requirement = self.call_requirement(kind)?;
         Some(MappedCall {
             callee: callee.clone(),
@@ -1347,8 +1348,8 @@ impl FnCheck<'_, '_> {
         !self.facts.nested_callees.iter().any(|nested_callee| {
             self.fn_item
                 .scope
-                .matches_exactly(nested_callee, documented)
-                || self.is_loosely_paired(nested_callee, documented)
+                .matches_exactly(&nested_callee.path, documented)
+                || self.is_loosely_paired(&nested_callee.path, documented)
         })
     }
 
@@ -1439,14 +1440,15 @@ impl FnCheck<'_, '_> {
             .kind
             .callee()
             .zip(self.call_requirement(&obligation.kind))?;
+        let callee = &callee.primary().path;
         if obligation.is_unresolved_closure_value {
             return Some(Finding {
                 position: obligation.position,
                 message: format!(
                     "can't tell whether `{}` can fail: add \"{}\"{} if it can, or declare the \
                      closure's return type, as in `|..| -> T {{ .. }}`, if it can't",
-                    callee.primary(),
-                    self.call_suggestion(callee.primary(), &requirement),
+                    callee,
+                    self.call_suggestion(callee, &requirement),
                     placeholder_hint(&requirement)
                 ),
             });
@@ -1466,9 +1468,9 @@ impl FnCheck<'_, '_> {
             position: obligation.position,
             message: format!(
                 "{}, but `{}` has no bullet for it; add \"{}\"{}{option_hint}",
-                self.describe_call(&obligation.kind, callee.primary(), false),
+                self.describe_call(&obligation.kind, callee, false),
                 SubsectionKind::ForwardedFromCalls.title(),
-                self.call_suggestion(callee.primary(), &requirement),
+                self.call_suggestion(callee, &requirement),
                 placeholder_hint(&requirement)
             ),
         })
@@ -1722,15 +1724,15 @@ enum ObligationKey<'check> {
         mapping: &'check Mapping,
     },
     Forward {
-        callee: &'check Spellings,
+        callee: &'check CalleeSpellings,
         mapping: &'check Mapping,
     },
     Either {
-        callee: &'check Spellings,
+        callee: &'check CalleeSpellings,
         errors: &'check Vec<Spellings>,
     },
     EitherUnknown {
-        callee: &'check Spellings,
+        callee: &'check CalleeSpellings,
     },
     HelperError {
         helper: &'check Spellings,
