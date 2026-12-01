@@ -1154,6 +1154,11 @@ the operand of `?`, the fn's tail or a `return` value, directly or through a blo
 * The same holds for a call bound with `let` whose value leaves the fn later, as in
   `let r = inner(1); r?`, as for an in-place scope bound with `let`, which [What
   forwards](#what-forwards) describes.
+* The same holds for a call whose error a `match` or an `if let` on it passes on, such as
+  `match inner(1) { Err(e) => return Err(e), .. }` or `if let Err(e) = inner(1) { return Err(e); }`.
+  The same `match` on a binding of the call, as in
+  `let r = inner(1); match r { Err(e) => return Err(e), .. }`, forwards only the call in the
+  closure's value, as [What forwards](#what-forwards) describes.
 * It holds recursively: a `let` closure called in a return position inside a closure that is part of
   the fn is unwrapped too, whether that closure is an unwrapped `let` closure, a closure that runs
   in place, a closure passed to a call in a return position or what a traced spawned task runs. So
@@ -2437,8 +2442,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * A closure that runs in place, or a `let` closure called by name, keeps its `?` sites and `return`s
   to itself, and their errors aren't required, when its call isn't itself in a return position.
   Examples:
-  * Its result is bound with `let` and handled:
-    `let result = (|| ..)(); if let Err(e) = result { .. }`.
+  * Its result is bound with `let` and passed on by a `match` or an `if let`:
+    `let result = (|| ..)(); if let Err(e) = result { return Err(e); }`.
   * Its call is under `.context(..)`, `.with_context(..)` or `.map_err(..)`, as in
     `(|| ..)().context(..)?` or `inner(1).context(..)?`, or the value of `let result = inner(1);`
     leaves the fn under one, as in `return result.context(..)`. Only the call in the closure's value

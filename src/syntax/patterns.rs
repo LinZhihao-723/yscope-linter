@@ -1,4 +1,4 @@
-//! The names that patterns bind.
+//! The names that patterns bind, and the patterns of `let` conditions.
 
 /// # Returns
 ///
@@ -8,6 +8,23 @@ pub fn idents(pat: &syn::Pat) -> Vec<String> {
     let mut idents = Vec::new();
     collect_idents(pat, &mut idents);
     idents
+}
+
+/// # Returns
+///
+/// The patterns of the `let` expressions of the condition `cond` of an `if` or a `while`, also in a
+/// `&&` chain.
+pub fn let_condition_patterns(cond: &syn::Expr) -> Vec<&syn::Pat> {
+    match cond {
+        syn::Expr::Let(expr_let) => vec![&*expr_let.pat],
+        syn::Expr::Paren(expr_paren) => let_condition_patterns(&expr_paren.expr),
+        syn::Expr::Binary(expr_binary) if matches!(expr_binary.op, syn::BinOp::And(_)) => {
+            let mut patterns = let_condition_patterns(&expr_binary.left);
+            patterns.extend(let_condition_patterns(&expr_binary.right));
+            patterns
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Adds the names that `pat` binds to `idents`, as [`idents`] describes.
