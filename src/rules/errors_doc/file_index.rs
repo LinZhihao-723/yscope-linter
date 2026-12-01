@@ -47,6 +47,9 @@ pub struct FileIndex<'ast> {
     /// The `(original, alias)` pairs of `use .. as ..` renames and `type .. = ..` aliases.
     aliases: Vec<(String, String)>,
 
+    /// The `(original, alias)` pairs of `type .. = ..` aliases.
+    type_aliases: Vec<(String, String)>,
+
     /// The names of every `type .. = ..` alias and the names that `use .. as ..` renames import.
     alias_names: HashSet<String>,
 
@@ -218,6 +221,23 @@ impl<'ast> FileIndex<'ast> {
         QualifierLinks::new(
             self.trait_names.iter().chain(imported_only).cloned(),
             self.aliases.iter().cloned(),
+        )
+    }
+
+    /// Builds the qualifier links of the file for calls, as [`Self::qualifier_links`] does, without
+    /// the `use .. as ..` renames, which the resolution of a call's path follows already.
+    ///
+    /// # Returns
+    ///
+    /// The file's qualifier links for calls.
+    pub fn call_qualifier_links(&self) -> QualifierLinks {
+        let imported_only = self
+            .imported_names
+            .iter()
+            .filter(|name| self.identifier_counts.get(*name).copied() == Some(1));
+        QualifierLinks::new(
+            self.trait_names.iter().chain(imported_only).cloned(),
+            self.type_aliases.iter().cloned(),
         )
     }
 
@@ -571,8 +591,9 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         if let syn::Type::Path(type_path) = &*item_type.ty
             && let Some(original) = type_path.path.segments.last()
         {
-            self.aliases
-                .push((original.ident.to_string(), item_type.ident.to_string()));
+            let alias = (original.ident.to_string(), item_type.ident.to_string());
+            self.aliases.push(alias.clone());
+            self.type_aliases.push(alias);
         }
         syn::visit::visit_item_type(self, item_type);
     }

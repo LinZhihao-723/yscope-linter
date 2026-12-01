@@ -968,7 +968,8 @@ fn width_flag_decides_where_a_suppression_reason_ends() {
             "a.rs:10:5: LNT003 unused-suppression: this suppression of errors-doc covers no \
              finding on line 11; remove it",
             "a.rs:14:15: DOC002 errors-doc: `run` forwards errors from `record`, but `Forwarded \
-             from calls` has no bullet for it; add \"* [`record`]'s errors.\""
+             from calls` has no bullet for it; add \"* [`<type>::record`]'s errors.\", with the \
+             method's type or trait in place of `<type>`"
         ]
     );
 }
@@ -1064,7 +1065,8 @@ fn errors_doc_opaque_confirmations_are_independent_of_errors_doc() {
             "a.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc-opaque covers no \
              finding on line 10; remove it",
             "a.rs:10:30: DOC002 errors-doc: `messages` forwards errors from `load`, but \
-             `Forwarded from calls` has no bullet for it; add \"* [`load`]'s errors.\"",
+             `Forwarded from calls` has no bullet for it; add \"* [`<type>::load`]'s errors.\", \
+             with the method's type or trait in place of `<type>`",
         ]
     );
 }
@@ -1554,7 +1556,8 @@ fn statement_allow_covers_findings_inside_an_unwrapped_closure() {
         stdout_lines(&run(&directory, &["a.rs"], "")),
         [
             "a.rs:10:32: DOC002 errors-doc: `start` forwards errors from `start_job`, but \
-             `Forwarded from calls` has no bullet for it; add \"* [`start_job`]'s errors.\""
+             `Forwarded from calls` has no bullet for it; add \"* [`<type>::start_job`]'s \
+             errors.\", with the method's type or trait in place of `<type>`"
         ]
     );
 
@@ -1608,13 +1611,14 @@ fn statement_allow_on_the_call_covers_a_let_closure_passed_by_name() {
         [
             format!(
                 "a.rs:{position}: DOC002 errors-doc: `start` forwards errors from `create_job`, \
-                 but `Forwarded from calls` has no bullet for it; add \"* [`create_job`]'s \
-                 errors.\""
+                 but `Forwarded from calls` has no bullet for it; add \"* \
+                 [`<type>::create_job`]'s errors.\", with the method's type or trait in place of \
+                 `<type>`"
             ),
             format!(
                 "a.rs:{position}: DOC002 errors-doc: `start` forwards errors from `start_job`, \
-                 but `Forwarded from calls` has no bullet for it; add \"* [`start_job`]'s \
-                 errors.\""
+                 but `Forwarded from calls` has no bullet for it; add \"* [`<type>::start_job`]'s \
+                 errors.\", with the method's type or trait in place of `<type>`"
             ),
             format!(
                 "a.rs:{position}: DOC002 errors-doc: `start` returns [`Error::Closed`] directly, \
@@ -1694,8 +1698,9 @@ fn statement_allow_on_the_call_covers_a_let_closure_called_by_name() {
         [
             format!(
                 "a.rs:{position}: DOC002 errors-doc: `start` forwards errors from `create_job`, \
-                 but `Forwarded from calls` has no bullet for it; add \"* [`create_job`]'s \
-                 errors.\""
+                 but `Forwarded from calls` has no bullet for it; add \"* \
+                 [`<type>::create_job`]'s errors.\", with the method's type or trait in place of \
+                 `<type>`"
             ),
             format!(
                 "a.rs:{position}: DOC002 errors-doc: `start` returns [`Error::Closed`] directly, \

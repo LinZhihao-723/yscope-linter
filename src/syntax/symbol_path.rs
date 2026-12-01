@@ -107,6 +107,19 @@ impl SymbolPath {
 
     /// # Returns
     ///
+    /// The first segment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the path has no segment, which every factory function rules out.
+    pub fn first(&self) -> &str {
+        self.segments
+            .first()
+            .expect("a symbol path has at least one segment")
+    }
+
+    /// # Returns
+    ///
     /// The second-to-last segment, or [`None`] for a one-segment path.
     pub fn qualifier(&self) -> Option<&str> {
         self.segments
@@ -129,6 +142,35 @@ impl SymbolPath {
         (self.segments.len() > 1).then(|| Self {
             segments: self.segments[..self.segments.len() - 1].to_vec(),
         })
+    }
+
+    /// # Returns
+    ///
+    /// Whether `self` is `suffix` inside modules: its last segments are the segments of `suffix`,
+    /// and each segment before them starts with a lowercase letter or `_`, as a module's name does.
+    pub fn is_inside_modules(&self, suffix: &Self) -> bool {
+        self.segments.ends_with(&suffix.segments)
+            && self.segments[..self.segments.len() - suffix.segments.len()]
+                .iter()
+                .all(|segment| {
+                    segment.starts_with(|first: char| first.is_lowercase() || first == '_')
+                })
+    }
+
+    /// # Returns
+    ///
+    /// The path with its first segment replaced by the segments of `prefix`, such as
+    /// `spider_core::JobState::try_from` for `JobState::try_from` and the prefix
+    /// `spider_core::JobState`.
+    pub fn with_first_replaced(&self, prefix: &Self) -> Self {
+        Self {
+            segments: prefix
+                .segments
+                .iter()
+                .chain(&self.segments[1..])
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Two type paths name the same type when their last segments are equal and, if both are
@@ -193,6 +235,12 @@ impl SymbolPath {
     }
 }
 
+impl fmt::Display for SymbolPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.segments.join("::"))
+    }
+}
+
 /// A symbol path with whether it was written rooted.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WrittenPath {
@@ -230,12 +278,6 @@ impl WrittenPath {
     }
 }
 
-impl fmt::Display for SymbolPath {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.segments.join("::"))
-    }
-}
-
 /// # Returns
 ///
 /// Whether `path` is rooted: it starts with `::`, `crate` or `super`.
@@ -249,8 +291,8 @@ pub fn is_rooted_syn_path(path: &syn::Path) -> bool {
 
 /// # Returns
 ///
-/// Whether the path written in doc text `text` is rooted: after the disambiguator and the
-/// qualified self that [`SymbolPath::parse`] rewrites, it starts with `::`, `crate` or `super`.
+/// Whether the path written in doc text `text` is rooted: after the disambiguator and the qualified
+/// self that [`SymbolPath::parse`] rewrites, it starts with `::`, `crate` or `super`.
 pub fn is_rooted_text(text: &str) -> bool {
     let mut text = text.trim();
     if let Some((disambiguator, rest)) = text.split_once('@')
@@ -396,6 +438,29 @@ mod tests {
         ] {
             assert_eq!(SymbolPath::parse(text), None, "parsing `{text}`");
         }
+    }
+
+    #[test]
+    fn paths_are_inside_modules_and_have_their_first_segment_replaced() {
+        assert!(path("db::store::load").is_inside_modules(&path("store::load")));
+        assert!(path("store::load").is_inside_modules(&path("store::load")));
+        assert!(path("_private::load").is_inside_modules(&path("load")));
+        assert!(!path("storage::Storage::load").is_inside_modules(&path("load")));
+        assert!(!path("store::load").is_inside_modules(&path("other::load")));
+        assert!(!path("load").is_inside_modules(&path("store::load")));
+        assert_eq!(path("JobState::try_from").first(), "JobState");
+        assert_eq!(
+            path("JobState::try_from")
+                .with_first_replaced(&path("spider_core::JobState"))
+                .to_string(),
+            "spider_core::JobState::try_from"
+        );
+        assert_eq!(
+            path("load")
+                .with_first_replaced(&path("a::load"))
+                .to_string(),
+            "a::load"
+        );
     }
 
     #[test]

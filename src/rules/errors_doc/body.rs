@@ -313,20 +313,6 @@ impl Spellings {
     ///
     /// # Returns
     ///
-    /// The spellings holding only `primary`.
-    fn new(primary: SymbolPath) -> Self {
-        Self {
-            paths: vec![primary],
-            error_type: None,
-            wrapper: None,
-            converted_from: None,
-        }
-    }
-
-    /// Factory function.
-    ///
-    /// # Returns
-    ///
     /// The spellings of an error value of `error_type`, holding only `primary`.
     fn of_error(primary: SymbolPath, error_type: Option<SymbolPath>) -> Self {
         Self {
@@ -459,12 +445,19 @@ impl CalleeSpellings {
     /// # Returns
     ///
     /// The paths of the spellings, as the spellings of a helper that builds an error.
-    fn to_spellings(&self) -> Spellings {
-        let mut spellings = Spellings::new(self.primary().path.clone());
-        for callee_path in &self.paths {
-            spellings.push(callee_path.path.clone());
+    fn into_spellings(self) -> Spellings {
+        let mut paths: Vec<SymbolPath> = Vec::new();
+        for callee_path in self.paths {
+            if !paths.contains(&callee_path.path) {
+                paths.push(callee_path.path);
+            }
         }
-        spellings
+        Spellings {
+            paths,
+            error_type: None,
+            wrapper: None,
+            converted_from: None,
+        }
     }
 }
 
@@ -3893,37 +3886,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     Recursion::No
                 };
                 let is_on_self = is_ident_path(peel_parens(&method_call.receiver), "self");
-                let spellings = if recursion == Recursion::Possible {
-                    CalleeSpellings::new(CalleePath {
-                        path: SymbolPath::parse(&format!("Self::{method}"))?,
-                        form: CallForm::OwnMethod,
-                        is_rooted: false,
-                    })
-                } else {
-                    let path = self.method_path(method_call);
-                    let form = if path.len() > 1 {
-                        CallForm::Path
-                    } else if !is_on_self {
-                        CallForm::Method
-                    } else if self.is_own_method_call(method_call) {
-                        CallForm::OwnMethod
-                    } else {
-                        CallForm::SelfMethod
-                    };
-                    let mut spellings = CalleeSpellings::new(CalleePath {
-                        path,
-                        form,
-                        is_rooted: false,
-                    });
-                    for chain_method in chain_methods(&method_call.receiver) {
-                        spellings.push(CalleePath {
-                            path: chain_method,
-                            form: CallForm::Method,
-                            is_rooted: false,
-                        });
-                    }
-                    spellings
-                };
+                let spellings = self.method_call_spellings(method_call, recursion)?;
                 let declared_return = if is_on_self {
                     self.self_method_return(&method, is_future || is_awaited)
                 } else {
@@ -3941,6 +3904,57 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             _ => None,
         }
+    }
+
+    /// Spells the callee of `method_call`, whose recursion is `recursion`:
+    ///
+    /// * A possibly recursive `self.name(..)` call, as [`Self::self_call_recursion`] decides, is
+    ///   spelled `Self::name`, an `OwnMethod`.
+    /// * A method of a query builder qualified by [`Self::method_path`] is a `Path`.
+    /// * A method of `self` is an `OwnMethod` if the file defines it for the fn's own type, as
+    ///   [`Self::is_own_method_call`] decides, and a `SelfMethod` otherwise.
+    /// * A method of any other receiver is a `Method`, and so are the earlier method calls of its
+    ///   chain, which are alternative spellings.
+    ///
+    /// # Returns
+    ///
+    /// The spellings, or [`None`] if `Self::name` isn't a path.
+    fn method_call_spellings(
+        &self,
+        method_call: &syn::ExprMethodCall,
+        recursion: Recursion,
+    ) -> Option<CalleeSpellings> {
+        let method = method_call.method.to_string();
+        if recursion == Recursion::Possible {
+            return Some(CalleeSpellings::new(CalleePath {
+                path: SymbolPath::parse(&format!("Self::{method}"))?,
+                form: CallForm::OwnMethod,
+                is_rooted: false,
+            }));
+        }
+        let path = self.method_path(method_call);
+        let form = if path.len() > 1 {
+            CallForm::Path
+        } else if !is_ident_path(peel_parens(&method_call.receiver), "self") {
+            CallForm::Method
+        } else if self.is_own_method_call(method_call) {
+            CallForm::OwnMethod
+        } else {
+            CallForm::SelfMethod
+        };
+        let mut spellings = CalleeSpellings::new(CalleePath {
+            path,
+            form,
+            is_rooted: false,
+        });
+        for chain_method in chain_methods(&method_call.receiver) {
+            spellings.push(CalleePath {
+                path: chain_method,
+                form: CallForm::Method,
+                is_rooted: false,
+            });
+        }
+        Some(spellings)
     }
 
     /// # Returns
@@ -5265,7 +5279,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 return false;
             };
             (
-                helper.spellings.to_spellings(),
+                helper.spellings.into_spellings(),
                 self.helper_error_type(built, converts),
             )
         };
@@ -6309,7 +6323,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             };
         }
         let helper_error = HelperErrorBinding {
-            helper: helper.spellings.to_spellings(),
+            helper: helper.spellings.into_spellings(),
             error_type: self.helper_error_type(init, false),
         };
         self.helper_error_bindings.insert(name, helper_error);

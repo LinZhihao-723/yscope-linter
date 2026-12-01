@@ -74,8 +74,8 @@ pub struct FnItem<'ast> {
     /// for a self type that isn't a path, or for a self type that is a type parameter of the impl.
     pub self_type_path: Option<WrittenPath>,
 
-    /// The trait that the impl the fn is a method of implements, as written, or the trait the fn
-    /// is declared in, by its name, or [`None`] outside a trait and a trait impl.
+    /// The trait that the fn's impl implements, as written, or the name of the trait that declares
+    /// the fn, or [`None`] outside a trait and a trait impl.
     pub trait_path: Option<WrittenPath>,
 
     /// The error type of the returned `Result`, as `own_error_type` finds it, with `Self` spelled

@@ -11,6 +11,8 @@ use crate::file_context::FileContext;
 use crate::rules::RuleId;
 use crate::rules::errors_doc::body;
 use crate::rules::errors_doc::body::BodyFacts;
+use crate::rules::errors_doc::body::CallForm;
+use crate::rules::errors_doc::body::CalleePath;
 use crate::rules::errors_doc::body::CalleeSpellings;
 use crate::rules::errors_doc::body::Mapping;
 use crate::rules::errors_doc::body::Obligation;
@@ -28,9 +30,14 @@ use crate::rules::errors_doc::errors_section::SubsectionKind;
 use crate::rules::errors_doc::file_index::FileIndex;
 use crate::rules::errors_doc::items;
 use crate::rules::errors_doc::items::FnItem;
+use crate::rules::errors_doc::resolve::PathResolver;
+use crate::rules::errors_doc::resolve::ResolvedCallee;
+use crate::rules::errors_doc::resolve::ResolvedPath;
+use crate::rules::errors_doc::symbol::Keyed;
 use crate::rules::errors_doc::symbol::KeyedPath;
 use crate::rules::errors_doc::symbol::Pairing;
 use crate::rules::errors_doc::symbol::QualifierLinks;
+use crate::rules::errors_doc::symbol::pair_by;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
 
@@ -82,6 +89,7 @@ impl Checker {
         let mut diagnostics = Vec::new();
         let file_index = FileIndex::build(syntax_tree);
         let qualifier_links = file_index.qualifier_links();
+        let call_qualifier_links = file_index.call_qualifier_links();
         for fn_item in items::collect(syntax_tree, self.skip_tests) {
             let doc_lines = doc_lines::collect(fn_item.attrs);
             let findings = match errors_section::parse(&doc_lines) {
@@ -91,12 +99,15 @@ impl Checker {
                 }
                 Some(section) => {
                     let facts = body::scan(&fn_item, &file_index);
+                    let resolver = PathResolver::new(&file_index, &fn_item);
                     let fn_check = FnCheck {
                         fn_item: &fn_item,
                         section: &section,
                         facts: &facts,
                         qualifier_links: &qualifier_links,
+                        call_qualifier_links: &call_qualifier_links,
                         file_index: &file_index,
+                        resolver: &resolver,
                     };
                     fn_check.findings()
                 }
@@ -121,6 +132,10 @@ impl Checker {
     }
 }
 
+/// The hint that follows a suggestion with the `<type>` placeholder of a method call on a receiver
+/// whose type `errors-doc` can't name.
+const TYPE_PLACEHOLDER_HINT: &str = ", with the method's type or trait in place of `<type>`";
+
 /// One mismatch, before it becomes a [`Diagnostic`].
 struct Finding {
     position: Position,
@@ -139,6 +154,12 @@ struct FnCheck<'check, 'ast> {
     facts: &'check BodyFacts,
     file_index: &'check FileIndex<'ast>,
     qualifier_links: &'check QualifierLinks,
+
+    /// The qualifier links that pair a call with a bullet in the second pass, as
+    /// [`FileIndex::call_qualifier_links`] builds them.
+    call_qualifier_links: &'check QualifierLinks,
+
+    resolver: &'check PathResolver<'check, 'ast>,
 }
 
 impl FnCheck<'_, '_> {
@@ -483,9 +504,10 @@ impl FnCheck<'_, '_> {
             )
     }
 
-    /// Pairs the body's errors with the heads of the direct bullets, and its callees with the call
-    /// bullets and with the direct bullets whose head names a function, with the two-pass rule of
-    /// [`crate::rules::errors_doc::symbol::SymbolScope::pair`].
+    /// Pairs the body's errors with the heads of the direct bullets, with the two-pass rule of
+    /// [`crate::rules::errors_doc::symbol::SymbolScope::pair`], and its callees with the call
+    /// bullets and with the direct bullets whose head names a function, as [`Self::pair_calls`]
+    /// pairs them.
     ///
     /// # Returns
     ///
@@ -507,7 +529,7 @@ impl FnCheck<'_, '_> {
                                     obligation_index,
                                     error_index,
                                 },
-                                path,
+                                item: path,
                             })
                         },
                     )
@@ -521,10 +543,10 @@ impl FnCheck<'_, '_> {
             .enumerate()
             .map(|(bullet_index, bullet)| KeyedPath {
                 key: bullet_index,
-                path: &bullet.head,
+                item: &bullet.head,
             })
             .collect();
-        let callee_facts: Vec<KeyedPath<'_, usize>> = obligations
+        let callee_facts: Vec<Keyed<usize, ResolvedCallee<'_>>> = obligations
             .iter()
             .enumerate()
             .flat_map(|(obligation_index, obligation)| {
@@ -533,35 +555,100 @@ impl FnCheck<'_, '_> {
                     .callee()
                     .into_iter()
                     .flat_map(CalleeSpellings::paths)
-                    .map(move |callee_path| KeyedPath {
+                    .map(move |callee_path| Keyed {
                         key: obligation_index,
-                        path: &callee_path.path,
+                        item: self.resolved_callee(callee_path),
                     })
             })
             .collect();
-        let call_docs: Vec<KeyedPath<'_, usize>> = self
+        let call_docs: Vec<Keyed<usize, ResolvedPath<'_>>> = self
             .section
             .call_bullets
             .iter()
             .enumerate()
-            .map(|(bullet_index, bullet)| KeyedPath {
+            .map(|(bullet_index, bullet)| Keyed {
                 key: bullet_index,
-                path: &bullet.callee,
+                item: self.resolved_bullet(&bullet.callee, bullet.is_rooted),
             })
             .collect();
-        let function_heads: Vec<KeyedPath<'_, usize>> = direct_docs
+        let function_heads: Vec<Keyed<usize, ResolvedPath<'_>>> = self
+            .section
+            .direct_bullets
             .iter()
-            .filter(|keyed_path| !is_upper_camel_case(keyed_path.path.last()))
-            .map(|keyed_path| KeyedPath {
-                key: keyed_path.key,
-                path: keyed_path.path,
+            .enumerate()
+            .filter(|(_, bullet)| !is_upper_camel_case(bullet.head.last()))
+            .map(|(bullet_index, bullet)| Keyed {
+                key: bullet_index,
+                item: self.resolved_bullet(&bullet.head, bullet.is_rooted),
             })
             .collect();
         Coverage {
             directs: scope.pair(&keyed_errors(false), &direct_docs, self.qualifier_links),
             mapped: scope.pair(&keyed_errors(true), &direct_docs, self.qualifier_links),
-            calls: scope.pair(&callee_facts, &call_docs, self.qualifier_links),
-            callee_heads: scope.pair(&callee_facts, &function_heads, self.qualifier_links),
+            calls: self.pair_calls(&callee_facts, &call_docs),
+            callee_heads: self.pair_calls(&callee_facts, &function_heads),
+        }
+    }
+
+    /// Pairs callees with bullets' paths with [`pair_by`]: first as [`PathResolver::matches_call`]
+    /// matches them, then as [`PathResolver::matches_linked`] matches them with
+    /// [`Self::call_qualifier_links`].
+    ///
+    /// # Returns
+    ///
+    /// The pairing.
+    fn pair_calls(
+        &self,
+        callees: &[Keyed<usize, ResolvedCallee<'_>>],
+        documented: &[Keyed<usize, ResolvedPath<'_>>],
+    ) -> Pairing<usize, usize> {
+        pair_by(
+            callees,
+            documented,
+            |callee, doc| self.resolver.matches_call(callee, doc),
+            |callee, doc| PathResolver::matches_linked(callee, doc, self.call_qualifier_links),
+        )
+    }
+
+    /// # Returns
+    ///
+    /// Whether the bullet's path `documented` documents `callee` in either pass of
+    /// [`Self::pair_calls`].
+    fn documents_callee(&self, callee: &CalleePath, documented: &ResolvedPath<'_>) -> bool {
+        let callee = self.resolved_callee(callee);
+        self.resolver.matches_call(&callee, documented)
+            || PathResolver::matches_linked(&callee, documented, self.call_qualifier_links)
+    }
+
+    /// # Type Parameters
+    ///
+    /// * `'callee` - The lifetime of the callee.
+    ///
+    /// # Returns
+    ///
+    /// `callee` with what its path resolves to.
+    fn resolved_callee<'callee>(&self, callee: &'callee CalleePath) -> ResolvedCallee<'callee> {
+        ResolvedCallee {
+            callee,
+            target: self.resolver.resolve_callee(callee),
+        }
+    }
+
+    /// # Type Parameters
+    ///
+    /// * `'path` - The lifetime of the bullet's path.
+    ///
+    /// # Returns
+    ///
+    /// The bullet's path `path`, rooted if `is_rooted` is set, with what it resolves to.
+    fn resolved_bullet<'path>(
+        &self,
+        path: &'path SymbolPath,
+        is_rooted: bool,
+    ) -> ResolvedPath<'path> {
+        ResolvedPath {
+            path,
+            target: self.resolver.resolve(path, is_rooted),
         }
     }
 
@@ -774,10 +861,7 @@ impl FnCheck<'_, '_> {
             return false;
         };
         state.reported_directs.insert(bullet_index);
-        let replacement = MappedCall {
-            callee: callee.primary().path.clone(),
-            suggestion: self.call_suggestion(&callee.primary().path, &requirement),
-        };
+        let replacement = self.mapped_call(callee.primary(), &requirement);
         match state
             .mapped_placements
             .iter_mut()
@@ -812,11 +896,20 @@ impl FnCheck<'_, '_> {
             [callee] => format!("{callee}'s errors"),
             _ => format!("the errors of {}", join_words(&callees)),
         };
+        let type_hint = if placement
+            .mapped_calls
+            .iter()
+            .any(|mapped_call| mapped_call.has_type_placeholder)
+        {
+            TYPE_PLACEHOLDER_HINT
+        } else {
+            ""
+        };
         Finding {
             position: bullet.position,
             message: format!(
                 "[`{}`] is what `{}` maps {whose_errors} into; replace the bullet with {} under \
-                 `{}`",
+                 `{}`{type_hint}",
                 bullet.head,
                 self.fn_item.name,
                 join_words(&suggestions),
@@ -930,9 +1023,9 @@ impl FnCheck<'_, '_> {
                     position: bullet.position,
                     message: format!(
                         "{}, but its bullet {}; write \"{}\"{}",
-                        self.describe_call(&obligation.kind, &bullet.callee, true),
+                        self.describe_call(&obligation.kind, &bullet.callee.to_string(), true),
                         describe_as_clause(bullet.as_targets.as_ref()),
-                        self.call_suggestion(&bullet.callee, &requirement),
+                        self.call_suggestion(&bullet.callee.to_string(), &requirement),
                         placeholder_hint(&requirement)
                     ),
                 })
@@ -1032,7 +1125,11 @@ impl FnCheck<'_, '_> {
             let descriptions: Vec<String> = paired
                 .iter()
                 .map(|obligation_index| {
-                    self.describe_call(&obligations[*obligation_index].kind, &bullet.callee, true)
+                    self.describe_call(
+                        &obligations[*obligation_index].kind,
+                        &bullet.callee.to_string(),
+                        true,
+                    )
                 })
                 .collect();
             if descriptions.is_empty() {
@@ -1120,7 +1217,7 @@ impl FnCheck<'_, '_> {
             if bullet.status != BulletStatus::Placed
                 || coverage.calls.paired_docs.contains(&bullet_index)
                 || state.reported_calls.contains(&bullet_index)
-                || !self.is_stale_forward(&bullet.callee)
+                || !self.is_stale_forward(bullet)
             {
                 continue;
             }
@@ -1130,14 +1227,16 @@ impl FnCheck<'_, '_> {
                 format!(
                     "\"{}'s errors\" names a function whose errors `{fn_name}` never forwards \
                      from a call; remove the bullet, or, if a value that `{fn_name}` forwards \
-                     carries them, move the bullet under `{}`",
+                     carries them, move the bullet under `{}`{}",
                     bullet.reference(),
-                    SubsectionKind::ForwardedFromValues.title()
+                    SubsectionKind::ForwardedFromValues.title(),
+                    self.spelling_hint(obligations, coverage, bullet)
                 )
             } else {
                 format!(
-                    "\"{}'s errors\" names a function whose errors `{fn_name}` never forwards",
-                    bullet.reference()
+                    "\"{}'s errors\" names a function whose errors `{fn_name}` never forwards{}",
+                    bullet.reference(),
+                    self.spelling_hint(obligations, coverage, bullet)
                 )
             };
             findings.push(Finding {
@@ -1234,12 +1333,21 @@ impl FnCheck<'_, '_> {
             .map(|(error_key, _)| error_key.obligation_index)
             .min()?;
         let kind = &obligations[obligation_index].kind;
-        let callee = &kind.callee()?.primary().path;
+        let callee = kind.callee()?.primary();
         let requirement = self.call_requirement(kind)?;
-        Some(MappedCall {
-            callee: callee.clone(),
-            suggestion: self.call_suggestion(callee, &requirement),
-        })
+        Some(self.mapped_call(callee, &requirement))
+    }
+
+    /// # Returns
+    ///
+    /// The call to `callee`, whose bullet must fit `requirement`, with the bullet that documents
+    /// it.
+    fn mapped_call(&self, callee: &CalleePath, requirement: &AsRequirement) -> MappedCall {
+        MappedCall {
+            callee: callee.display(),
+            suggestion: self.call_suggestion(&callee.suggested(), requirement),
+            has_type_placeholder: callee.form == CallForm::Method,
+        }
     }
 
     /// Finds a well-formed direct bullet, in either subsection, whose head names the callee of
@@ -1277,7 +1385,7 @@ impl FnCheck<'_, '_> {
                      replace the bullet with \"{}\" under `{}`",
                     bullet.head,
                     self.fn_item.name,
-                    self.call_suggestion(&bullet.head, &requirement),
+                    self.call_suggestion(&bullet.head.to_string(), &requirement),
                     SubsectionKind::ForwardedFromCalls.title()
                 ),
             });
@@ -1343,14 +1451,83 @@ impl FnCheck<'_, '_> {
     ///
     /// # Returns
     ///
-    /// Whether the callee is stale.
-    fn is_stale_forward(&self, documented: &SymbolPath) -> bool {
-        !self.facts.nested_callees.iter().any(|nested_callee| {
-            self.fn_item
-                .scope
-                .matches_exactly(&nested_callee.path, documented)
-                || self.is_loosely_paired(&nested_callee.path, documented)
-        })
+    /// Whether the callee of `bullet` is stale.
+    fn is_stale_forward(&self, bullet: &CallBullet) -> bool {
+        let documented = self.resolved_bullet(&bullet.callee, bullet.is_rooted);
+        !self
+            .facts
+            .nested_callees
+            .iter()
+            .any(|nested_callee| self.documents_callee(nested_callee, &documented))
+    }
+
+    /// Finds the spellings that the stale call bullet `bullet` may mean: those of the callees whose
+    /// last segment is the bullet's and that no call bullet documents, the callees of the
+    /// obligations first, in position order, then the nested callees, in the order of their
+    /// spellings, each spelling once.
+    ///
+    /// # Returns
+    ///
+    /// The hint that suggests the spellings, or nothing if there are none.
+    fn spelling_hint(
+        &self,
+        obligations: &[&Obligation],
+        coverage: &Coverage,
+        bullet: &CallBullet,
+    ) -> String {
+        let name = bullet.callee.last();
+        let paired: HashSet<usize> = coverage.calls.pairs.iter().map(|(fact, _)| *fact).collect();
+        let mut obligation_indices: Vec<usize> = (0..obligations.len())
+            .filter(|obligation_index| {
+                !paired.contains(obligation_index)
+                    && obligations[*obligation_index]
+                        .kind
+                        .callee()
+                        .is_some_and(|callee| callee.primary().path.last() == name)
+            })
+            .collect();
+        obligation_indices.sort_by_key(|obligation_index| obligations[*obligation_index].position);
+        let mut nested_callees: Vec<&CalleePath> = self
+            .facts
+            .nested_callees
+            .iter()
+            .filter(|nested_callee| {
+                nested_callee.path.last() == name
+                    && !self.section.call_bullets.iter().any(|call_bullet| {
+                        let documented =
+                            self.resolved_bullet(&call_bullet.callee, call_bullet.is_rooted);
+                        self.documents_callee(nested_callee, &documented)
+                    })
+            })
+            .collect();
+        nested_callees.sort_by_key(|nested_callee| nested_callee.suggested());
+        let candidates = obligation_indices
+            .iter()
+            .filter_map(|obligation_index| obligations[*obligation_index].kind.callee())
+            .map(CalleeSpellings::primary)
+            .chain(nested_callees);
+        let mut suggestions: Vec<String> = Vec::new();
+        let mut has_type_placeholder = false;
+        for candidate in candidates {
+            let suggestion = format!("[`{}`]", candidate.suggested());
+            if !suggestions.contains(&suggestion) {
+                has_type_placeholder |= candidate.form == CallForm::Method;
+                suggestions.push(suggestion);
+            }
+        }
+        if suggestions.is_empty() {
+            return String::new();
+        }
+        let type_hint = if has_type_placeholder {
+            TYPE_PLACEHOLDER_HINT
+        } else {
+            ""
+        };
+        format!(
+            "; if it documents a call that `{}` spells differently, write {}{type_hint}",
+            self.fn_item.name,
+            suggestions.join(" or ")
+        )
     }
 
     /// # Returns
@@ -1440,15 +1617,21 @@ impl FnCheck<'_, '_> {
             .kind
             .callee()
             .zip(self.call_requirement(&obligation.kind))?;
-        let callee = &callee.primary().path;
+        let callee = callee.primary();
+        let suggestion = self.call_suggestion(&callee.suggested(), &requirement);
+        let type_hint = if callee.form == CallForm::Method {
+            TYPE_PLACEHOLDER_HINT
+        } else {
+            ""
+        };
         if obligation.is_unresolved_closure_value {
             return Some(Finding {
                 position: obligation.position,
                 message: format!(
-                    "can't tell whether `{}` can fail: add \"{}\"{} if it can, or declare the \
-                     closure's return type, as in `|..| -> T {{ .. }}`, if it can't",
-                    callee,
-                    self.call_suggestion(callee, &requirement),
+                    "can't tell whether `{}` can fail: add \"{suggestion}\"{type_hint}{} if it \
+                     can, or declare the closure's return type, as in `|..| -> T {{ .. }}`, if it \
+                     can't",
+                    callee.display(),
                     placeholder_hint(&requirement)
                 ),
             });
@@ -1467,10 +1650,9 @@ impl FnCheck<'_, '_> {
         Some(Finding {
             position: obligation.position,
             message: format!(
-                "{}, but `{}` has no bullet for it; add \"{}\"{}{option_hint}",
-                self.describe_call(&obligation.kind, callee, false),
+                "{}, but `{}` has no bullet for it; add \"{suggestion}\"{type_hint}{}{option_hint}",
+                self.describe_call(&obligation.kind, &callee.display(), false),
                 SubsectionKind::ForwardedFromCalls.title(),
-                self.call_suggestion(callee, &requirement),
                 placeholder_hint(&requirement)
             ),
         })
@@ -1530,12 +1712,7 @@ impl FnCheck<'_, '_> {
     /// The description of how the call obligation of `kind` maps its callee's error, with the
     /// callee spelled as `callee`, for messages. If `is_mismatch` is set, a forward without an
     /// explicit mapping says so.
-    fn describe_call(
-        &self,
-        kind: &ObligationKind,
-        callee: &SymbolPath,
-        is_mismatch: bool,
-    ) -> String {
+    fn describe_call(&self, kind: &ObligationKind, callee: &str, is_mismatch: bool) -> String {
         let fn_name = &self.fn_item.name;
         let mapping = match kind {
             ObligationKind::Forward { mapping, .. } => mapping,
@@ -1588,15 +1765,15 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// The bullet that documents a call to `callee` with an `as` clause that fits `requirement`,
-    /// such as ``* [`load`]'s errors, as [`Error::Load`].``. A callable parameter is a code span.
-    fn call_suggestion(&self, callee: &SymbolPath, requirement: &AsRequirement) -> String {
-        let is_callable_param = callee.len() == 1
-            && self
-                .fn_item
-                .callable_params
-                .iter()
-                .any(|param| param == callee.last());
+    /// The bullet that documents a call to `callee`, as a bullet spells it, with an `as` clause
+    /// that fits `requirement`, such as ``* [`load`]'s errors, as [`Error::Load`].``. A callable
+    /// parameter is a code span.
+    fn call_suggestion(&self, callee: &str, requirement: &AsRequirement) -> String {
+        let is_callable_param = self
+            .fn_item
+            .callable_params
+            .iter()
+            .any(|param| param == callee);
         let reference = if is_callable_param {
             format!("`{callee}`")
         } else {
@@ -1674,8 +1851,13 @@ struct MappedPlacement {
 
 /// A call whose errors the body maps, with the call bullet that documents it.
 struct MappedCall {
-    callee: SymbolPath,
+    /// The callee as messages name it.
+    callee: String,
+
     suggestion: String,
+
+    /// Whether the suggestion has the `<type>` placeholder of a method call on another receiver.
+    has_type_placeholder: bool,
 }
 
 /// The bullets paired with a [`Mismatch`]'s obligation, in increasing order.
@@ -2244,7 +2426,8 @@ mod tests {
             checked(&subject(&[], &[], body)),
             [
                 "5:28: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
-                 bullet for it; add \"* [`load`]'s errors.\""
+                 bullet for it; add \"* [`<type>::load`]'s errors.\", with the method's type or \
+                 trait in place of `<type>`"
             ]
         );
         assert_eq!(
@@ -3006,7 +3189,8 @@ mod tests {
                  `subject` never returns it directly; remove the bullet, or document the call \
                  that returns it under `Forwarded from calls`",
                 "10:24: `subject` forwards errors from `submit_job`, but `Forwarded from calls` \
-                 has no bullet for it; add \"* [`submit_job`]'s errors.\"",
+                 has no bullet for it; add \"* [`<type>::submit_job`]'s errors.\", with the \
+                 method's type or trait in place of `<type>`",
             ]
         );
     }
@@ -3389,8 +3573,9 @@ mod tests {
                  `subject` never returns it directly; remove the bullet, or document the call \
                  that returns it under `Forwarded from calls`",
                 "12:23: `subject` converts errors from `ensure_met` into [`CacheError`], but \
-                 `Forwarded from calls` has no bullet for it; add \"* [`ensure_met`]'s errors, as \
-                 [`CacheError`].\"",
+                 `Forwarded from calls` has no bullet for it; add \"* [`<type>::ensure_met`]'s \
+                 errors, as [`CacheError`].\", with the method's type or trait in place of \
+                 `<type>`",
             ]
         );
         assert_eq!(
@@ -3440,8 +3625,9 @@ mod tests {
             [
                 "7:1: [`Error::Io`] is what `subject` maps the errors of `read_dir` and \
                  `file_type` into; replace the bullet with \"* [`read_dir`]'s errors, as \
-                 [`Error::Io`].\" and \"* [`file_type`]'s errors, as [`Error::Io`].\" under \
-                 `Forwarded from calls`"
+                 [`Error::Io`].\" and \"* [`<type>::file_type`]'s errors, as [`Error::Io`].\" \
+                 under `Forwarded from calls`, with the method's type or trait in place of \
+                 `<type>`"
             ]
         );
     }
@@ -3674,10 +3860,10 @@ mod tests {
 
     #[test]
     fn stale_call_bullet_and_its_satisfied_twin() {
-        let calls = ["[`plan_events`]'s errors."];
+        let calls = ["[`Self::plan_events`]'s errors."];
         let stale = [
-            "7:1: \"[`plan_events`]'s errors\" names a function whose errors `subject` never \
-             forwards",
+            "7:1: \"[`Self::plan_events`]'s errors\" names a function whose errors `subject` \
+             never forwards",
         ];
         assert_eq!(checked(&subject(&[], &calls, "    Ok(())")), stale);
         let body = "    if let Some(events) = self.plan_events() {}\n    Ok(())";
@@ -3860,7 +4046,8 @@ mod tests {
             checked(&subject(&[], &calls, body)),
             [
                 "7:1: \"[`Cache::load`]'s errors\" names a function whose errors `subject` never \
-                 forwards",
+                 forwards; if it documents a call that `subject` spells differently, write \
+                 [`Storage::load`]",
                 "9:20: `subject` forwards errors from `Storage::load`, but `Forwarded from calls` \
                  has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
             ]
@@ -4181,7 +4368,8 @@ mod tests {
             )),
             [
                 "7:1: \"[`sqlx::query::Query::fetch_one`]'s errors\" names a function whose \
-                 errors `subject` never forwards",
+                 errors `subject` never forwards; if it documents a call that `subject` spells \
+                 differently, write [`QueryScalar::fetch_one`]",
                 "9:60: `subject` forwards errors from `QueryScalar::fetch_one`, but `Forwarded \
                  from calls` has no bullet for it; add \"* [`QueryScalar::fetch_one`]'s errors.\"",
             ]
@@ -4585,12 +4773,18 @@ mod tests {
                     "`{call}` with bullets `{calls:?}`"
                 );
             }
+            let spelling = if call.starts_with("Client") {
+                "Client::submit"
+            } else {
+                "Self::submit"
+            };
             assert_eq!(
                 checked(&trait_impl("", &["[`Other::submit`]'s errors."], call)),
-                [
+                [format!(
                     "6:5: \"[`Other::submit`]'s errors\" names a function whose errors `submit` \
-                     never forwards"
-                ],
+                     never forwards; if it documents a call that `submit` spells differently, \
+                     write [`{spelling}`]"
+                )],
                 "`{call}`"
             );
             assert_eq!(
@@ -4609,8 +4803,8 @@ mod tests {
         assert_eq!(
             checked(&trait_impl(inherent, &[], "self.submit()")),
             [
-                "9:25: `submit` forwards errors from `submit`, but `Forwarded from calls` has no \
-                 bullet for it; add \"* [`submit`]'s errors.\""
+                "9:25: `submit` forwards errors from `Self::submit`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Self::submit`]'s errors.\""
             ]
         );
         assert_eq!(
@@ -4651,7 +4845,8 @@ mod tests {
                 checked(&trait_impl(&["[`Other::submit`]'s errors."], call)),
                 [
                     "6:5: \"[`Other::submit`]'s errors\" names a function whose errors `submit` \
-                     never forwards"
+                     never forwards; if it documents a call that `submit` spells differently, \
+                     write [`Self::submit`]"
                 ],
                 "`{call}`"
             );
@@ -5860,7 +6055,8 @@ mod tests {
                 "24:5: \"[`Self::init`]'s errors\" names a function whose errors `get_stale` \
                  never forwards",
                 "26:19: `get_stale` forwards errors from `get_or_try_init`, but `Forwarded from \
-                 calls` has no bullet for it; add \"* [`get_or_try_init`]'s errors.\"",
+                 calls` has no bullet for it; add \"* [`<type>::get_or_try_init`]'s errors.\", \
+                 with the method's type or trait in place of `<type>`",
             ]
         );
     }
@@ -6203,11 +6399,15 @@ mod tests {
                 "7:1: \"[`event`]'s errors\" names a function whose errors `plan_events` never \
                  forwards",
                 "10:34: `plan_events` forwards errors from `plan_event`, but `Forwarded from \
-                 calls` has no bullet for it; add \"* [`plan_event`]'s errors.\"",
+                 calls` has no bullet for it; add \"* [`<type>::plan_event`]'s errors.\", with \
+                 the method's type or trait in place of `<type>`",
             ]
         );
         assert_eq!(
-            checked(&source_text.replace("* [`event`]'s errors.", "* [`plan_event`]'s errors.")),
+            checked(&source_text.replace(
+                "* [`event`]'s errors.",
+                "* [`Planner::plan_event`]'s errors."
+            )),
             Vec::<String>::new()
         );
     }
@@ -6711,8 +6911,9 @@ mod tests {
                 "22:33: can't tell whether `load_context` can fail: add \"* [`load_context`]'s \
                  errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
                  }`, if it can't",
-                "23:21: can't tell whether `get` can fail: add \"* [`get`]'s errors.\" if it can, \
-                 or declare the closure's return type, as in `|..| -> T { .. }`, if it can't",
+                "23:21: can't tell whether `Self::get` can fail: add \"* [`Self::get`]'s \
+                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
+                 }`, if it can't",
             ]
         );
     }
@@ -6962,9 +7163,10 @@ mod tests {
         assert_eq!(
             checked(source_text),
             [
-                "14:33: can't tell whether `hook_context` can fail: add \"* [`hook_context`]'s \
-                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
-                 }`, if it can't",
+                "14:33: can't tell whether `hook_context` can fail: add \"* \
+                 [`<type>::hook_context`]'s errors.\", with the method's type or trait in place \
+                 of `<type>` if it can, or declare the closure's return type, as in `|..| -> T { \
+                 .. }`, if it can't",
             ]
         );
     }
@@ -7049,8 +7251,9 @@ mod tests {
                 "11:20: `start` returns [`Error::Closed`] directly, but `Returned directly` has \
                  no bullet for it; add \"* [`Error::Closed`] if ...\"",
                 "13:21: `start` maps errors from `start_job` into [`Error::Start`], but \
-                 `Forwarded from calls` has no bullet for it; add \"* [`start_job`]'s errors, as \
-                 [`Error::Start`].\"",
+                 `Forwarded from calls` has no bullet for it; add \"* [`<type>::start_job`]'s \
+                 errors, as [`Error::Start`].\", with the method's type or trait in place of \
+                 `<type>`",
             ]
         );
     }
