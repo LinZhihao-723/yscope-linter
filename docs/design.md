@@ -1297,8 +1297,9 @@ names itself through a shadowed `let` binding is visited once.
   its innermost `NestedScopeKind`, or none at depth 0.
 * `nested_callees`: the callee of every obligation that would be recorded inside a nested scope,
   such as the `register` of a `tokio::spawn(async move { this.register().await? })` that the fn
-  doesn't await, and the callee of every [possibly recursive](#callees) call. They only keep
-  `Forwarded from calls` bullets from going stale.
+  doesn't await, the callee of every [possibly recursive](#callees) call, and each callable
+  parameter that the body hands to a spawn fn by name. They only keep `Forwarded from calls`
+  bullets from going stale.
 * `mentions`: every expression path, call path, method path (qualified by its builder type, see
   [Query builders](#query-builders)) and struct-literal path, at any depth, plus `into_iter` and
   `next` for every `for` loop, the path of every macro that is a callee (see [Macros](#macros)),
@@ -1376,7 +1377,6 @@ messages) first, plus the error type of the value when the expression names it.
   as the last method first, then the chain's earlier method calls. The call at the chain's root is
   not a spelling, so `SpiderClient::builder(e).connect()?` forwards `connect`, which ``
   [`SpiderClient::builder`] `` doesn't document.
-* A call that passes fn paths or callable parameters as callables is spelled with them first.
 * anyhow errors have the error type `anyhow::Error`.
 
 Positions:
@@ -1798,10 +1798,10 @@ An opaque site below is recorded in `opaque_sites`:
 #### Callees
 
 `callee_of` gives a call's callee path (`foo`, `Self::foo`, `module::func`), or a method call's
-method path with the chain's earlier method calls as alternative spellings, and then adds the
-spellings of callable arguments. It is `callee_in(expr, false)`: `callee_in(expr, is_future)` takes
-`expr` as a future that the fn runs if `is_future` is set or it peels a `.await`, which decides
-whether a wrapper method is a wrapper:
+method path with the chain's earlier method calls as alternative spellings. An argument passed by
+name is never a spelling of the call. It is `callee_in(expr, false)`: `callee_in(expr, is_future)`
+takes `expr` as a future that the fn runs if `is_future` is set or it peels a `.await`, which
+decides whether a wrapper method is a wrapper:
 
 * The error adaptors are peeled first: `.map_err(..)`, `.context(..)`, `.with_context(..)` and the
   `PASS_THROUGH_METHODS`, after `.await` and parentheses. So a closure binding `|d|
@@ -1838,8 +1838,7 @@ whether a wrapper method is a wrapper:
   name bound by a parameter's pattern (`pattern_param_names`), `value_origins` entry or `let`
   closure, and an alias of such a binding.
 * A closure or `async` block passed to a call is one of the call's `passed_scopes`
-  (`with_callable_args`), unless `runs_passed_scopes` excludes the call, and a fn path or a callable
-  parameter passed to it is one of its first spellings, as [Closures passed to
+  (`with_passed_scopes`), unless `runs_passed_scopes` excludes the call, as [Closures passed to
   calls](#closures-passed-to-calls) describes.
 * `Ok`, `Some`, `Err`, value methods and calls of anything other than a path have no callee.
 
@@ -1870,22 +1869,25 @@ bullet for them is right even for recursion, and in the possible case the callee
 
 #### Closures passed to calls
 
-`with_callable_args` completes a call's `Callee` from its arguments:
+`with_passed_scopes` completes a call's `Callee` from its arguments. A closure or an async block,
+also behind references, and an async block behind the future wrappers that [Future
+wrappers](#future-wrappers) lists (`passed_scope_position`, `passed_async_block`), and a `let`
+closure binding passed by name (`named_closure_binding`), are `passed_scopes`, by position and
+whether they are passed by name (`PassedScope`), when `runs_passed_scopes` lets the call run them.
+It doesn't for the methods whose closures get an item, a value or an error, which have rules of
+their own (`ITEM_METHODS`, the value methods, the error adaptors, `SINK_METHODS` and
+`CLOSURE_ADAPTOR_METHODS`), for `OWN_RULE_FNS` (`timeout`, `timeout_at`, `block_on`) and `SINK_FNS`,
+for a `SPAWN_FNS` call with one argument, which [Spawned tasks](#spawned-tasks) traces, and for
+`RUN_ELSEWHERE_FNS` (`spawn_scoped`, `spawn_local`, `spawn_on`).
 
-* A closure or an async block, also behind references, and an async block behind the future
-  wrappers that [Future wrappers](#future-wrappers) lists (`passed_scope_position`,
-  `passed_async_block`), and a `let` closure binding passed by name
-  (`named_closure_binding`), are `passed_scopes`, by position and whether they are passed by name
-  (`PassedScope`), when `runs_passed_scopes` lets the call run them. It doesn't for the methods
-  whose closures get an item, a value or an error, which have rules of their own (`ITEM_METHODS`,
-  the value methods, the error adaptors, `SINK_METHODS` and `CLOSURE_ADAPTOR_METHODS`), for
-  `OWN_RULE_FNS` (`timeout`, `timeout_at`, `block_on`) and `SINK_FNS`, for a `SPAWN_FNS` call with
-  one argument, which [Spawned tasks](#spawned-tasks) traces, and for `RUN_ELSEWHERE_FNS`
-  (`spawn_scoped`, `spawn_local`, `spawn_on`).
-* Callable paths are the call's first spellings: a qualified path whose last segment isn't
-  UpperCamelCase (`Self::init`, `JobExecutionState::ensure_running`), a free fn of the file that no
-  parameter or `let` closure shadows, or a callable parameter of the fn. So
-  `get_or_try_init(Self::init)` is spelled `Self::init` first and `get_or_try_init` second.
+A fn path or a callable parameter passed by name is neither a passed scope nor a spelling of the
+call: only the callee forwards the call's errors, so `get_or_try_init(Self::init)` forwards
+`get_or_try_init` alone. The adaptors, sinks and spawn fns that have rules of their own still
+forward a fn named to them (`classify_chained_fn`, `classify_callable_value`, `task_source`).
+`visit_expr_call` and `visit_expr_method_call` record a callable parameter that a call of
+`SPAWN_FNS` or `RUN_ELSEWHERE_FNS` takes by name, also behind `&` and future wrappers, such as the
+`body` of `tracker.spawn(body)`, among `nested_callees` (`record_spawned_params`), since the task
+may run it beyond the fn.
 
 Every obligation with a callee is recorded through `record_call`: `record_forward`,
 `record_context_forward`, `record_either_unknown`, the `Either` of `record_mapped_forward`, the
@@ -2314,14 +2316,15 @@ Reverse checks find stale documentation, for placed bullets only:
   kept in these cases:
   * A nested callee matches it, exactly or loosely, such as a `?` inside the async block the body
     hands to `Self::spawn_body`, or the callee of a possibly recursive call of a trait impl method.
-  * It names a callable parameter of the fn that the body mentions, such as `body` in a fn that
-    hands `body` to a spawned task.
+  * It names a callable parameter of the fn that the body hands to a spawn fn by name, such as
+    `body` in `tracker.spawn(body)`, which `record_spawned_params` adds to the nested callees.
 
-  A callee that the body only mentions is stale, even beside an opaque site. So is the callee of a
-  task that the fn spawns from a call's future without awaiting it, such as `upload` in an
-  un-awaited `tokio::spawn(upload(job))`, since its error leaves neither the fn nor a nested scope,
-  the spawn fn of a traced task, and the callees of `select!` arms and of `tokio::join!(..)`, whose
-  bindings are opaque.
+  A callee that the body only mentions is stale, even beside an opaque site, such as a fn path or a
+  callable parameter passed by name to a call, or a callable parameter that the body stores. So is
+  the callee of a task that the fn spawns from a call's future without awaiting it, such as `upload`
+  in an un-awaited `tokio::spawn(upload(job))`, since its error leaves neither the fn nor a nested
+  scope, the spawn fn of a traced task, and the callees of `select!` arms and of `tokio::join!(..)`,
+  whose bindings are opaque.
 * `names_own_error_type` matches with `matches_exactly`, so a qualified head whose last segment is
   the own type's name, such as `sqlx::Error` in a `Result<T, Error>` fn, is taken as the own type
   and never stale.
@@ -3100,10 +3103,11 @@ Matching:
   trait the file names more than once, give a missing and stale pair.
 * Only the `sqlx` builder fns of `BUILDER_FNS` are known, so a method on another builder matches by
   last segment only.
-* A callable argument named by an unqualified path that the file doesn't declare (`execute(cfg,
-  imported_fn)`) isn't a spelling of the call, except in a sink's callable position. For the same
-  reason, a task that runs such a path (`spawn_blocking(imported_fn)`) is `TaskSource::Unknown`, an
-  opaque site.
+* A task that runs a fn named by an unqualified path that the file doesn't declare
+  (`spawn_blocking(imported_fn)`) is `TaskSource::Unknown`, an opaque site. A future or a fn passed
+  by name to `timeout(..)` or an in-place fn (`timeout(d, fut).await??`, `block_in_place(compute)`)
+  isn't seen through, so the call forwards `timeout` or `block_in_place`, and the outer `?` of
+  `timeout(d, fut).await??` is an opaque site.
 * A call of a closure's own parameter inside a closure that is part of the fn
   (`let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`) is a forward of `cb`, since
   `path_callee` names any called path, which no bullet can link.
@@ -3228,8 +3232,13 @@ Cargo mode:
   can't check would read as checked.
 * Treating a tail call as not forwarding. A tail call returns the callee's `Result`, so its errors
   leave the fn as they do with `?`. The false positives of tail calls such as
-  `OnceCell::get_or_try_init(Self::init)` came from the callable argument, which now documents the
-  call.
+  `OnceCell::get_or_try_init(Self::init)` were the callee's own: `get_or_try_init` forwards the
+  errors of `Self::init`, so its bullet documents the call.
+* Taking an argument passed by name, such as the `Self::init` of `get_or_try_init(Self::init)` or a
+  callable parameter, as another spelling of the call. One bullet for the argument then documented
+  the whole call, the callee was never required, and a predicate such as the `is_ok` of
+  `retry(3, grpc_call, is_ok)` documented `retry`. The callee's own docs cover what it does with
+  its arguments, and a closure passed in its place keeps the argument's errors documentable.
 * Requiring the calls inside a closure passed to a helper. `?` in a closure belongs to the closure,
   unless the helper is one of the `IN_PLACE_FNS`, which return the closure's value. The closure's
   built errors document the helper call instead, and its calls keep `Forwarded from calls` bullets

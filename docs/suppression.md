@@ -282,8 +282,8 @@ fn run(config: &Config) -> Result<(), Error> {
 }
 ```
 
-Without it, the bullet for `compress` would be stale and `execute` missing, since a fn passed by an
-imported name isn't a spelling of the call.
+Without it, the bullet for `compress` would be stale and `execute` missing, since only the callee
+forwards a call's errors, and a fn passed to it by name isn't the call.
 
 The next unit starts right after the suppression. So an `allow` followed by an empty line covers
 only that empty line, and the comment below it is still checked:

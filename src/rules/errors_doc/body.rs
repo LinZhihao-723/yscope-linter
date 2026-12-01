@@ -49,8 +49,8 @@ pub struct BodyFacts {
 
     /// The callees whose errors leave a closure or an async block of the body, which would be
     /// obligations if they left the fn, the callees of possibly recursive calls, which trait impl
-    /// methods may forward, and the fn paths called by the calls in
-    /// [`Self::fn_path_binding_calls`].
+    /// methods may forward, the fn paths called by the calls in [`Self::fn_path_binding_calls`],
+    /// and the callable parameters that the body hands to a spawn fn by name.
     pub nested_callees: HashSet<SymbolPath>,
 
     /// The names that the body binds closures to with `let`, which are never callees.
@@ -3425,9 +3425,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A call that runs a closure in place, as [`in_place_closure`] finds it, gives the callee of
     ///   the closure's value, so `std::thread::scope(|_| load())` gives the callee of `load`. The
     ///   value is a future that the fn runs if the call is.
-    /// * A call that passes closures, async blocks or callables is completed by
-    ///   [`Self::with_callable_args`], which [`runs_passed_scopes`] tells whether the call runs its
-    ///   closures and async blocks.
+    /// * A call that passes closures or async blocks is completed by [`Self::with_passed_scopes`],
+    ///   which [`runs_passed_scopes`] tells whether the call runs them.
     /// * A macro gives the callee of [`Self::macro_callee`].
     ///
     /// # Returns
@@ -3473,7 +3472,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 let callee = self.path_callee(&expr_path.path, is_future || is_awaited)?;
                 let runs_scopes = call_path_last(call)
                     .is_some_and(|last| runs_passed_scopes(&last, false, call.args.len()));
-                Some(self.with_callable_args(callee, &call.args, runs_scopes))
+                Some(self.with_passed_scopes(callee, &call.args, runs_scopes))
             }
             syn::Expr::Macro(expr_macro) => self.macro_callee(&expr_macro.mac),
             syn::Expr::MethodCall(method_call) => {
@@ -3510,7 +3509,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     passed_scopes: Vec::new(),
                 };
                 let runs_scopes = runs_passed_scopes(&method, true, method_call.args.len());
-                Some(self.with_callable_args(callee, &method_call.args, runs_scopes))
+                Some(self.with_passed_scopes(callee, &method_call.args, runs_scopes))
             }
             _ => None,
         }
@@ -3552,49 +3551,35 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 })
     }
 
-    /// Completes the callee of a call whose arguments include closures, async blocks and callables:
-    ///
-    /// * The closures and async blocks, also behind a future wrapper, as [`passed_scope_position`]
-    ///   finds them, and the closures that a `let` closure binding passed by name binds, also
-    ///   behind a future wrapper, are the callee's passed scopes if `runs_scopes` is set.
-    /// * The paths that [`Self::callable_path`] names become the callee's first spellings, so
-    ///   `get_or_try_init(Self::init)` is spelled `Self::init` first and `get_or_try_init` second.
+    /// Completes the callee of a call with its passed scopes, if `runs_scopes` is set: the closures
+    /// and async blocks passed to it, also behind a future wrapper, as [`passed_scope_position`]
+    /// finds them, and the closures that a `let` closure binding passed by name binds, also behind
+    /// a future wrapper.
     ///
     /// # Returns
     ///
     /// The completed callee.
-    fn with_callable_args(
+    fn with_passed_scopes(
         &self,
         mut callee: Callee,
         args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
         runs_scopes: bool,
     ) -> Callee {
-        let mut leading_paths: Vec<SymbolPath> = Vec::new();
+        if !runs_scopes {
+            return callee;
+        }
         for arg in args {
             if let Some(position) = passed_scope_position(arg) {
-                if runs_scopes {
-                    callee.passed_scopes.push(PassedScope {
-                        position,
-                        is_named: false,
-                    });
-                }
+                callee.passed_scopes.push(PassedScope {
+                    position,
+                    is_named: false,
+                });
             } else if let Some(closure_binding) = self.named_closure_binding(arg) {
-                if runs_scopes {
-                    callee.passed_scopes.push(PassedScope {
-                        position: closure_binding.position,
-                        is_named: true,
-                    });
-                }
-            } else if let Some(arg_callee) = self.callable_path(arg) {
-                leading_paths.extend(arg_callee.spellings.paths);
+                callee.passed_scopes.push(PassedScope {
+                    position: closure_binding.position,
+                    is_named: true,
+                });
             }
-        }
-        if !leading_paths.is_empty() {
-            let mut spellings = Spellings::new(leading_paths.remove(0));
-            for path in leading_paths.into_iter().chain(callee.spellings.paths) {
-                spellings.push(path);
-            }
-            callee.spellings = spellings;
         }
         callee
     }
@@ -3612,6 +3597,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
             .get(&expr_path.path.get_ident()?.to_string())
     }
 
+    /// Names what a spawned task runs when the spawn call passes it by name.
+    ///
     /// # Returns
     ///
     /// The callee of `expr` if it is a path to a fn: a qualified path whose last segment isn't in
@@ -5676,6 +5663,31 @@ impl<'ast> BodyScanner<'_, 'ast> {
         )
     }
 
+    /// Records each callable parameter of the fn that a call of `name` with `args` passes by name,
+    /// also behind references and the future wrappers that [`peel_future_wrappers`] peels, as a
+    /// nested callee if `name` is a spawn fn that [`known_apis::SPAWN_FNS`] or
+    /// [`known_apis::RUN_ELSEWHERE_FNS`] lists, since the task it runs is part of the fn.
+    fn record_spawned_params(
+        &mut self,
+        name: &str,
+        args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
+    ) {
+        if !known_apis::SPAWN_FNS.contains(&name) && !known_apis::RUN_ELSEWHERE_FNS.contains(&name)
+        {
+            return;
+        }
+        for arg in args {
+            let unwrapped = peel_future_wrappers(peel_references(arg));
+            if let syn::Expr::Path(expr_path) = &*unwrapped
+                && let Some(callee) = self.callable_param_callee(&expr_path.path)
+            {
+                self.facts
+                    .nested_callees
+                    .insert(callee.spellings.primary().clone());
+            }
+        }
+    }
+
     /// Visits a sequence of statements, after finding the site where the value of each `let`
     /// binding of an in-place scope, such as `let x = async { .. }.await;` or `let x = inner(1);`
     /// of a `let` closure `inner`, as [`Self::is_in_place_scope`] decides, leaves the sequence. The
@@ -5929,7 +5941,8 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
     }
 
     /// Records a call of a `let` binding of a fn path, as [`Self::fn_path_binding_calls`] holds
-    /// them, and the fn path as a nested callee.
+    /// them, and the fn path as a nested callee, and the callable parameters that a spawn call
+    /// hands its task, as [`Self::record_spawned_params`] describes.
     fn visit_expr_call(&mut self, call: &'node syn::ExprCall) {
         if let syn::Expr::Path(expr_path) = peel_parens(&call.func)
             && let Some(ident) = expr_path.path.get_ident()
@@ -5948,13 +5961,19 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
                 .entry(position)
                 .or_insert(fn_path_binding_call);
         }
+        if let Some(name) = call_path_last(call) {
+            self.record_spawned_params(&name, &call.args);
+        }
         syn::visit::visit_expr_call(self, call);
     }
 
-    /// Records the method as a mention, and what the call tells about the closures passed to it.
+    /// Records the method as a mention, what the call tells about the closures passed to it, and
+    /// the callable parameters that a spawn call hands its task, as [`Self::record_spawned_params`]
+    /// describes.
     fn visit_expr_method_call(&mut self, method_call: &'node syn::ExprMethodCall) {
         self.facts.mentions.insert(self.method_path(method_call));
         let method = method_call.method.to_string();
+        self.record_spawned_params(&method, &method_call.args);
         for (arg_index, arg) in method_call.args.iter().enumerate() {
             if let syn::Expr::Closure(closure) = peel_references(arg) {
                 let context = ClosureContext {
@@ -8419,7 +8438,7 @@ mod tests {
     }
 
     #[test]
-    fn closures_passed_to_a_call_are_unwrapped_and_fn_paths_complete_its_callee() {
+    fn closures_passed_to_a_call_are_unwrapped_beside_its_callee() {
         let source_text = subject(
             &[
                 "if a { return INSTANCE.get_or_try_init(Self::init).await; }",
@@ -8435,7 +8454,7 @@ mod tests {
         assert_eq!(
             obligations_of(&source_text),
             [
-                "forward Self::init|get_or_try_init",
+                "forward get_or_try_init",
                 "forward call_with_retry",
                 "forward start",
                 "forward decode_frame",
@@ -8452,14 +8471,115 @@ mod tests {
     }
 
     #[test]
-    fn callable_parameters_passed_on_are_callees() {
+    fn callable_parameters_passed_on_leave_the_call_to_its_callee() {
         let source_text = concat!(
             "fn subject<CallType: FnMut() -> Fut>(config: Config, grpc_call: CallType) -> \
              Result<(), Status> {\n",
             "    execute(config, grpc_call).await\n",
             "}\n",
         );
-        assert_eq!(obligations_of(source_text), ["forward grpc_call|execute"]);
+        assert_eq!(obligations_of(source_text), ["forward execute"]);
+    }
+
+    #[test]
+    fn arguments_passed_by_name_never_spell_the_call() {
+        let source_text = concat!(
+            "fn compute() -> Result<u8, Error> {\n",
+            "    Ok(1)\n",
+            "}\n",
+            "fn subject(\n",
+            "    fut: impl Future<Output = Result<(), Error>>,\n",
+            "    decode: impl FnOnce() -> Result<(), Error>,\n",
+            ") -> Result<(), Error> {\n",
+            "    run(compute)?;\n",
+            "    run(&compute)?;\n",
+            "    run(Store::init)?;\n",
+            "    run(decode, fut).await?;\n",
+            "    self.cell.get_or_try_init(Self::init).await?;\n",
+            "    run(compute).context(\"x\")?;\n",
+            "    run(compute).map_err(Error::Run)?;\n",
+            "    timeout(d, fut).await?;\n",
+            "    tokio::task::block_in_place(compute)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            positioned_obligations_of(source_text),
+            [
+                "8:17 forward run",
+                "9:18 forward run",
+                "10:21 forward run",
+                "11:27 forward run",
+                "12:48 forward get_or_try_init",
+                "13:30 forward run in context",
+                "14:37 either run Error::Run",
+                "15:26 forward timeout",
+                "16:41 forward tokio::task::block_in_place",
+            ]
+        );
+        assert_eq!(sites_of(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn spawned_callable_parameters_are_nested_callees() {
+        for (body, expected) in [
+            ("let handle = tracker.spawn(body);", &["body"][..]),
+            ("let handle = tokio::task::spawn_local(body);", &["body"]),
+            ("let handle = tokio::spawn(Box::pin(body));", &["body"]),
+            ("let handle = scope.spawn_scoped(s, &body);", &["body"]),
+            ("helper(body);", &[]),
+            ("let handle = queue.wrap(body);", &[]),
+            ("let body = make(); let handle = tracker.spawn(body);", &[]),
+        ] {
+            let source_text = format!(
+                "fn subject(body: impl Future<Output = Result<(), Error>>) -> Result<(), Error> \
+                 {{\n{body}\nOk(())\n}}"
+            );
+            let mut nested_callees: Vec<String> = facts_of(&source_text)
+                .nested_callees
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            nested_callees.sort();
+            assert_eq!(nested_callees, expected, "`{body}`");
+        }
+    }
+
+    #[test]
+    fn fns_named_to_spawns_adaptors_and_sinks_and_wrapped_parameters_still_forward() {
+        let source_text = concat!(
+            "fn compute() -> Result<u8, Error> {\n",
+            "    Ok(1)\n",
+            "}\n",
+            "fn parse(x: u8) -> Result<u8, Error> {\n",
+            "    Ok(x)\n",
+            "}\n",
+            "async fn subject(fut: impl Future<Output = Result<(), Error>>) -> Result<(), Error> \
+             {\n",
+            "    tokio::task::spawn_blocking(compute).await??;\n",
+            "    let attempt = || load();\n",
+            "    retry(attempt)?;\n",
+            "    load().and_then(parse)?;\n",
+            "    items.into_iter().map(parse).collect::<Result<Vec<u8>, Error>>()?;\n",
+            "    stream.try_for_each(parse).await?;\n",
+            "    Box::pin(fut).await\n",
+            "}\n",
+        );
+        assert_eq!(
+            positioned_obligations_of(source_text),
+            [
+                "8:48 forward compute",
+                "8:47 direct tokio::task::JoinError",
+                "10:19 forward retry",
+                "10:19 forward load",
+                "11:27 forward load",
+                "11:27 forward parse",
+                "12:69 forward parse",
+                "13:37 forward parse",
+                "14:14 forward fut",
+            ]
+        );
+        assert_eq!(sites_of(source_text), Vec::<String>::new());
     }
 
     #[test]
@@ -12358,16 +12478,16 @@ mod tests {
         for (inner, expected) in [
             (
                 "{ let attempt = || load(); attempt()?; }",
-                &["forward load", "forward attempt|retry"][..],
+                &["forward load", "forward attempt"][..],
             ),
             (
                 "let _c = || { let attempt = || load(); attempt };",
-                &["forward attempt|retry"],
+                &["forward attempt"],
             ),
         ] {
             let source_text = format!(
                 "fn subject(attempt: fn() -> Result<(), Error>) -> Result<(), Error> \
-                 {{\n{inner}\nretry(attempt)\n}}"
+                 {{\n{inner}\nattempt()\n}}"
             );
             assert_eq!(obligations_of(&source_text), expected, "`{inner}`");
         }

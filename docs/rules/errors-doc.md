@@ -1149,9 +1149,7 @@ fn queue_upload(&self, job: Job) -> Result<(), Error> {
 
 A closure or an async block passed to a call is part of the fn when the call's error leaves it, as
 [Closures passed to a call](#closures-passed-to-a-call) describes, and so is what a spawned task
-runs when the fn awaits the task, as [Spawned tasks](#spawned-tasks) describes. A fn path passed as
-a callable, such as the `Self::init` of `get_or_try_init(Self::init)`, is another spelling of the
-call instead, so ``[`Self::init`]'s errors.`` documents the call too.
+runs when the fn awaits the task, as [Spawned tasks](#spawned-tasks) describes.
 
 An async block that the fn awaits directly, such as `async { .. }.await?`, runs in place too: its
 `?` sites, `return`s and value are the fn's own, and its value leaves the fn where the `.await`
@@ -1613,6 +1611,42 @@ An `allow(errors-doc)` doesn't confirm an opaque site in the closure. Such a sit
 depth, so it needs its own `allow(errors-doc-opaque)`, and a confirmed one needs
 [`Forwarded from values`](#forwarded-from-values).
 
+A fn path or a callable parameter passed by name isn't unwrapped, and it isn't the call either: only
+the callee forwards the call's errors, since the callee's own docs cover what it does with its
+arguments. So `helper(a, b).await?`, `retry(3, grpc_call, is_ok).await` and
+`cell.get_or_try_init(Self::init).await?` need a bullet for `helper`, `retry` and
+`OnceCell::get_or_try_init`, and a bullet for an argument is stale:
+
+```rust
+/// Calls the service.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * `grpc_call`'s errors.
+/// * [`is_ok`]'s errors.
+async fn call(grpc_call: impl FnMut() -> Fut) -> Result<Reply, Status> {
+    retry(3, grpc_call, is_ok).await
+}
+
+fn is_ok(status: &Status) -> bool {
+    status.ok()
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: "`grpc_call`'s errors" names a function whose errors `call` never forwards
+example.rs:8:1: DOC002 errors-doc: "[`is_ok`]'s errors" names a function whose errors `call` never forwards
+example.rs:10:5: DOC002 errors-doc: `call` forwards errors from `retry`, but `Forwarded from calls` has no bullet for it; add "* [`retry`]'s errors."
+```
+
+The fix replaces both bullets with ``* [`retry`]'s errors.``. To document the errors of an argument
+beside the call's bullet, pass a closure that calls it, such as
+`retry(3, || async { grpc_call().await }, is_ok)`, which is unwrapped as above. A `let` closure
+passed by name is unwrapped too.
+
 These calls keep rules of their own and don't unwrap their closures:
 
 * A call that runs a closure in place, such as `std::thread::scope(|_| ..)`, as above.
@@ -1625,6 +1659,10 @@ These calls keep rules of their own and don't unwrap their closures:
 * A spawn fn with one argument, such as `tokio::spawn(..)` or `spawn_blocking(..)`, which [Spawned
   tasks](#spawned-tasks) traces, and the fns that run a closure elsewhere, `spawn_scoped`,
   `spawn_local` and `spawn_on`.
+
+These adaptors, sinks and spawn fns have no errors of their own, so they still forward a fn named to
+them: `load().and_then(parse)?` and `items.map(parse).collect::<Result<_, _>>()?` forward `parse`,
+and a traced `spawn_blocking(compute).await??` forwards `compute`.
 
 ### Spawned tasks
 
@@ -2240,12 +2278,17 @@ A bullet is kept in these cases:
 * The function is forwarded inside a closure or an `async` block that the fn doesn't run, such as
   the `upload` of a task spawned with `tokio::spawn(async move { upload().await?; Ok(()) });` and
   never awaited.
-* It names, in a code span, a callable parameter of the fn that the body mentions.
+* It names, in a code span, a callable parameter of the fn that the body hands to a spawn fn by
+  name, as in `let handle = tracker.spawn(body);`, whose task may run beyond the fn.
 * It names the same-name fn that a trait impl method calls through `Self::`, its type or `self.`,
   and the file has no inherent fn of that name. See [Recursion](#recursion).
 
 A function that the body only mentions is stale even beside an opaque site, and its errors go under
 [`Forwarded from values`](#forwarded-from-values). This includes:
+
+* A fn path or a callable parameter passed by name to a call, such as the `grpc_call` and `is_ok` of
+  `retry(3, grpc_call, is_ok)`, as [Closures passed to a call](#closures-passed-to-a-call)
+  describes, and a callable parameter that the body stores, as in `self.hooks.push(hook)`.
 
 * A function whose task another fn spawns.
 * A future of `select!` or `tokio::join!(..)`, whose result reaches the fn as a value.
@@ -2600,8 +2643,6 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   ``* [`load`]'s errors, as [`Error::Io`].``. Map the call inside the block instead. In the same
   way, `.collect::<Result<..>>().map_err(..)` maps the errors of `collect`, not of the calls whose
   items it collects.
-* A fn path passed to a call as a callable, such as `Self::init` in `get_or_try_init(Self::init)`,
-  isn't unwrapped: it is another spelling of the call, which a bullet for either documents.
 * Closures and async blocks inside macro bodies, such as those of `select!` arms or `try_join!`
   futures, aren't unwrapped when passed to a call. So an async block or a closure inside `pin!(..)`
   isn't unwrapped when it is passed to a call, and a task that runs one is an opaque site. Use
@@ -2661,10 +2702,14 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   ``[`sqlx::Error`]`` or ``[`io::Error`]`` in a `Result<T, Error>` fn, is taken as the own type, so
   it is never stale, even beside an opaque site or in a fn that returns no error.
 * Query builder types are known only for the `sqlx` fns listed above.
-* A callable argument named by an unqualified path that the file doesn't declare, such as
-  `execute(cfg, imported_fn)`, isn't a spelling of the call. Forward `execute`. In the same way, a
-  spawned task that runs such a path, as in `spawn_blocking(imported_fn)`, is an opaque site, and a
-  bullet for `imported_fn` is stale. Qualify the path, or confirm the site.
+* A spawned task that runs a fn named by an unqualified path that the file doesn't declare, as in
+  `spawn_blocking(imported_fn)`, is an opaque site, and a bullet for `imported_fn` is stale. Qualify
+  the path, or confirm the site.
+* A future or a fn passed by name to `timeout(..)` or to a fn that runs a closure in place, such as
+  the `fut` of `timeout(d, fut).await??` or the `compute` of `block_in_place(compute)`, isn't seen
+  through, so the call forwards `timeout` or `block_in_place`, and the outer `?` of
+  `timeout(d, fut).await??` is an opaque site. Pass an async block or a closure, as in
+  `timeout(d, async { fut.await }).await??` or `block_in_place(|| compute())`.
 * A call of a closure's own parameter inside a closure that is part of the fn, such as the `cb()` of
   `let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`, forwards `cb`, which no bullet
   can link. Call the fn that the passed closure calls directly, or suppress the statement with an
