@@ -1274,4 +1274,95 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn ok_bindings_of_traced_timeouts_are_no_sites() {
+        let source_text = concat!(
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_in_time(d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = match timeout(d, async { load().await }).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(record)\n",
+            "}\n",
+            "\n",
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_or_fail(d: Duration) -> anyhow::Result<Record> {\n",
+            "    if let Ok(r) = timeout(d, load()).await {\n",
+            "        return r;\n",
+            "    }\n",
+            "    bail!(\"timed out\")\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ok_bindings_of_untraced_futures_and_task_handles_stay_sites() {
+        let source_text = concat!(
+            "/// Waits for the reply.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the reply times out.\n",
+            "pub async fn wait(&mut self, d: Duration) -> anyhow::Result<Reply> {\n",
+            "    let reply = match timeout(d, &mut self.reply).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(reply)\n",
+            "}\n",
+            "\n",
+            "/// Waits for the task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the wait times out.\n",
+            "pub async fn wait_spawned(d: Duration) -> anyhow::Result<Reply> {\n",
+            "    let reply = match timeout(d, tokio::spawn(work())).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(reply)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:19: `r?` forwards a value bound by a pattern of `timeout(..).await`, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+                "25:19: `r?` forwards a value bound by a pattern of `timeout(..).await`, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+            ]
+        );
+    }
 }

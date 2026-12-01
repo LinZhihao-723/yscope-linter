@@ -638,6 +638,10 @@ struct HelperErrorBinding {
 struct BoundName {
     name: String,
     origin: String,
+
+    /// What the future runs whose result the name is bound to, such as the `r` of an `Ok(r)`
+    /// pattern on a timeout, as [`BodyScanner::timed_out_result`] finds it.
+    task_result: Option<TaskSource>,
 }
 
 /// The bindings of one name, as [`BodyScanner`] keeps them.
@@ -3126,6 +3130,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         BoundName {
                             name: bound_name.name,
                             origin: UNTRACED_ORIGIN.to_owned(),
+                            task_result: None,
                         }
                     } else {
                         bound_name
@@ -5242,13 +5247,59 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 |text| format!("a value bound by a pattern of `{text}`"),
             ),
         };
+        let task_result = self.timed_out_result(pat, scrutinee);
         names
             .into_iter()
-            .map(|name| BoundName {
-                name,
-                origin: origin.clone(),
+            .map(|name| {
+                let task_result = task_result
+                    .as_ref()
+                    .filter(|(ok_name, _)| *ok_name == name)
+                    .map(|(_, task)| task.clone());
+                BoundName {
+                    name,
+                    origin: origin.clone(),
+                    task_result,
+                }
             })
             .collect()
+    }
+
+    /// Finds the name that the `Ok(name)` pattern `pat` binds to the result of the future that the
+    /// scrutinee `scrutinee` runs under a timeout, as [`timed_out_future`] finds it, such as the
+    /// `r` of `Ok(r)` in `match timeout(d, async { .. }).await`. The future, without the future
+    /// wrappers that [`peel_future_wrappers`] peels and references, is traced as a task is, as
+    /// [`Self::task_source`] traces it, unless it is a task's handle, whose timeout's result is the
+    /// task's join result.
+    ///
+    /// # Returns
+    ///
+    /// [`None`] if `pat` is no such pattern or the future isn't traced, or else a tuple
+    /// containing:
+    ///
+    /// * The bound name.
+    /// * What the future runs.
+    fn timed_out_result(
+        &self,
+        pat: &syn::Pat,
+        scrutinee: &syn::Expr,
+    ) -> Option<(String, TaskSource)> {
+        let name = ok_binding(pat)?;
+        let future = peel_owned_future_wrappers(timed_out_future(peel_references(scrutinee))?);
+        let future = peel_references(&future);
+        let is_task_handle = is_spawn_call(future)
+            || matches!(
+                future,
+                syn::Expr::Path(expr_path) if expr_path.path.get_ident().is_some_and(
+                    |ident| self.spawned_bindings.contains_key(&ident.to_string())
+                )
+            );
+        if is_task_handle {
+            return None;
+        }
+        match self.task_source(future) {
+            TaskSource::Unknown => None,
+            task => Some((name, task)),
+        }
     }
 
     /// # Returns
@@ -5263,7 +5314,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Runs `visit` with the earlier bindings of the names of `bound_names` hidden and each name
-    /// bound to a value of its origin, and restores the earlier bindings afterwards.
+    /// bound to a value of its origin, and to the result of what its future runs if it has one,
+    /// as [`Self::bind_task_result`] binds it, and restores the earlier bindings afterwards.
     fn with_bound_names(&mut self, bound_names: Vec<BoundName>, visit: impl FnOnce(&mut Self)) {
         let hidden: Vec<(String, NameBindings)> = bound_names
             .into_iter()
@@ -5271,6 +5323,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 let bindings = self.take_bindings(&bound_name.name);
                 self.value_origins
                     .insert(bound_name.name.clone(), bound_name.origin);
+                if let Some(task) = bound_name.task_result {
+                    self.bind_task_result(bound_name.name.clone(), task, BoundAdaptor::None);
+                }
                 (bound_name.name, bindings)
             })
             .collect();
@@ -6009,6 +6064,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     .map(|name| BoundName {
                         name,
                         origin: UNTRACED_ORIGIN.to_owned(),
+                        task_result: None,
                     })
                     .collect()
             },
@@ -6278,6 +6334,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             .map(|name| BoundName {
                 name,
                 origin: origin.clone(),
+                task_result: None,
             })
             .collect();
         self.with_bound_names(bound_names, |body_scanner| {
@@ -7505,7 +7562,11 @@ fn closure_bound_names(closure: &syn::ExprClosure, param_origin: Option<&str>) -
                 || format!("`{name}`, a parameter of a closure"),
                 ToOwned::to_owned,
             );
-            BoundName { name, origin }
+            BoundName {
+                name,
+                origin,
+                task_result: None,
+            }
         })
         .collect()
 }
@@ -8006,6 +8067,22 @@ fn mentions_ident(expr: &syn::Expr, name: &str) -> bool {
 /// The name bound by an `Err(binding)` or `Err(binding @ subpattern)` pattern, also under a match
 /// guard, or [`None`] for any other pattern.
 fn err_binding(pat: &syn::Pat) -> Option<String> {
+    variant_binding(pat, "Err")
+}
+
+/// # Returns
+///
+/// The name bound by an `Ok(binding)` or `Ok(binding @ subpattern)` pattern, also under a match
+/// guard, or [`None`] for any other pattern.
+fn ok_binding(pat: &syn::Pat) -> Option<String> {
+    variant_binding(pat, "Ok")
+}
+
+/// # Returns
+///
+/// The name bound by a `<variant>(binding)` or `<variant>(binding @ subpattern)` pattern of the
+/// variant named `variant`, also under a match guard, or [`None`] for any other pattern.
+fn variant_binding(pat: &syn::Pat, variant: &str) -> Option<String> {
     let pat = match pat {
         syn::Pat::Guard(pat_guard) => &*pat_guard.pat,
         _ => pat,
@@ -8013,12 +8090,12 @@ fn err_binding(pat: &syn::Pat) -> Option<String> {
     let syn::Pat::TupleStruct(pat_tuple_struct) = pat else {
         return None;
     };
-    let is_err_path = pat_tuple_struct
+    let is_variant_path = pat_tuple_struct
         .path
         .segments
         .last()
-        .is_some_and(|segment| segment.ident == "Err");
-    if !is_err_path || pat_tuple_struct.elems.len() != 1 {
+        .is_some_and(|segment| segment.ident == variant);
+    if !is_variant_path || pat_tuple_struct.elems.len() != 1 {
         return None;
     }
     match pat_tuple_struct.elems.first()? {
@@ -14861,6 +14938,93 @@ mod tests {
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), Vec::<String>::new(), "{body}");
+            assert_eq!(sites_of(&source_text), [expected], "{body}");
+        }
+    }
+
+    #[test]
+    fn ok_bindings_of_a_timeout_forward_what_the_future_runs() {
+        for (body, expected) in [
+            (
+                "match timeout(d, async { load().await }).await {\n    Ok(r) => r,\n    Err(_) => \
+                 Err(Error::Timeout),\n}",
+                vec!["2:26 forward load", "4:15 direct Error::Timeout"],
+            ),
+            (
+                "if let Ok(r) = timeout(d, load()).await {\n    return r;\n}\nErr(Error::Timeout)",
+                vec!["2:27 forward load", "5:1 direct Error::Timeout"],
+            ),
+            (
+                "if ready && let Ok(r) = timeout(d, load()).await {\n    r?;\n}\nOk(())",
+                vec!["3:6 forward load"],
+            ),
+            (
+                "let f = load();\nmatch timeout(d, f).await {\n    Ok(r) => \
+                 r.map_err(Error::Load),\n    Err(_) => Err(Error::Timeout),\n}",
+                vec!["2:9 either load Error::Load", "5:15 direct Error::Timeout"],
+            ),
+            (
+                "match rt.block_on(timeout(d, async { load().await })) {\n    Ok(r) => r,\n    \
+                 Err(_) => Err(Error::Timeout),\n}",
+                vec!["2:38 forward load", "4:15 direct Error::Timeout"],
+            ),
+            (
+                "rt.block_on(timeout(d, async { load().await }))??;\nOk(())",
+                vec!["2:49 forward load", "2:48 forward timeout"],
+            ),
+            (
+                "while let Ok(r) = timeout(d, load()).await {\n    r?;\n}\nOk(())",
+                vec!["3:6 forward load"],
+            ),
+            (
+                "match timeout(d, load()).await {\n    Ok(Ok(v)) => Ok(v),\n    Ok(r) => { let r \
+                 = other(); r }\n    Err(_) => Err(Error::Timeout),\n}",
+                vec!["4:24 forward other", "5:15 direct Error::Timeout"],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(positioned_obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
+        for (body, expected) in
+            [
+                (
+                    "match timeout(d, self.reply).await {\n    Ok(r) => r,\n    Err(_) => \
+                     Err(Error::Timeout),\n}",
+                    "3:14",
+                ),
+                (
+                    "let h = tokio::spawn(work());\nmatch timeout(d, h).await {\n    Ok(r) => \
+                     r?,\n    Err(_) => return Err(Error::Timeout),\n};\nOk(())",
+                    "4:15",
+                ),
+                (
+                    "match timeout(d, tokio::spawn(work())).await {\n    Ok(r) => r?,\n    Err(_) \
+                     => return Err(Error::Timeout),\n};\nOk(())",
+                    "3:15",
+                ),
+                (
+                    "match timeout(d, load()).await.map(f) {\n    Ok(r) => r,\n    Err(_) => \
+                     Err(Error::Timeout),\n}",
+                    "3:14",
+                ),
+                (
+                    "match other().await {\n    Ok(r) => r,\n    Err(_) => Err(Error::Timeout),\n}",
+                    "3:14",
+                ),
+                (
+                    "let t = timeout(d, load()).await;\nmatch t {\n    Ok(r) => r,\n    Err(_) => \
+                     Err(Error::Timeout),\n}",
+                    "4:14",
+                ),
+            ]
+        {
+            let source_text = subject(body);
+            assert_eq!(
+                obligations_of(&source_text),
+                ["direct Error::Timeout"],
+                "{body}"
+            );
             assert_eq!(sites_of(&source_text), [expected], "{body}");
         }
     }

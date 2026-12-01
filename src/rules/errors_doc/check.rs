@@ -7455,4 +7455,112 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn ok_bindings_of_a_timeout_need_the_bullets_of_what_the_future_runs() {
+        let source_text = concat!(
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_in_time(d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = match timeout(d, async { load().await }).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(record)\n",
+            "}\n",
+            "\n",
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_or_fail(d: Duration) -> anyhow::Result<Record> {\n",
+            "    if let Ok(r) = timeout(d, load()).await {\n",
+            "        return r;\n",
+            "    }\n",
+            "    bail!(\"timed out\")\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ok_binding_of_a_timed_out_async_block_needs_its_callee_bullet() {
+        let source_text = concat!(
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "pub async fn load_in_time(d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = match timeout(d, async { load().await }).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:19: `load_in_time` forwards errors from `load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn timeouts_run_by_block_on_are_traced_in_matches_and_at_question_marks() {
+        let source_text = concat!(
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn load_blocking(rt: &Runtime, d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = match rt.block_on(timeout(d, async { load().await })) {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(record)\n",
+            "}\n",
+            "\n",
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`timeout`]'s errors.\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn load_or_time_out(rt: &Runtime, d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = rt.block_on(timeout(d, async { load().await }))??;\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
 }
