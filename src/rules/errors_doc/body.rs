@@ -560,10 +560,13 @@ enum Recursion {
     Possible,
 }
 
-/// What the scan knows about a closure bound with `let name = |..| ..;`.
+/// What the scan knows about a closure bound with `let name = |..| ..;`, or about a type's
+/// constructor fn bound with `let name = Type::ctor;`, which is followed as the closure
+/// `|..| Type::ctor(..)` is.
 #[derive(Debug, Clone)]
 struct ClosureBinding {
-    /// The position of the closure's first `|`, which identifies it.
+    /// The position of the closure's first `|`, which identifies it, or of the start of the
+    /// constructor fn's path.
     position: Position,
 
     /// The errors the closure's body evaluates to, with its parameters hiding outer bindings, when
@@ -588,6 +591,11 @@ struct ClosureBinding {
     /// finds it, which a call of the closure as an error factory makes, such as the conversion of
     /// `|| Outer::from(Error::A)` into `Outer`.
     conversion: Option<Mapping>,
+
+    /// Whether the binding is of a constructor fn's path rather than of a closure, as
+    /// [`BodyScanner::constructor_path_binding`] finds it, so that no closure of the body is at
+    /// [`Self::position`].
+    is_fn_path: bool,
 }
 
 /// A `let` closure that a call by name in a return position unwrapped, with how the errors that
@@ -1127,11 +1135,13 @@ struct BodyScanner<'context, 'ast> {
     /// `async { .. }.await` or `let x = (|| ..)();`.
     literal_error_nesting: usize,
 
-    /// The closures bound with `let name = |..| ..;`, by name.
+    /// The closures bound with `let name = |..| ..;`, and the constructor fns bound with
+    /// `let name = Type::ctor;`, as [`Self::constructor_path_binding`] finds them, by name.
     closure_bindings: HashMap<String, ClosureBinding>,
 
     /// The fn paths bound with `let name = path;`, by name, as [`Self::fn_path_binding`] finds
-    /// them. A call of such a name forwards nothing and is reported instead.
+    /// them, other than the constructor fns of [`Self::closure_bindings`]. A call of such a name
+    /// forwards nothing and is reported instead.
     fn_path_bindings: HashMap<String, FnPathBinding>,
 
     /// The errors bound with `let name = <error constructor>;`, by name.
@@ -2374,6 +2384,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if let Some(ident) = expr_path.path.get_ident() {
             let name = ident.to_string();
             if let Some(closure_binding) = self.closure_bindings.get(&name) {
+                if closure_binding.is_fn_path {
+                    return closure_binding.tail_callee.clone().map_or(
+                        TaskSource::Unknown,
+                        |callee| TaskSource::Call {
+                            call_binding: CallBinding::unadapted(callee),
+                        },
+                    );
+                }
                 return TaskSource::Scope {
                     position: closure_binding.position,
                 };
@@ -3768,7 +3786,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     position,
                     is_named: false,
                 });
-            } else if let Some(closure_binding) = self.named_closure_binding(arg) {
+            } else if let Some(closure_binding) = self.named_closure_binding(arg)
+                && !closure_binding.is_fn_path
+            {
                 callee.passed_scopes.push(PassedScope {
                     position: closure_binding.position,
                     is_named: true,
@@ -4403,9 +4423,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             return error_set;
         }
-        if let Some(qualifier) = path.qualifier()
-            && is_upper_camel_case(qualifier)
-            && !self.fn_item.scope.is_self_name(qualifier)
+        if self.is_type_constructor_path(&path)
+            && let Some(qualifier) = path.qualifier()
             && let Some(type_path) = path.parent()
         {
             let mut spellings = Spellings::of_error(type_path.clone(), Some(type_path));
@@ -4418,6 +4437,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return ErrorSet::single(spellings);
         }
         self.resolve_helper(&path, mode)
+    }
+
+    /// # Returns
+    ///
+    /// Whether `path` names a constructor fn of a type: its last segment isn't upper camel case,
+    /// and its qualifier is, and isn't a name of the fn's `Self` type, such as `DecodeError::new`.
+    fn is_type_constructor_path(&self, path: &SymbolPath) -> bool {
+        !is_upper_camel_case(path.last())
+            && path.qualifier().is_some_and(|qualifier| {
+                is_upper_camel_case(qualifier) && !self.fn_item.scope.is_self_name(qualifier)
+            })
     }
 
     /// Resolves a helper one level deep, by `mode`:
@@ -5861,6 +5891,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 .then(|| value_error_set.into_resolved_errors())
                 .flatten(),
             conversion: self.explicit_conversion(&closure.body),
+            is_fn_path: false,
         };
         self.facts.closure_names.insert(name.clone());
         self.closure_bindings.insert(name, closure_binding);
@@ -5872,7 +5903,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// [`None`] if it binds no fn path. A fn path is a path whose last segment starts with a
     /// lowercase letter or `_`, and that is qualified, such as `Self::load`, or isn't `self`, a
     /// parameter of the fn or a local binding. A name bound to a fn path binds that fn path too. A
-    /// callable parameter and a `let` closure binding aren't fn paths.
+    /// callable parameter and a `let` closure binding aren't fn paths, and neither is a type's
+    /// constructor fn that [`Self::constructor_path_binding`] binds as a closure, which `let`
+    /// checks first.
     fn fn_path_binding(&self, init: &syn::Expr) -> Option<FnPathBinding> {
         let syn::Expr::Path(expr_path) = peel_references(init) else {
             return None;
@@ -5896,6 +5929,51 @@ impl<'ast> BodyScanner<'_, 'ast> {
         Some(FnPathBinding {
             path: self.symbol(path)?,
             text: expr_text::expr_path_text(expr_path),
+        })
+    }
+
+    /// # Returns
+    ///
+    /// The binding that the initializer `init` of a `let` binds, after peeling references, if it
+    /// is the path of a type's constructor fn, as [`Self::is_type_constructor_path`] decides, such
+    /// as `DecodeError::new`, other than a conversion fn, as [`is_conversion_fn`] matches it, or a
+    /// name bound to such a path. Such a path is followed as the closure `|..| Type::ctor(..)`:
+    /// its errors are those that [`Self::classify_constructor`] builds for the call, and its tail
+    /// callee is the path. It is [`None`] for any other initializer.
+    fn constructor_path_binding(&self, init: &syn::Expr) -> Option<ClosureBinding> {
+        let init = peel_references(init);
+        let syn::Expr::Path(expr_path) = init else {
+            return None;
+        };
+        if expr_path.qself.is_some() {
+            return None;
+        }
+        if let Some(ident) = expr_path.path.get_ident() {
+            return self
+                .closure_bindings
+                .get(&ident.to_string())
+                .filter(|closure_binding| closure_binding.is_fn_path)
+                .cloned();
+        }
+        if is_conversion_fn(init) {
+            return None;
+        }
+        let path = self.symbol(&expr_path.path)?;
+        if !self.is_type_constructor_path(&path) {
+            return None;
+        }
+        Some(ClosureBinding {
+            position: span::start_position(expr_path.span()),
+            error_set: self.classify_constructor(
+                path,
+                &syn::punctuated::Punctuated::new(),
+                HelperMode::Off,
+            ),
+            tail_callee: self.path_callee(&expr_path.path, false),
+            future_tail_callee: self.path_callee(&expr_path.path, true),
+            value_errors: None,
+            conversion: None,
+            is_fn_path: true,
         })
     }
 
@@ -5992,6 +6070,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let name = pat_ident.ident.to_string();
             let is_typed = matches!(local.pat, syn::Pat::Type(_));
             let fn_path_binding = self.fn_path_binding(&local_init.expr);
+            let constructor_path_binding = self.constructor_path_binding(&local_init.expr);
             let rewrapped_binding = self.rewrapped_binding(&name, local_init);
             let task_result = local_init
                 .diverge
@@ -6028,6 +6107,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 if wrapped_future(awaited_init, true).is_some() {
                     self.record_call_binding(name, init, is_typed);
                 }
+            } else if let Some(closure_binding) = constructor_path_binding {
+                self.closure_bindings.insert(name, closure_binding);
             } else if let Some(fn_path_binding) = fn_path_binding {
                 self.fn_path_bindings.insert(name, fn_path_binding);
             } else if self.is_fn_path_binding_call(init) {
@@ -15185,6 +15266,96 @@ mod tests {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), Vec::<String>::new(), "{body}");
             assert_eq!(sites_of(&source_text), [expected], "{body}");
+        }
+    }
+
+    #[test]
+    fn constructor_paths_bound_with_let_are_followed_as_closures() {
+        for (body, expected) in [
+            (
+                "let f = Error::new;\nErr(f(\"x\"))",
+                vec!["3:1 direct Error|Error::New|Error::new"],
+            ),
+            (
+                "let f = Error::new;\nlet e = f(\"x\");\nErr(e)",
+                vec!["4:1 direct Error|Error::New|Error::new"],
+            ),
+            (
+                "let f = Error::new;\ndecode().map_err(f)",
+                vec!["3:1 either decode Error|Error::New|Error::new"],
+            ),
+            (
+                "let f = Error::new;\nfind().ok_or_else(|| f(\"x\"))?;\nOk(())",
+                vec!["3:8 direct Error|Error::New|Error::new"],
+            ),
+            (
+                "let f = Store::load;\nf(1)?;\nOk(())",
+                vec!["3:5 forward Store::load"],
+            ),
+            (
+                "let f = &Error::new;\nErr(f(\"x\"))",
+                vec!["3:1 direct Error|Error::New|Error::new"],
+            ),
+            (
+                "let f = Error::new;\nlet g = f;\nErr(g(\"x\"))",
+                vec!["4:1 direct Error|Error::New|Error::new"],
+            ),
+            (
+                "let f = Error::new;\nlet f = |e| other(e);\nErr(f(\"x\"))",
+                vec!["4:1 helper-error f ?"],
+            ),
+            (
+                "let f = Store::load;\nretry(f)?;\nOk(())",
+                vec!["3:9 forward retry"],
+            ),
+            (
+                "let f = Store::load;\nlet mut r = retry(f);\nr = retry(f);\nr?;\nOk(())",
+                vec!["5:2 forward retry"],
+            ),
+            (
+                "let f = Store::load;\ntokio::task::spawn_blocking(f).await??;\nOk(())",
+                vec![
+                    "3:38 forward Store::load",
+                    "3:37 direct tokio::task::JoinError",
+                ],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(positioned_obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+            assert_eq!(
+                fn_path_binding_calls_of(&source_text),
+                Vec::<String>::new(),
+                "{body}"
+            );
+        }
+        for (source_text, expected) in [
+            (
+                subject("let f = fs::read;\nf(1)?;\nOk(())"),
+                "3:1 f fs::read",
+            ),
+            (subject("let f = parse;\nf(1)?;\nOk(())"), "3:1 f parse"),
+            (
+                subject("let f = <T as Load>::load;\nf(1)?;\nOk(())"),
+                "3:1 f <T as Load>::load",
+            ),
+            (
+                "impl Store {\n    fn subject(&self) -> Result<(), Error> {\n        let f = \
+                 Self::load;\n        f(self, 1)?;\n        Ok(())\n    }\n}"
+                    .to_owned(),
+                "4:9 f Self::load",
+            ),
+        ] {
+            assert_eq!(
+                fn_path_binding_calls_of(&source_text),
+                [expected],
+                "{source_text}"
+            );
+            assert_eq!(
+                obligations_of(&source_text),
+                Vec::<String>::new(),
+                "{source_text}"
+            );
         }
     }
 }

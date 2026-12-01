@@ -7684,4 +7684,106 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn constructor_path_bound_with_let_builds_its_type() {
+        let source_text = concat!(
+            "/// Decodes the wire value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`DecodeError`] if the wire value is empty.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`decode`]'s errors, as [`DecodeError`].\n",
+            "pub fn from_wire(wire: &Wire) -> Result<Outcome, DecodeError> {\n",
+            "    let to_decode_error = DecodeError::new;\n",
+            "    if wire.is_empty() {\n",
+            "        return Err(to_decode_error(\"empty\"));\n",
+            "    }\n",
+            "    decode(wire).map_err(to_decode_error)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn constructor_path_bound_with_let_checks_the_head_and_the_as_clause() {
+        let source_text = concat!(
+            "/// Decodes the wire value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`decode`]'s errors, as [`OtherError`].\n",
+            "pub fn from_wire(wire: &Wire) -> Result<Outcome, DecodeError> {\n",
+            "    let to_decode_error = DecodeError::new;\n",
+            "    if wire.is_empty() {\n",
+            "        return Err(to_decode_error(\"empty\"));\n",
+            "    }\n",
+            "    decode(wire).map_err(to_decode_error)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `from_wire` maps errors from `decode` into [`DecodeError`], but its bullet \
+                 says \", as [`OtherError`]\"; write \"* [`decode`]'s errors, as \
+                 [`DecodeError`].\"",
+                "11:16: `from_wire` returns [`DecodeError`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`DecodeError`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn constructor_path_bound_with_let_called_at_a_question_mark_forwards_it() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Store::load`]'s errors.\n",
+            "pub fn load_record(id: u64) -> Result<Record, Error> {\n",
+            "    let fetch = Store::load;\n",
+            "    let record = fetch(id)?;\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn self_qualified_fn_path_bound_with_let_is_still_reported() {
+        let source_text = concat!(
+            "impl Store {\n",
+            "    /// Fetches two records.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Self::load`]'s errors.\n",
+            "    fn fetch_pair(&self, a: u64, b: u64) -> Result<(Record, Record), Error> {\n",
+            "        let fetch = Self::load;\n",
+            "        Ok((fetch(self, a)?, fetch(self, b)?))\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:13: `fetch_pair` calls `Self::load` through `fetch`, a `let` binding that \
+                 `errors-doc` doesn't follow; call `Self::load` directly",
+                "11:30: `fetch_pair` calls `Self::load` through `fetch`, a `let` binding that \
+                 `errors-doc` doesn't follow; call `Self::load` directly",
+            ]
+        );
+    }
 }

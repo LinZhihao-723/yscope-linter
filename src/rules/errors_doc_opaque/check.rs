@@ -1517,4 +1517,29 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn constructor_paths_bound_with_let_are_no_sites() {
+        let source_text = concat!(
+            "/// Decodes the wire value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`DecodeError`] if the wire value is empty.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`decode`]'s errors, as [`DecodeError`].\n",
+            "pub fn from_wire(wire: &Wire) -> Result<Outcome, DecodeError> {\n",
+            "    let to_decode_error = DecodeError::new;\n",
+            "    if wire.is_empty() {\n",
+            "        return Err(to_decode_error(\"empty\"));\n",
+            "    }\n",
+            "    decode(wire).map_err(to_decode_error)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
 }
