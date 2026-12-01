@@ -142,8 +142,10 @@ pub const CLOSURE_ADAPTOR_METHODS: [&str; 10] = [
 ];
 
 /// Methods that wrap a future into one with the same output, such as `.instrument(span)` or
-/// `.boxed()`. A future wrapped in a member is the future its receiver is, wherever the scan
-/// awaits, binds, matches, spawns or passes it.
+/// `.boxed()`. A same-named method may not be a future wrapper, so a call of a member with at most
+/// one argument is the future its receiver is only where its value is a future that the fn runs,
+/// such as an awaited one, and is a call of the method elsewhere. A call of a member on `self`,
+/// such as `self.instrument(job)`, is always a call of the fn's own method.
 pub const FUTURE_WRAPPER_METHODS: [&str; 6] = [
     "instrument",
     "in_current_span",
@@ -155,13 +157,13 @@ pub const FUTURE_WRAPPER_METHODS: [&str; 6] = [
 
 /// Fns that wrap a future into one with the same output, such as `Box::pin(f)`, each as the last
 /// two segments of its path. A call of a member with exactly one argument is the future its
-/// argument is, as for [`FUTURE_WRAPPER_METHODS`].
+/// argument is, wherever the scan awaits, binds, matches, spawns or passes it.
 pub const FUTURE_WRAPPER_FNS: [(&str, &str); 2] = [("Box", "pin"), ("Box", "new")];
 
 /// Macros that pin a future in place, such as `std::pin::pin!(f)`, by the last segment of the
 /// macro's path. A member's value is the future its only argument is, as for
-/// [`FUTURE_WRAPPER_METHODS`]. `tokio::pin!(f)` is a statement that pins `f` under its own name, so
-/// it is never a value.
+/// [`FUTURE_WRAPPER_FNS`]. `tokio::pin!(f)` is a statement that pins `f` under its own name, so it
+/// is never a value.
 pub const FUTURE_WRAPPER_MACROS: [&str; 1] = ["pin"];
 
 /// The head of the join error of an awaited tokio task, as [`SPAWN_FNS`] traces it.

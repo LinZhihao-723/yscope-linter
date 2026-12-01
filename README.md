@@ -241,11 +241,11 @@ its name or code.
 >   ``[`PreparedChild::create`]'s errors.``, and `Box::pin(load()).await.map_err(Error::Io)?`
 >   requires ``[`load`]'s errors, as [`Error::Io`].``. So does a wrapper that takes its name's own
 >   binding, as in `let f = load(); let f = std::pin::pin!(f); f.await?`, and a closure whose value
->   is a wrapped call, when the fn awaits the closure's call, as in
->   `let c = || load().boxed(); c().await?`. A bullet for the wrapper,
->   such as ``[`Box::pin`]'s errors.``, ``[`boxed`]'s errors.``, ``[`std::pin::pin!`]'s errors.``
->   or ``[`instrument`]'s errors.``, is stale, and a finding for a tail wrapped call moves to the
->   call's name.
+>   is a wrapped call, when the fn runs the closure's call as a future, as in
+>   `let c = || load().boxed(); c().await?`, `let f = c(); f.await?` or `tokio::spawn(c()).await??`.
+>   A bullet for the wrapper, such as ``[`Box::pin`]'s errors.``, ``[`boxed`]'s errors.``,
+>   ``[`std::pin::pin!`]'s errors.`` or ``[`instrument`]'s errors.``, is stale, and a finding for a
+>   tail wrapped call moves to the call's name.
 > * A task handle awaited behind a wrapper, as in `Box::pin(tokio::spawn(run())).await??`, is a
 >   traced task, so it requires the join error and the bullets of what the task runs, a bullet for
 >   the wrapper is stale, and an `allow(errors-doc-opaque)` that confirmed its outer `?` is now

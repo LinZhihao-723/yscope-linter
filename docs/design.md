@@ -1973,22 +1973,30 @@ drop it. A future that runs in place, awaited, joined by `try_join!`, run by `bl
 out by `timeout(..)` (`awaited_async_block`, `run_async_block`), runs an `Owned` async block in
 place all the same, since `classify_in_place_async` visits the block itself.
 
-A fn's own method may share a `FUTURE_WRAPPER_METHODS` name (`is_future_wrapper_method_call`), so a
-wrapper method is a wrapper only around a future that the fn runs. `wrapped_future` takes an
-`is_future` flag, and the scan sets it where it knows the value is such a future: under a `.await`
-(`peel_awaited_error_adaptors` reports one peeled under error adaptors), inside another wrapper, and
-in the future positions, which are the futures of `try_join!` (`classify_future`), `timeout(..)` and
-`block_on(..)` (`callee_in(x, true)`), what a spawned task runs, the closure values that produce
+A type may have a method that shares a `FUTURE_WRAPPER_METHODS` name
+(`is_future_wrapper_method_call`), so a wrapper method is a wrapper only around a future that the fn
+runs. `wrapped_future` takes an `is_future` flag, and the scan sets it where it knows the value is
+such a future: under a `.await` (`peel_awaited_error_adaptors` reports one peeled under error
+adaptors), inside another wrapper, and in the future positions, which are the futures of `try_join!`
+(`classify_future`), `timeout(..)` and `block_on(..)` (`callee_in(x, true)`), what a spawned task
+runs (`task_source` binds a call with `call_binding_in(x, true)`), the closure values that produce
 the futures of a sink (case 11 of [Values that leave the fn](#values-that-leave-the-fn)), and the
 value of a closure whose call is such a future, as in `c().await` after `let c = || x.boxed();`
 (`classify_in_place_closure` for a closure that runs in place, and `future_tail_callee` beside a
-closure binding's `tail_callee` for one that doesn't). A `match`, `if let` or `let`-`else` on an
-awaited binding, as in `match s.await { Err(e) => Err(e), .. }`, classifies the binding as a future
-too (`classify_scrutinee`).
-Elsewhere, as at a `?` or a tail that nothing awaits, `self.builder().boxed()?` forwards `boxed`. A
-`let` binding can't tell yet how its name is used, so it keeps both bindings
-(`CallBinding::unawaited`, see [Bindings](#bindings)). The fn wrappers and the macro wrapper are
-wrappers everywhere: their value can only be awaited, so no other use of them compiles.
+closure binding's `tail_callee` for one that doesn't). The `let` binding of an in-place closure
+call, as in `let f = c(); f.await?`, runs the closure's value as a future when `BindingExitFinder`
+finds the binding awaited on its way out (`BindingExit::is_awaited`). `classify_scrutinee`
+classifies an awaited binding as a future for the `match` and `if let` forwarding
+(`match_forwarding`, `forward_binding`), and `scrutinee_binding` resolves the binding with
+`is_awaited_scrutinee` for a `let`-`else`, a kept-binding match and `.or_else(..)`, so
+`match s.await { Err(e) => Err(e), .. }` and `let Err(e) = s.await else { .. }` forward the wrapped
+call. Elsewhere, as at a `?` or a tail that nothing awaits, `self.builder().boxed()?` forwards
+`boxed`. A `let` binding can't tell yet how its name is used, so it keeps both bindings
+(`CallBinding::unawaited`, see [Bindings](#bindings)), also for a call of a closure whose value may
+be a wrapper method. A call on `self`, such as `self.instrument(job)`, is never a wrapper
+(`is_future_wrapper_method_call` rules out the receiver `self`): a method called on `self` is taken
+as the fn's own method. The fn wrappers and the macro wrapper are wrappers everywhere: their value
+can only be awaited, so no other use of them compiles.
 
 The same peeling is used wherever the scan meets a future:
 

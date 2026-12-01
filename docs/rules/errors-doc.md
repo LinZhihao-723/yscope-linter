@@ -1651,7 +1651,8 @@ future:
 * around an async block that a closure returns, as in `let c = || Box::pin(async { .. });`, so
   `c().await?` is classified as for `|| async { .. }`;
 * as the value of a closure whose call the fn runs in one of these ways, as in
-  `let c = || call().boxed(); c().await?` or `(|| Box::pin(call()))().await?`;
+  `let c = || call().boxed(); c().await?`, `let f = c(); f.await?`, `tokio::spawn(c())` or
+  `(|| Box::pin(call()))().await?`;
 * in a `match` or an `if let` on the awaited value that passes the error on, as in
   `match Box::pin(call()).await { Err(e) => Err(e), .. }`;
 * among the futures of `try_join!(..)`, `timeout(..)` and `block_on(..)`, and the futures that a
@@ -1663,12 +1664,14 @@ future:
 * around what a spawned task runs, and around an awaited task handle, as [Spawned
   tasks](#spawned-tasks) describes, so `Box::pin(tokio::spawn(run())).await??` is a traced task.
 
-A fn's own method may share a wrapper method's name, so `.boxed()`, `.boxed_local()` and the
-tracing wrappers are wrappers only around a future that the fn runs in one of these ways. Anywhere
-else, such as at a `?` that nothing awaits, the call is a call of the method:
+A type may have a method that shares a wrapper method's name, so `.boxed()`, `.boxed_local()` and
+the tracing wrappers are wrappers only around a future that the fn runs in one of these ways.
+Anywhere else, such as at a `?` that nothing awaits, the call is a call of the method:
 `self.builder().boxed()?` forwards `boxed`, as `let s = self.builder().boxed(); s?` does, while
-`let f = call().boxed(); f.await?` forwards `call`. `Box::pin(..)`, `Box::new(..)` and `pin!(..)`
-are wrappers everywhere.
+`let f = call().boxed(); f.await?` forwards `call`. A call on `self`, such as
+`self.instrument(job).await?`, is a call of the fn's own method even where the fn runs it, so a
+bullet such as ``[`Self::instrument`]'s errors.`` documents it. `Box::pin(..)`, `Box::new(..)` and
+`pin!(..)` are wrappers everywhere.
 
 ```rust
 /// Prepares the children.
@@ -2463,10 +2466,10 @@ name, spawned tasks, future wrappers and pass-through helpers:
   call behind `Box::new(..)` or a tracing wrapper such as `.instrument(..)`, and for a closure
   passed to a call, run by a task or bound with `let` and called or passed by name behind
   `Box::new(..)`, add a bullet for each call and error that leaves the block or the closure, and
-  remove a bullet for `Box::new` or for the closure's name. For a wrapper around a value
-  that isn't a call, a binding of one or a callable parameter, such as `Box::pin(self.fut).await?`
-  or `let f = Box::pin(async { .. }); f.await?`, for the bound awaited value of a wrapped binding,
-  as in `let r = Box::pin(f).await; r?`, and for a closure called in place whose value is a wrapped
+  remove a bullet for `Box::new` or for the closure's name. For a wrapper around a value that isn't
+  a call, a binding of one or a callable parameter, such as `Box::pin(self.fut).await?` or
+  `let f = Box::pin(async { .. }); f.await?`, for the bound awaited value of a wrapped binding, as
+  in `let r = Box::pin(f).await; r?`, and for a closure called in place whose value is a wrapped
   async block, as in `(|| Box::pin(async { .. }))().await?`, confirm the new opaque site, or await
   the async block in place. For a task handle awaited behind a wrapper, as in
   `Box::pin(tokio::spawn(run())).await??`, document the task as a traced one, as above.
