@@ -15,6 +15,7 @@ use crate::rules::errors_doc::file_index::ExitCollector;
 use crate::rules::errors_doc::file_index::FileIndex;
 use crate::rules::errors_doc::file_index::HelperFn;
 use crate::rules::errors_doc::file_index::HelperKind;
+use crate::rules::errors_doc::items::CallableOutput;
 use crate::rules::errors_doc::items::FnItem;
 use crate::rules::errors_doc::known_apis;
 use crate::rules::errors_doc::macros;
@@ -27,6 +28,8 @@ use crate::syntax::patterns;
 use crate::syntax::span;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
+use crate::syntax::types::DeclaredReturn;
+use crate::syntax::types::declared_return;
 use crate::syntax::types::peel_type_parens;
 
 /// What a fn body says about the errors that leave it.
@@ -146,6 +149,12 @@ impl NestedScopeKind {
 pub struct Obligation {
     pub kind: ObligationKind,
     pub position: Position,
+
+    /// Whether the obligation is of a call that is the value of a closure passed to a call, with a
+    /// return type that the scan can't resolve, as [`BodyScanner::record_forward`] describes, so
+    /// the closure may declare its return type in place of a bullet for the call. A call that is
+    /// also an obligation of the same kind elsewhere isn't.
+    pub is_unresolved_closure_value: bool,
 }
 
 /// The kinds of [`Obligation`].
@@ -329,7 +338,9 @@ impl Spellings {
     }
 }
 
-/// Scans the body of `fn_item`. A recursive call of the fn forwards nothing.
+/// Scans the body of `fn_item`. A recursive call of the fn forwards nothing. An obligation of a
+/// call that is the value of a closure loses its [`Obligation::is_unresolved_closure_value`] if an
+/// obligation of the same kind isn't such a value.
 ///
 /// # Type Parameters
 ///
@@ -369,6 +380,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         unwrapped_let_closures: HashSet::new(),
         let_closure_call_positions: HashSet::new(),
         unwrapped_value_site: None,
+        unwrapped_closure_can_annotate: false,
         opaque_sites: BTreeMap::new(),
         try_operand_texts: HashMap::new(),
         in_place_try_exit_origins: HashMap::new(),
@@ -381,6 +393,17 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         body_scanner.classify_block_value(block, Site::Tail);
     }
     let mut facts = body_scanner.facts;
+    let exit_kinds: Vec<ObligationKind> = facts
+        .obligations
+        .iter()
+        .filter(|obligation| !obligation.is_unresolved_closure_value)
+        .map(|obligation| obligation.kind.clone())
+        .collect();
+    for obligation in &mut facts.obligations {
+        if exit_kinds.contains(&obligation.kind) {
+            obligation.is_unresolved_closure_value = false;
+        }
+    }
     facts.opaque_sites = body_scanner
         .opaque_sites
         .into_values()
@@ -501,6 +524,10 @@ struct Callee {
     /// when the call's error leaves it, such as the closure of `retry(|| ..)`, as
     /// [`BodyScanner::unwrap_scope`] describes.
     passed_scopes: Vec<PassedScope>,
+
+    /// What the declared return type of the called fn tells, as [`BodyScanner::path_return`] and
+    /// [`BodyScanner::self_method_return`] find it.
+    declared_return: DeclaredReturn,
 }
 
 /// A closure or async block passed to a call, as [`Callee::passed_scopes`] keeps it.
@@ -645,6 +672,20 @@ struct NestedScope {
 
     /// Whether the scope's value is an `Option`, so its `?` are no error sites.
     returns_option: bool,
+
+    /// Whether the scope is a closure that declares a return type that isn't a `Result`, as
+    /// [`BodyScanner::closure_declares_no_result`] decides, so its value and `return` values leave
+    /// nothing.
+    declares_no_result: bool,
+}
+
+impl NestedScope {
+    /// The body of a generator macro such as `stream!`.
+    const GENERATOR: Self = Self {
+        kind: NestedScopeKind::Generator,
+        returns_option: false,
+        declares_no_result: false,
+    };
 }
 
 /// Where the value of a `let` binding of an in-place scope leaves its scope, as
@@ -1173,6 +1214,11 @@ struct BodyScanner<'context, 'ast> {
     /// closure may return a plain value.
     unwrapped_value_site: Option<Site>,
 
+    /// Whether the closure passed to a call being unwrapped may declare its return type instead of
+    /// documenting a call that is its value: it declares none, its body isn't an async block, and
+    /// nothing in it returns a `Result`, as [`closure_has_result_evidence`] decides.
+    unwrapped_closure_can_annotate: bool,
+
     /// The opaque sites, by position. A position visited at several depths, such as one in an
     /// in-place closure, keeps the record of the shallowest depth.
     opaque_sites: BTreeMap<Position, RecordedSite>,
@@ -1197,13 +1243,23 @@ struct BodyScanner<'context, 'ast> {
 
 impl<'ast> BodyScanner<'_, 'ast> {
     /// Records an obligation, mapped by [`Self::exit_adaptor`] as [`Self::map_exit`] describes, at
-    /// `position`, or at [`Self::exit_anchor`] if it is set. Inside a nested scope, only the
-    /// obligation's callee is recorded, as a nested callee.
-    fn record(&mut self, kind: ObligationKind, position: Position) {
+    /// `position`, or at [`Self::exit_anchor`] if it is set, with
+    /// [`Obligation::is_unresolved_closure_value`] set to `is_unresolved_closure_value`. Inside a
+    /// nested scope, only the obligation's callee is recorded, as a nested callee.
+    fn record(
+        &mut self,
+        kind: ObligationKind,
+        position: Position,
+        is_unresolved_closure_value: bool,
+    ) {
         if self.nested_scopes.is_empty() {
             let kind = self.map_exit(kind);
             let position = self.exit_anchor.unwrap_or(position);
-            self.facts.obligations.push(Obligation { kind, position });
+            self.facts.obligations.push(Obligation {
+                kind,
+                position,
+                is_unresolved_closure_value,
+            });
         } else if let Some(callee) = kind.callee() {
             self.facts
                 .nested_callees
@@ -1340,8 +1396,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// * A recursive call records nothing.
     /// * A possibly recursive call records only its callee, as a nested callee.
+    /// * A call whose value leaves unchanged at a plain value site, as
+    ///   [`Self::is_plain_value_site`] decides, records nothing if its callee is declared to return
+    ///   something other than a `Result`, as [`Callee::declared_return`] tells.
     /// * Any other call is a `Forward` obligation, recorded with its passed scopes as
-    ///   [`Self::record_call`] does.
+    ///   [`Self::record_call`] does. At the value site of a closure passed to a call being
+    ///   unwrapped, a call whose return type the scan can't resolve sets
+    ///   [`Obligation::is_unresolved_closure_value`] if the closure may declare its return type, as
+    ///   [`Self::unwrapped_closure_can_annotate`] tells.
     fn record_forward(&mut self, callee: Callee, site: Site, mapping: Mapping) {
         match callee.recursion {
             Recursion::No => {}
@@ -1358,11 +1420,40 @@ impl<'ast> BodyScanner<'_, 'ast> {
             Mapping::Unchanged => self.binding_mapping.clone(),
             mapping => mapping,
         };
+        let is_plain_value = mapping == Mapping::Unchanged && self.is_plain_value_site(site);
+        if is_plain_value && callee.declared_return == DeclaredReturn::NotResult {
+            return;
+        }
+        let is_unresolved_closure_value = is_plain_value
+            && callee.declared_return == DeclaredReturn::Unknown
+            && self.unwrapped_closure_can_annotate;
         let kind = ObligationKind::Forward {
             callee: callee.spellings,
             mapping,
         };
-        self.record_call(kind, position, &callee.passed_scopes, site);
+        self.record_call(
+            kind,
+            position,
+            &callee.passed_scopes,
+            site,
+            is_unresolved_closure_value,
+        );
+    }
+
+    /// Decides whether `site` is where a plain value leaves a closure or an async block: the value
+    /// site of a closure passed to a call being unwrapped, as [`Self::unwrapped_value_site`]
+    /// describes, or a tail site inside a nested scope. The fn's own tail and `?` sites, whose
+    /// values are `Result`s, are none.
+    ///
+    /// # Returns
+    ///
+    /// Whether `site` is such a site.
+    fn is_plain_value_site(&self, site: Site) -> bool {
+        if self.nested_scopes.is_empty() {
+            self.unwrapped_value_site == Some(site)
+        } else {
+            site == Site::Tail
+        }
     }
 
     /// Records that `callee`'s error leaves the fn at `site` through a mapping the scan can't
@@ -1374,11 +1465,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
             callee: callee.spellings,
             mapper,
         };
-        self.record_call(kind, position, &callee.passed_scopes, site);
+        self.record_call(kind, position, &callee.passed_scopes, site, false);
     }
 
     /// Records `kind`, the obligation at `position` of a call whose error leaves the fn at `site`,
-    /// and unwraps the closures and async blocks of `passed_scopes` that the call is passed, as
+    /// with [`Obligation::is_unresolved_closure_value`] set to `is_unresolved_closure_value`, and
+    /// unwraps the closures and async blocks of `passed_scopes` that the call is passed, as
     /// [`Self::unwrap_scope`] describes, with the adaptor that maps the call's error as `kind`
     /// tells. The obligations of a closure passed by name are recorded at `position`, as
     /// [`Self::exit_anchor`] describes.
@@ -1388,6 +1480,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         position: Position,
         passed_scopes: &[PassedScope],
         site: Site,
+        is_unresolved_closure_value: bool,
     ) {
         let adaptor = match &kind {
             ObligationKind::Forward { mapping, .. } => BoundAdaptor::from(mapping),
@@ -1405,7 +1498,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 BoundAdaptor::None
             }
         };
-        self.record(kind, position);
+        self.record(kind, position, is_unresolved_closure_value);
         for passed_scope in passed_scopes {
             let outer_anchor = self.exit_anchor;
             if passed_scope.is_named {
@@ -1428,7 +1521,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A closure passed to a call may return a plain value, so its value is no opaque site unless
     ///   it is error-shaped, as [`Self::unwrapped_value_site`] describes. A task's value is the
     ///   `Result` that an outer `?` unwraps.
-    /// * A closure that returns an `Option` isn't unwrapped.
+    /// * A closure that returns an `Option`, or that declares a return type that isn't a `Result`,
+    ///   as [`Self::closure_declares_no_result`] decides, isn't unwrapped.
     ///
     /// Nothing is unwrapped inside a nested scope, whose visit records the scope's callees as
     /// nested callees already, nor a scope outside [`Self::scope_index`], nor one being unwrapped.
@@ -1446,13 +1540,23 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         };
         if let ScopeRef::Closure { closure } = scope
-            && closure_returns_option(closure)
+            && (closure_returns_option(closure) || self.closure_declares_no_result(closure))
         {
             return;
         }
         if !self.unwrapping.insert(scope_position) {
             return;
         }
+        let can_annotate = is_passed_to_call
+            && matches!(
+                scope,
+                ScopeRef::Closure { closure }
+                    if matches!(closure.output, syn::ReturnType::Default)
+                        && passed_async_block(&closure.body).is_none()
+                        && !closure_has_result_evidence(closure)
+            );
+        let outer_can_annotate =
+            std::mem::replace(&mut self.unwrapped_closure_can_annotate, can_annotate);
         let binding_mapping = std::mem::replace(&mut self.binding_mapping, Mapping::Unchanged);
         let outer_adaptor = self.exit_adaptor.clone();
         self.exit_adaptor = outer_adaptor.compose(adaptor);
@@ -1478,6 +1582,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
         }
         self.in_place_return_site = outer_return_site;
+        self.unwrapped_closure_can_annotate = outer_can_annotate;
         self.unwrapped_value_site = outer_value_site;
         self.exit_adaptor = outer_adaptor;
         self.binding_mapping = binding_mapping;
@@ -1627,7 +1732,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             } else {
                 explicit.clone()
             };
-            self.record(ObligationKind::Direct { error, mapping }, position);
+            self.record(ObligationKind::Direct { error, mapping }, position, false);
         }
         error_set.has_unknown || error_set.has_value
     }
@@ -2265,7 +2370,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         };
         let error = Spellings::of_error(head.clone(), Some(head));
         let position = site.position_or(span::start_position(expr.span()));
-        self.record(ObligationKind::Direct { error, mapping }, position);
+        self.record(ObligationKind::Direct { error, mapping }, position, false);
     }
 
     /// Classifies the error of a traced task, the result `expr` that leaves the fn at `site`, by
@@ -2339,6 +2444,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         mapping: Mapping::Unchanged,
                     },
                     position,
+                    false,
                 );
             }
         } else {
@@ -2396,6 +2502,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(ident.span()),
             recursion: Recursion::No,
             passed_scopes: Vec::new(),
+            declared_return: DeclaredReturn::Unknown,
         })
     }
 
@@ -2557,8 +2664,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// The closure that `call` calls by its `let` binding's name, such as `inner(1)` after
     /// `let inner = |x| ..;`, outside nested scopes, or [`None`] if `call` calls no such closure,
-    /// or the closure is in a macro body, returns an `Option` or is async, as [`is_async_closure`]
-    /// decides.
+    /// or the closure is in a macro body, returns an `Option`, declares a return type that isn't a
+    /// `Result`, as [`Self::closure_declares_no_result`] decides, or is async, as
+    /// [`is_async_closure`] decides.
     fn called_let_closure(&self, call: &syn::ExprCall) -> Option<&'ast syn::ExprClosure> {
         let syn::Expr::Path(expr_path) = peel_parens(&call.func) else {
             return None;
@@ -2571,7 +2679,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let ScopeRef::Closure { closure } = self.scope_index.get(&position).copied()? else {
             return None;
         };
-        (!closure_returns_option(closure) && !is_async_closure(closure)).then_some(closure)
+        let is_unwrapped = !closure_returns_option(closure)
+            && !self.closure_declares_no_result(closure)
+            && !is_async_closure(closure);
+        is_unwrapped.then_some(closure)
     }
 
     /// Classifies `call`, a call of the `let` closure `closure` by name whose value leaves the fn
@@ -3112,7 +3223,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     errors: self.convert_mapped(errors, site.is_try()),
                 };
                 let position = site.position_or(callee.position);
-                self.record_call(kind, position, &callee.passed_scopes, site);
+                self.record_call(kind, position, &callee.passed_scopes, site, false);
             }
             Mapper::PassThrough { built } => {
                 let position = site.position_or(callee.position);
@@ -3135,6 +3246,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     mapping: Mapping::Unchanged,
                 },
                 position,
+                false,
             );
         }
     }
@@ -3147,7 +3259,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             callee: callee.spellings,
             mapping: Mapping::Context,
         };
-        self.record_call(kind, position, &callee.passed_scopes, site);
+        self.record_call(kind, position, &callee.passed_scopes, site, false);
     }
 
     /// Records the obligation of the bound call `call_binding` whose error leaves the fn at `site`,
@@ -3515,11 +3627,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     }
                     spellings
                 };
+                let declared_return = if is_ident_path(peel_parens(&method_call.receiver), "self") {
+                    self.self_method_return(&method, is_future || is_awaited)
+                } else {
+                    DeclaredReturn::Unknown
+                };
                 let callee = Callee {
                     spellings,
                     position: span::start_position(method_call.method.span()),
                     recursion,
                     passed_scopes: Vec::new(),
+                    declared_return,
                 };
                 let runs_scopes = runs_passed_scopes(&method, true, method_call.args.len());
                 Some(self.with_passed_scopes(callee, &method_call.args, runs_scopes))
@@ -3544,6 +3662,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(last_segment.ident.span()),
             recursion: Recursion::No,
             passed_scopes: Vec::new(),
+            declared_return: DeclaredReturn::Unknown,
         })
     }
 
@@ -3888,7 +4007,157 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(last_segment.ident.span()),
             recursion,
             passed_scopes: Vec::new(),
+            declared_return: self.path_return(path, is_future),
         })
+    }
+
+    /// Resolves what the declared return type of the fn that a call to `path` calls tells, as
+    /// written, without the normalization of [`Self::symbol`]:
+    ///
+    /// * A callable parameter that no local binding shadows tells what the outputs of its callable
+    ///   bounds tell, as [`Self::callable_param_return`] combines them.
+    /// * Any other one-segment path calls the free fns of the file that [`Self::free_fns`] finds,
+    ///   none if a local binding shadows the name.
+    /// * `Q::name`, where `Q` is `Self`, a name of `Self` or a type name that isn't a generic
+    ///   parameter, calls the fns named `name` of the file's inherent impls of `Q`, or of the
+    ///   scanned fn's own type if `Q` is a name of `Self`. Trait impl and trait fns are never
+    ///   called this way, since an inherent fn of another file may be.
+    /// * Any other path is unknown.
+    ///
+    /// Each fn that may be called is classified by [`FileIndex::declared_return`], as a call whose
+    /// value is a future that the fn runs if `is_future` is set, and the fns are combined by
+    /// [`combine_declared_returns`].
+    ///
+    /// # Returns
+    ///
+    /// What the declared return type tells.
+    fn path_return(&self, path: &syn::Path, is_future: bool) -> DeclaredReturn {
+        if path.leading_colon.is_some() {
+            return DeclaredReturn::Unknown;
+        }
+        let segments: Vec<&syn::PathSegment> = path.segments.iter().collect();
+        match segments.as_slice() {
+            [segment] => {
+                let name = segment.ident.to_string();
+                if self.fn_item.callable_params.contains(&name)
+                    && !self.value_origins.contains_key(&name)
+                {
+                    return self.callable_param_return(&name, is_future);
+                }
+                let candidates = self.free_fns(&name);
+                combine_declared_returns(
+                    candidates
+                        .iter()
+                        .map(|helper_fn| self.file_index.declared_return(helper_fn, is_future)),
+                )
+            }
+            [qualifier, segment] => {
+                let qualifier = qualifier.ident.to_string();
+                if self.fn_item.scope.is_generic_param(&qualifier) {
+                    return DeclaredReturn::Unknown;
+                }
+                self.inherent_fn_return(&qualifier, &segment.ident.to_string(), false, is_future)
+            }
+            _ => DeclaredReturn::Unknown,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// What the declared return type of `self.method(..)` tells, whose value is a future that the
+    /// fn runs if `is_future` is set: that of the methods named `method` with a `self` receiver of
+    /// the file's inherent impls of the scanned fn's own type, as [`Self::inherent_fn_return`]
+    /// resolves them.
+    fn self_method_return(&self, method: &str, is_future: bool) -> DeclaredReturn {
+        self.inherent_fn_return("Self", method, true, is_future)
+    }
+
+    /// Resolves what the declared return type of the fns named `name` of the file's inherent impls
+    /// of `qualifier` tells, or of the scanned fn's own type if `qualifier` is a name of `Self`,
+    /// only among the methods with a `self` receiver if `is_method` is set, for a call whose value
+    /// is a future that the fn runs if `is_future` is set, as [`FileIndex::declared_return`]
+    /// classifies each, combined by [`combine_declared_returns`].
+    ///
+    /// # Returns
+    ///
+    /// What the declared return type tells.
+    fn inherent_fn_return(
+        &self,
+        qualifier: &str,
+        name: &str,
+        is_method: bool,
+        is_future: bool,
+    ) -> DeclaredReturn {
+        let scope = &self.fn_item.scope;
+        let is_self_qualifier = scope.is_self_name(qualifier);
+        let candidates = self.file_index.helper_fns(name).iter().filter(|helper_fn| {
+            let is_owner = helper_fn.owner.is_some_and(|owner| {
+                let owner = owner.to_string();
+                if is_self_qualifier {
+                    scope.is_self_name(&owner)
+                } else {
+                    owner == qualifier
+                }
+            });
+            helper_fn.kind == HelperKind::Inherent
+                && is_owner
+                && (!is_method || helper_fn.sig.receiver().is_some())
+        });
+        combine_declared_returns(
+            candidates.map(|helper_fn| self.file_index.declared_return(helper_fn, is_future)),
+        )
+    }
+
+    /// Combines what the outputs of the callable bounds of the callable parameter `name` tell, as
+    /// [`FnItem::callable_param_outputs`] holds them, for a call whose value is a future that the
+    /// fn runs if `is_future` is set. Each output is classified by [`declared_return`] with
+    /// [`Self::is_opaque_type_name`], except that a `Future` bound, and a `Fn*` bound or a fn
+    /// pointer whose future the fn runs, tell nothing.
+    ///
+    /// # Returns
+    ///
+    /// What the outputs tell, combined by [`combine_declared_returns`].
+    fn callable_param_return(&self, name: &str, is_future: bool) -> DeclaredReturn {
+        let Some(outputs) = self.fn_item.callable_param_outputs.get(name) else {
+            return DeclaredReturn::Unknown;
+        };
+        let is_opaque_name = |ident: &syn::Ident| self.is_opaque_type_name(ident);
+        combine_declared_returns(outputs.iter().map(|callable_output| match callable_output {
+            CallableOutput::Call { output } if !is_future => {
+                declared_return(output, &is_opaque_name)
+            }
+            CallableOutput::AsyncCall { output } => declared_return(output, &is_opaque_name),
+            CallableOutput::Call { .. } | CallableOutput::Unknown => DeclaredReturn::Unknown,
+        }))
+    }
+
+    /// # Returns
+    ///
+    /// Whether a type named `ident` in the scanned fn may hide a `Result`: a generic type parameter
+    /// in scope, an alias of the file, as [`FileIndex::is_alias_name`] decides, or `Self` outside
+    /// an impl of a type whose name doesn't end with `Result`, such as in a trait.
+    fn is_opaque_type_name(&self, ident: &syn::Ident) -> bool {
+        let name = ident.to_string();
+        if name == "Self" {
+            return self
+                .fn_item
+                .impl_self_type
+                .as_ref()
+                .is_none_or(|self_type| self_type.ends_with("Result"));
+        }
+        self.fn_item.scope.is_generic_param(&name) || self.file_index.is_alias_name(&name)
+    }
+
+    /// # Returns
+    ///
+    /// Whether `closure` declares a return type that isn't a `Result`, as [`declared_return`]
+    /// classifies it with [`Self::is_opaque_type_name`], such as `|| -> HookContext { .. }`.
+    fn closure_declares_no_result(&self, closure: &syn::ExprClosure) -> bool {
+        let syn::ReturnType::Type(..) = &closure.output else {
+            return false;
+        };
+        let is_opaque_name = |ident: &syn::Ident| self.is_opaque_type_name(ident);
+        declared_return(&closure.output, &is_opaque_name) == DeclaredReturn::NotResult
     }
 
     /// Decides how certainly a call of the scanned fn's name through `qualifier`, a name of `Self`,
@@ -4463,7 +4732,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     errors,
                 };
                 let call_position = site.position_or(callee.position);
-                self.record_call(kind, call_position, &callee.passed_scopes, site);
+                self.record_call(kind, call_position, &callee.passed_scopes, site, false);
                 return;
             }
         }
@@ -4593,7 +4862,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     errors,
                 };
                 let call_position = site.position_or(callee.position);
-                self.record_call(kind, call_position, &callee.passed_scopes, site);
+                self.record_call(kind, call_position, &callee.passed_scopes, site, false);
             }
             None => self.record_either_unknown(callee, format!("`{path}`"), site),
         }
@@ -4638,7 +4907,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
             };
             (helper.spellings, self.helper_error_type(built, converts))
         };
-        self.record(ObligationKind::HelperError { helper, error_type }, position);
+        self.record(
+            ObligationKind::HelperError { helper, error_type },
+            position,
+            false,
+        );
         true
     }
 
@@ -5043,6 +5316,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         position: span::start_position(ident.span()),
                         recursion: Recursion::No,
                         passed_scopes: Vec::new(),
+                        declared_return: DeclaredReturn::Unknown,
                     })
                 }
                 syn::Expr::Path(expr_path) => self.path_callee(&expr_path.path, false),
@@ -5235,7 +5509,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             callee: callee.spellings,
             errors: self.convert_mapped(errors, is_conversion(wrapping) || site.is_try()),
         };
-        self.record_call(kind, position, &callee.passed_scopes, site);
+        self.record_call(kind, position, &callee.passed_scopes, site, false);
     }
 
     /// Finds where the value of the binding `name` leaves its scope in `stmts`, the statements
@@ -5305,19 +5579,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.in_place_return_site.unwrap_or(Site::Tail)
     }
 
-    /// Runs `visit` inside a nested scope of `kind`, where `?` and `return` don't leave the fn. If
-    /// `returns_option` is set, the scope's value is an `Option`.
-    fn with_nested_scope(
-        &mut self,
-        kind: NestedScopeKind,
-        returns_option: bool,
-        visit: impl FnOnce(&mut Self),
-    ) {
+    /// Runs `visit` inside `nested_scope`, where `?` and `return` don't leave the fn.
+    fn with_nested_scope(&mut self, nested_scope: NestedScope, visit: impl FnOnce(&mut Self)) {
         let outer_return_site = self.in_place_return_site.take();
-        self.nested_scopes.push(NestedScope {
-            kind,
-            returns_option,
-        });
+        self.nested_scopes.push(nested_scope);
         self.literal_error_nesting += 1;
         visit(self);
         self.literal_error_nesting -= 1;
@@ -5426,7 +5691,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
         })
     }
 
-    /// Records the binding of `name` to `closure` with `let name = closure;`.
+    /// Records the binding of `name` to `closure` with `let name = closure;`. The tail callees of a
+    /// closure that declares a return type that isn't a `Result`, as
+    /// [`Self::closure_declares_no_result`] decides, are declared to return no `Result`.
     fn record_closure_binding(&mut self, name: String, closure: &syn::ExprClosure) {
         let value_error_set = self.value_errors(closure_result(closure));
         let mut error_set = ErrorSet::default();
@@ -5435,11 +5702,22 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 error_set = body_scanner.classify_error(&closure.body, HelperMode::Off);
             });
         });
+        let declares_no_result = self.closure_declares_no_result(closure);
+        let tail_callee = |callee: Option<Callee>| {
+            callee.map(|callee| Callee {
+                declared_return: if declares_no_result {
+                    DeclaredReturn::NotResult
+                } else {
+                    callee.declared_return
+                },
+                ..callee
+            })
+        };
         let closure_binding = ClosureBinding {
             position: closure_position(closure),
             error_set,
-            tail_callee: self.callee_of(closure_result(closure)),
-            future_tail_callee: self.callee_in(closure_result(closure), true),
+            tail_callee: tail_callee(self.callee_of(closure_result(closure))),
+            future_tail_callee: tail_callee(self.callee_in(closure_result(closure), true)),
             value_errors: (!value_error_set.has_value)
                 .then(|| value_error_set.into_resolved_errors())
                 .flatten(),
@@ -5772,9 +6050,10 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         self.restore_replaced_bindings(replaced);
     }
 
-    /// Visits a closure as a nested scope, whose value records nested callees only. Its parameters
-    /// hide the earlier bindings of their names, and bind values of the origin that the call it is
-    /// passed to gives them, or the error that the call passes to them.
+    /// Visits a closure as a nested scope, whose value records nested callees only, and nothing if
+    /// the closure declares a return type that isn't a `Result`. Its parameters hide the earlier
+    /// bindings of their names, and bind values of the origin that the call it is passed to gives
+    /// them, or the error that the call passes to them.
     fn visit_expr_closure(&mut self, closure: &'node syn::ExprClosure) {
         let context = self
             .closure_contexts
@@ -5791,10 +6070,18 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
                 .map(|context| context.param_origin.as_str()),
         );
         let err_bindings = context.map_or_else(Vec::new, |context| context.err_param_bindings);
-        self.with_nested_scope(NestedScopeKind::Closure, returns_option, |body_scanner| {
+        let nested_scope = NestedScope {
+            kind: NestedScopeKind::Closure,
+            returns_option,
+            declares_no_result: self.closure_declares_no_result(closure),
+        };
+        self.with_nested_scope(nested_scope, |body_scanner| {
             body_scanner.with_bound_names(bound_names, |body_scanner| {
                 body_scanner.with_err_bindings(err_bindings, false, |body_scanner| {
                     syn::visit::visit_expr_closure(body_scanner, closure);
+                    if nested_scope.declares_no_result {
+                        return;
+                    }
                     body_scanner.with_value_bindings(&closure.body, |body_scanner| {
                         body_scanner.classify_fallible(closure_result(closure), Site::Tail);
                     });
@@ -5805,20 +6092,24 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
 
     /// Visits an async block as a nested scope, whose value records nested callees only.
     fn visit_expr_async(&mut self, expr_async: &'node syn::ExprAsync) {
-        let returns_option = block_returns_option(&expr_async.block);
-        self.with_nested_scope(
-            NestedScopeKind::AsyncBlock,
-            returns_option,
-            |body_scanner| {
-                syn::visit::visit_expr_async(body_scanner, expr_async);
-                body_scanner.classify_block_value(&expr_async.block, Site::Tail);
-            },
-        );
+        let nested_scope = NestedScope {
+            kind: NestedScopeKind::AsyncBlock,
+            returns_option: block_returns_option(&expr_async.block),
+            declares_no_result: false,
+        };
+        self.with_nested_scope(nested_scope, |body_scanner| {
+            syn::visit::visit_expr_async(body_scanner, expr_async);
+            body_scanner.classify_block_value(&expr_async.block, Site::Tail);
+        });
     }
 
     fn visit_expr_try_block(&mut self, expr_try_block: &'node syn::ExprTryBlock) {
-        let returns_option = block_returns_option(&expr_try_block.block);
-        self.with_nested_scope(NestedScopeKind::TryBlock, returns_option, |body_scanner| {
+        let nested_scope = NestedScope {
+            kind: NestedScopeKind::TryBlock,
+            returns_option: block_returns_option(&expr_try_block.block),
+            declares_no_result: false,
+        };
+        self.with_nested_scope(nested_scope, |body_scanner| {
             syn::visit::visit_expr_try_block(body_scanner, expr_try_block);
         });
     }
@@ -5916,8 +6207,25 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         syn::visit::visit_expr_try(self, expr_try);
     }
 
+    /// Classifies the returned value at [`Self::return_site`], unless it returns from a closure
+    /// that declares a return type that isn't a `Result`, as [`NestedScope::declares_no_result`]
+    /// tells.
     fn visit_expr_return(&mut self, expr_return: &'node syn::ExprReturn) {
-        if let Some(returned) = &expr_return.expr {
+        let returns_no_result = self.in_place_return_site.is_none()
+            && self
+                .nested_scopes
+                .iter()
+                .rev()
+                .find(|nested_scope| {
+                    matches!(
+                        nested_scope.kind,
+                        NestedScopeKind::Closure | NestedScopeKind::AsyncBlock
+                    )
+                })
+                .is_some_and(|nested_scope| nested_scope.declares_no_result);
+        if let Some(returned) = &expr_return.expr
+            && !returns_no_result
+        {
             self.classify_fallible(returned, self.return_site());
         }
         syn::visit::visit_expr_return(self, expr_return);
@@ -6058,6 +6366,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
                         mapping: Mapping::Unchanged,
                     },
                     position,
+                    false,
                 );
             }
         }
@@ -6081,7 +6390,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
                 }
             };
             if macro_kind == MacroKind::Generator {
-                self.with_nested_scope(NestedScopeKind::Generator, false, record_unparsed_sites);
+                self.with_nested_scope(NestedScope::GENERATOR, record_unparsed_sites);
             } else {
                 record_unparsed_sites(self);
             }
@@ -6094,7 +6403,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             body_scanner.visit_stmts(&macro_body.stmts);
         };
         if macro_kind == MacroKind::Generator {
-            self.with_nested_scope(NestedScopeKind::Generator, false, visit_body);
+            self.with_nested_scope(NestedScope::GENERATOR, visit_body);
         } else {
             visit_body(self);
         }
@@ -7144,6 +7453,73 @@ fn closure_returns_option(closure: &syn::ExprClosure) -> bool {
     let mut exit_collector = ExitCollector::default();
     exit_collector.visit_expr(&closure.body);
     is_option_value(&closure.body) || exit_collector.returned.into_iter().any(is_option_value)
+}
+
+/// # Returns
+///
+/// Whether something in `closure`'s body returns a `Result`: a `?` outside nested closures and
+/// async blocks, or a branch of its value or of a `return` value that [`is_result_value`] matches.
+fn closure_has_result_evidence(closure: &syn::ExprClosure) -> bool {
+    let mut exit_collector = ExitCollector::default();
+    exit_collector.visit_expr(&closure.body);
+    !exit_collector.tried.is_empty()
+        || is_result_value(&closure.body)
+        || exit_collector.returned.into_iter().any(is_result_value)
+}
+
+/// # Returns
+///
+/// Whether some branch of `expr`, through blocks, `if` and `match`, is `Ok(..)` or `Err(..)`, or a
+/// method call that only a `Result` or an `Option` turned into one has: `.map_err(..)`,
+/// `.context(..)`, `.with_context(..)`, `.and_then(..)`, `.or_else(..)`, `.ok_or(..)` or
+/// `.ok_or_else(..)`.
+fn is_result_value(expr: &syn::Expr) -> bool {
+    match peel_await_and_parens(expr) {
+        syn::Expr::Call(call) => {
+            call_path_last(call).is_some_and(|last| last == "Ok" || last == "Err")
+        }
+        syn::Expr::MethodCall(method_call) => matches!(
+            method_call.method.to_string().as_str(),
+            "map_err"
+                | "context"
+                | "with_context"
+                | "and_then"
+                | "or_else"
+                | "ok_or"
+                | "ok_or_else"
+        ),
+        syn::Expr::Block(expr_block) => {
+            blocks::tail(&expr_block.block).is_some_and(is_result_value)
+        }
+        syn::Expr::If(expr_if) => {
+            blocks::tail(&expr_if.then_branch).is_some_and(is_result_value)
+                || expr_if
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, else_branch)| is_result_value(else_branch))
+        }
+        syn::Expr::Match(expr_match) => {
+            expr_match.arms.iter().any(|arm| is_result_value(&arm.body))
+        }
+        _ => false,
+    }
+}
+
+/// # Returns
+///
+/// What `declared_returns`, those of the fns that a call may call, tell together: unknown if there
+/// are none or if they disagree, and what each of them tells otherwise.
+fn combine_declared_returns(
+    mut declared_returns: impl Iterator<Item = DeclaredReturn>,
+) -> DeclaredReturn {
+    let Some(first) = declared_returns.next() else {
+        return DeclaredReturn::Unknown;
+    };
+    if declared_returns.all(|declared_return| declared_return == first) {
+        first
+    } else {
+        DeclaredReturn::Unknown
+    }
 }
 
 /// # Returns
@@ -13788,5 +14164,345 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// # Returns
+    ///
+    /// The obligations of the fn `subject` in `source_text` that are unresolved closure values, as
+    /// [`Obligation::is_unresolved_closure_value`] tells, as [`obligations_of`] gives them.
+    fn unresolved_values_of(source_text: &str) -> Vec<String> {
+        facts_of(source_text)
+            .obligations
+            .iter()
+            .zip(obligations_of(source_text))
+            .filter(|(obligation, _)| obligation.is_unresolved_closure_value)
+            .map(|(_, described)| described)
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The nested callees of the fn `subject` in `source_text`, sorted.
+    fn nested_callees_of(source_text: &str) -> Vec<String> {
+        let mut nested_callees: Vec<String> = facts_of(source_text)
+            .nested_callees
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        nested_callees.sort();
+        nested_callees
+    }
+
+    /// # Returns
+    ///
+    /// A file with the method `subject` of an impl of `Jcb` running `body`, which declares the
+    /// methods `state` and `hook` returning a `Ctx` and `job` returning `Self`, and with the free
+    /// fns `make` returning a `Ctx` and `fetch` returning a `Result`.
+    fn in_jcb(body: &str) -> String {
+        format!(
+            "impl Jcb {{\nfn state(&self) -> Ctx {{ Ctx }}\nfn job(id: u64) -> Self {{ Self \
+             }}\nasync fn hook(&self) -> Ctx {{ Ctx }}\nfn subject(&self) -> Result<(), Error> \
+             {{\n{body}\n}}\n}}\nfn make(id: u64) -> Ctx {{ Ctx }}\nfn fetch(id: u64) -> \
+             Result<Ctx, Error> {{ load(id) }}"
+        )
+    }
+
+    #[test]
+    fn same_file_fns_declared_to_return_no_result_are_no_closure_value_exits() {
+        for body in [
+            "retry(|| make(1))",
+            "retry(|| make(1))?;\nOk(())",
+            "retry(|| self.state())",
+            "retry(|| Self::job(1))",
+            "retry(|| Jcb::job(1))",
+            "retry(|| async move { self.hook().await })",
+            "retry(|| Box::pin(self.hook()))",
+            "retry(async move { Self::job(1) })",
+            "retry(|| if c { make(1) } else { self.state() })",
+            "retry(|| match c { 1 => make(1), _ => Self::job(2) })",
+            "retry(|| { if c { return make(1); } make(2) })",
+            "let build = || self.state();\nretry(build)",
+        ] {
+            let source_text = in_jcb(body);
+            assert_eq!(obligations_of(&source_text), ["forward retry"], "`{body}`");
+        }
+        assert_eq!(
+            obligations_of(&in_jcb("retry(|| fetch(1))")),
+            ["forward retry", "forward fetch"]
+        );
+        assert_eq!(
+            unresolved_values_of(&in_jcb("retry(|| fetch(1))")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn own_tail_and_try_sites_keep_calls_declared_to_return_no_result() {
+        for (body, expected) in [
+            ("make(1)", "forward make"),
+            ("make(1)?;\nOk(())", "forward make"),
+            ("self.state()?;\nOk(())", "forward state"),
+            ("Self::job(1)", "forward Self::job"),
+        ] {
+            assert_eq!(obligations_of(&in_jcb(body)), [expected], "`{body}`");
+        }
+    }
+
+    #[test]
+    fn mapped_closure_values_and_associated_fns_called_as_methods_stay_exits() {
+        assert_eq!(
+            obligations_of(&in_jcb("retry(|| make(1).map_err(Into::into))")),
+            ["forward retry", "forward make as Error"]
+        );
+        assert_eq!(
+            obligations_of(&in_jcb("retry(|| self.job(1))")),
+            ["forward retry", "forward job"]
+        );
+    }
+
+    #[test]
+    fn callable_parameters_declared_to_return_no_result_are_no_closure_value_exits() {
+        let source_text = |body: &str| {
+            format!(
+                "fn subject<Make: FnOnce() -> Ctx, Build, Load>(make: Make, build: Build, notify: \
+                 &dyn Fn(u64), ptr: fn(u8) -> Ctx, boxed: Box<dyn Fn() -> Ctx>, load: impl Fn() \
+                 -> Load, fetch: impl Fn() -> Fut, run: impl AsyncFn() -> Ctx, wait: impl \
+                 Future<Output = Ctx>) -> Result<(), Error> where Build: FnOnce() -> Ctx \
+                 {{\n{body}\n}}"
+            )
+        };
+        for body in [
+            "retry(|| make())",
+            "retry(|| build())",
+            "retry(|| notify(1))",
+            "retry(|| ptr(1))",
+            "retry(|| boxed())",
+            "retry(|| async move { run().await })",
+        ] {
+            assert_eq!(
+                obligations_of(&source_text(body)),
+                ["forward retry"],
+                "`{body}`"
+            );
+        }
+        for (body, callee) in [
+            ("retry(|| load())", "load"),
+            ("let make = other();\nretry(|| make())", "make"),
+            ("retry(|| async move { fetch().await })", "fetch"),
+            ("retry(|| async move { wait.await })", "wait"),
+        ] {
+            assert_eq!(
+                obligations_of(&source_text(body)),
+                ["forward retry".to_owned(), format!("forward {callee}")],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn return_types_that_may_be_results_keep_closure_value_exits() {
+        let source_text = |body: &str| {
+            format!(
+                "type Outcome = Result<Ctx, Error>;\nimpl T {{ fn make() -> Ctx {{ Ctx }} }}\nuse \
+                 crate::Ctx as Context;\nfn find() -> Option<Ctx> {{ None }}\nfn name() -> impl \
+                 Display {{ 1 }}\nfn load() -> Outcome {{ fetch() }}\nfn aliased() -> Context {{ \
+                 Context }}\nfn get<T>() -> T {{ T::default() }}\n#[cfg(a)]\nfn mixed() -> Ctx {{ \
+                 Ctx }}\n#[cfg(b)]\nfn mixed() -> Result<Ctx, Error> {{ fetch() }}\nimpl Tr for \
+                 Jcb {{ fn tr(&self) -> Ctx {{ Ctx }} }}\nimpl<V: Clone> Cache<V> {{\nfn \
+                 state(&self) -> Ctx {{ Ctx }}\nfn value(&self) -> V {{ self.v.clone() }}\nfn \
+                 subject<T: Default>(&self, other: &Jcb) -> Result<(), Error> {{\n{body}\n}}\n}}"
+            )
+        };
+        for (body, callee) in [
+            ("retry(|| find())", "find"),
+            ("retry(|| name())", "name"),
+            ("retry(|| load())", "load"),
+            ("retry(|| aliased())", "aliased"),
+            ("retry(|| get())", "get"),
+            ("retry(|| mixed())", "mixed"),
+            ("retry(|| self.tr())", "tr"),
+            ("retry(|| Jcb::tr(other))", "Jcb::tr"),
+            ("retry(|| self.value())", "value"),
+            ("retry(|| T::default())", "default"),
+            ("retry(|| T::make())", "make"),
+            ("retry(|| other.state())", "state"),
+        ] {
+            let forward = format!("forward {callee}");
+            assert_eq!(
+                obligations_of(&source_text(body)),
+                ["forward retry".to_owned(), forward.clone()],
+                "`{body}`"
+            );
+            assert_eq!(
+                unresolved_values_of(&source_text(body)),
+                [forward],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn local_bindings_hide_same_file_fns_from_closure_values() {
+        let source_text =
+            |body: &str| format!("fn make(id: u64) -> Ctx {{ Ctx }}\n{}", subject(body));
+        for body in [
+            "retry(|make| make(1))",
+            "let make = factory();\nretry(|| make(1))",
+            "for make in makers {\nretry(|| make(1))?;\n}\nOk(())",
+        ] {
+            assert_eq!(
+                obligations_of(&source_text(body)),
+                ["forward retry", "forward make"],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn values_of_nested_closures_declared_to_return_no_result_are_no_nested_callees() {
+        let source_text = |value: &str| {
+            format!(
+                "fn make(id: u64) -> Ctx {{ Ctx }}\n{}",
+                subject(&format!(
+                    "let v: Vec<Ctx> = ids.iter().map(|id| {value}).collect();\nhit(v)"
+                ))
+            )
+        };
+        assert_eq!(
+            nested_callees_of(&source_text("make(*id)")),
+            Vec::<String>::new()
+        );
+        assert_eq!(nested_callees_of(&source_text("load(*id)")), ["load"]);
+    }
+
+    #[test]
+    fn closures_declaring_a_return_type_that_is_no_result_have_no_exits() {
+        for body in [
+            "retry(|| -> Ctx { load() })",
+            "retry(|| -> Ctx { if c { return load(); } build() })",
+            "let make = || -> Ctx { load() };\nretry(make)",
+            "let make = || -> Ctx { load() };\nretry(|| make())",
+            "let v = ids.iter().map(|id| -> Ctx { load(*id) });\nhit(v)",
+        ] {
+            let source_text = subject(body);
+            let obligations = obligations_of(&source_text);
+            assert!(
+                !obligations.contains(&"forward load".to_owned()),
+                "`{body}`: {obligations:?}"
+            );
+            assert!(
+                !nested_callees_of(&source_text).contains(&"load".to_owned()),
+                "`{body}`"
+            );
+        }
+        let nested = subject("retry(|| -> Vec<Ctx> { ids.iter().map(|id| load(*id)).collect() })");
+        assert_eq!(obligations_of(&nested), ["forward retry"]);
+        assert_eq!(nested_callees_of(&nested), ["load"]);
+        let in_impl = "impl Jcb {\nfn subject(&self) -> Result<(), Error> {\nretry(|| -> Self { \
+                       load() })\n}\n}";
+        assert_eq!(obligations_of(in_impl), ["forward retry"]);
+        for opaque_self in [
+            in_impl.replace("impl Jcb", "impl LoadResult"),
+            in_impl.replace("impl Jcb", "trait Tr"),
+        ] {
+            assert_eq!(
+                obligations_of(&opaque_self),
+                ["forward retry", "forward load"],
+                "`{opaque_self}`"
+            );
+        }
+        let optional = subject("retry(|| -> Option<Ctx> { load() })");
+        assert_eq!(obligations_of(&optional), ["forward retry"]);
+        assert_eq!(nested_callees_of(&optional), ["load"]);
+    }
+
+    #[test]
+    fn closures_declaring_a_return_type_that_may_be_a_result_keep_their_exits() {
+        for body in [
+            "retry(|| -> Result<Ctx, Error> { load() })",
+            "retry(|| -> _ { load() })",
+            "retry(|| -> T { load() })",
+            "retry(|| -> Outcome { load() })",
+        ] {
+            let source_text = format!(
+                "type Outcome = Result<Ctx, Error>;\nfn subject<T>() -> Result<(), Error> \
+                 {{\n{body}\n}}"
+            );
+            assert_eq!(
+                obligations_of(&source_text),
+                ["forward retry", "forward load"],
+                "`{body}`"
+            );
+            assert_eq!(
+                unresolved_values_of(&source_text),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_closure_values_are_flagged_where_the_closure_may_declare_its_return_type() {
+        for (body, expected) in [
+            ("retry(|| Ctx::job(1))", vec!["forward Ctx::job"]),
+            ("retry(|| Ctx::job(1))?;\nOk(())", vec!["forward Ctx::job"]),
+            (
+                "retry(|| Ctx::job(1)).map_err(Error::Retry)",
+                vec!["either Ctx::job Error::Retry"],
+            ),
+            ("retry(|| json!(x))", vec!["forward json!"]),
+            ("retry(|x| x.len())", vec!["forward len"]),
+            (
+                "outer(|| inner(|| load()))",
+                vec!["forward inner", "forward load"],
+            ),
+            (
+                "let make = || Ctx::job(1);\nretry(make)",
+                vec!["forward Ctx::job"],
+            ),
+            (
+                "retry(|| { let n = 1; Ctx::job(n) })",
+                vec!["forward Ctx::job"],
+            ),
+        ] {
+            assert_eq!(unresolved_values_of(&subject(body)), expected, "`{body}`");
+        }
+        for body in [
+            "retry(|| { check()?; Ctx::load(1) })",
+            "retry(|| if c { Err(Error::Closed) } else { Ctx::load(1) })",
+            "retry(|| { if c { return Ok(1); } Ctx::load(1) })",
+            "retry(|| Ctx::load(1).map_err(Error::Load))",
+            "retry(|| Ctx::load(1).context(\"loading\"))",
+            "retry(|| ctx.find().ok_or(Error::Missing))",
+            "retry(|| async move { Ctx::load(1).await })",
+            "retry(async move { Ctx::load(1).await })",
+            "retry(|| -> Result<Ctx, Error> { Ctx::load(1) })",
+            "Ctx::load(1)",
+            "let r = retry(|| Ctx::load(1));\nr.ok();\nOk(())",
+        ] {
+            assert_eq!(
+                unresolved_values_of(&subject(body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn closure_values_that_are_also_ordinary_exits_are_not_flagged() {
+        for body in [
+            "let c = Ctx::load(1)?;\nretry(|| Ctx::load(1))",
+            "retry(|| Ctx::load(1))?;\nCtx::load(1)",
+        ] {
+            assert_eq!(
+                unresolved_values_of(&subject(body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+        assert_eq!(
+            unresolved_values_of(&subject("retry(|| Ctx::load(1))?;\nretry(|| Ctx::load(2))")),
+            ["forward Ctx::load", "forward Ctx::load"]
+        );
     }
 }

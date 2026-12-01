@@ -17,6 +17,10 @@ use crate::rules::errors_doc::symbol::SymbolScope;
 use crate::syntax::blocks;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
+use crate::syntax::types::DeclaredReturn;
+use crate::syntax::types::declared_return;
+use crate::syntax::types::declared_type;
+use crate::syntax::types::impl_future_output;
 use crate::syntax::types::type_last_segment;
 
 /// What the `errors-doc` checks need to know about the whole file a fn is in.
@@ -42,6 +46,9 @@ pub struct FileIndex<'ast> {
 
     /// The `(original, alias)` pairs of `use .. as ..` renames and `type .. = ..` aliases.
     aliases: Vec<(String, String)>,
+
+    /// The names of every `type .. = ..` alias and the names that `use .. as ..` renames import.
+    alias_names: HashSet<String>,
 
     /// The paths that `use` items import, keyed by the name they import them under.
     imported_paths: HashMap<String, SymbolPath>,
@@ -118,6 +125,53 @@ impl<'ast> FileIndex<'ast> {
             .filter(|(depth, _)| *depth == innermost)
             .map(|(_, helper_fn)| helper_fn)
             .collect()
+    }
+
+    /// # Returns
+    ///
+    /// Whether `name` is the name of a `type .. = ..` alias of the file, or a name that a
+    /// `use .. as ..` rename imports.
+    pub fn is_alias_name(&self, name: &str) -> bool {
+        self.alias_names.contains(name)
+    }
+
+    /// Classifies the declared return type of `helper_fn`, as [`declared_return`] does, or the
+    /// `Output` of an `impl Future<Output = ..>` return type of a fn that isn't `async` if
+    /// `is_future` is set, since the call's value is then a future that the caller runs. Any other
+    /// return type of such a fn is unknown. The type parameters of the fn and of the impl or trait
+    /// it is declared in, the file's aliases, as [`Self::is_alias_name`] decides, and `Self` in a
+    /// trait or in an impl whose self type's name ends with `Result` may hide a `Result`.
+    ///
+    /// # Returns
+    ///
+    /// What the return type tells.
+    pub fn declared_return(&self, helper_fn: &HelperFn<'_>, is_future: bool) -> DeclaredReturn {
+        let is_self_opaque = helper_fn.kind == HelperKind::Trait
+            || helper_fn
+                .owner
+                .is_none_or(|owner| owner.to_string().ends_with("Result"));
+        let generics = std::iter::once(&helper_fn.sig.generics).chain(helper_fn.owner_generics);
+        let type_params: HashSet<String> = generics
+            .flat_map(syn::Generics::type_params)
+            .map(|type_param| type_param.ident.to_string())
+            .collect();
+        let is_opaque_name = |ident: &syn::Ident| {
+            let name = ident.to_string();
+            (is_self_opaque && name == "Self")
+                || type_params.contains(&name)
+                || self.is_alias_name(&name)
+        };
+        let sig = helper_fn.sig;
+        if !is_future || sig.asyncness.is_some() {
+            return declared_return(&sig.output, &is_opaque_name);
+        }
+        match &sig.output {
+            syn::ReturnType::Type(_, ty) => impl_future_output(ty)
+                .map_or(DeclaredReturn::Unknown, |output| {
+                    declared_type(output, &is_opaque_name)
+                }),
+            syn::ReturnType::Default => DeclaredReturn::Unknown,
+        }
     }
 
     /// # Returns
@@ -343,17 +397,15 @@ impl<'ast> FileIndex<'ast> {
     /// Records a fn body under its name, owned by the innermost impl or trait, in the innermost
     /// inline module.
     fn add_helper_fn(&mut self, sig: &'ast syn::Signature, block: &'ast syn::Block) {
-        let (owner, kind) = self
-            .owner_stack
-            .last()
-            .map_or((None, HelperKind::Free), |owner| (owner.ident, owner.kind));
+        let owner = self.owner_stack.last().copied().unwrap_or(Owner::FREE);
         let module_index = self.module_stack.last().copied().unwrap_or_default();
         self.helper_fns
             .entry(sig.ident.to_string())
             .or_default()
             .push(HelperFn {
-                owner,
-                kind,
+                owner: owner.ident,
+                kind: owner.kind,
+                owner_generics: owner.generics,
                 sig,
                 block,
                 module_index,
@@ -418,7 +470,12 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         } else {
             HelperKind::Inherent
         };
-        self.with_owner(Owner { ident, kind }, |file_index| {
+        let owner = Owner {
+            ident,
+            kind,
+            generics: Some(&item_impl.generics),
+        };
+        self.with_owner(owner, |file_index| {
             syn::visit::visit_item_impl(file_index, item_impl);
         });
     }
@@ -428,6 +485,7 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         let owner = Owner {
             ident: Some(&item_trait.ident),
             kind: HelperKind::Trait,
+            generics: Some(&item_trait.generics),
         };
         self.with_owner(owner, |file_index| {
             syn::visit::visit_item_trait(file_index, item_trait);
@@ -473,6 +531,7 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
     }
 
     fn visit_item_type(&mut self, item_type: &'ast syn::ItemType) {
+        self.alias_names.insert(item_type.ident.to_string());
         if let syn::Type::Path(type_path) = &*item_type.ty
             && let Some(original) = type_path.path.segments.last()
         {
@@ -490,6 +549,7 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
     fn visit_use_rename(&mut self, use_rename: &'ast syn::UseRename) {
         self.aliases
             .push((use_rename.ident.to_string(), use_rename.rename.to_string()));
+        self.alias_names.insert(use_rename.rename.to_string());
         syn::visit::visit_use_rename(self, use_rename);
     }
 
@@ -515,6 +575,9 @@ pub struct HelperFn<'ast> {
 
     /// The kind of item the fn is declared in.
     pub kind: HelperKind,
+
+    /// The generics of the impl or trait the fn is declared in, or [`None`] for a free fn.
+    pub owner_generics: Option<&'ast syn::Generics>,
 
     pub sig: &'ast syn::Signature,
     pub block: &'ast syn::Block,
@@ -613,6 +676,9 @@ struct Owner<'ast> {
     ident: Option<&'ast syn::Ident>,
 
     kind: HelperKind,
+
+    /// The generics of the impl or the trait.
+    generics: Option<&'ast syn::Generics>,
 }
 
 impl Owner<'_> {
@@ -620,6 +686,7 @@ impl Owner<'_> {
     const FREE: Self = Self {
         ident: None,
         kind: HelperKind::Free,
+        generics: None,
     };
 }
 
@@ -922,5 +989,94 @@ mod tests {
         assert!(file_index.has_inherent_fn("Client", "submit"));
         assert!(!file_index.has_inherent_fn("Server", "submit"));
         assert!(!file_index.has_inherent_fn("Client", "cancel"));
+    }
+
+    #[test]
+    fn declared_returns_read_the_fn_and_owner_generics_aliases_and_self() {
+        let syntax_tree = syn::parse_file(concat!(
+            "type Outcome = Result<u8, E>;\n",
+            "use crate::Ctx as Alias;\n",
+            "fn free() -> Ctx { Ctx }\n",
+            "fn unit() {}\n",
+            "fn generic<T>() -> T { T::default() }\n",
+            "fn outcome() -> Outcome { Ok(1) }\n",
+            "fn aliased() -> Alias { Alias }\n",
+            "fn result() -> Result<u8, E> { Ok(1) }\n",
+            "async fn awaited() -> Ctx { Ctx }\n",
+            "fn future() -> impl Future<Output = Ctx> { async { Ctx } }\n",
+            "fn boxed() -> BoxFuture<'static, Ctx> { todo() }\n",
+            "impl<V> Cache<V> { fn get(&self) -> V { v() } fn new() -> Self { Self } }\n",
+            "impl LoadResult { fn new() -> Self { Self } }\n",
+            "impl Default for Ctx { fn default() -> Self { Self } }\n",
+            "trait Tr { fn make() -> Self { todo() } }\n",
+        ))
+        .expect("valid file");
+        let file_index = FileIndex::build(&syntax_tree);
+        let declared = |name: &str, is_future: bool| -> Vec<DeclaredReturn> {
+            file_index
+                .helper_fns(name)
+                .iter()
+                .map(|helper_fn| file_index.declared_return(helper_fn, is_future))
+                .collect()
+        };
+        assert_eq!(declared("free", false), [DeclaredReturn::NotResult]);
+        assert_eq!(declared("unit", false), [DeclaredReturn::NotResult]);
+        assert_eq!(declared("generic", false), [DeclaredReturn::Unknown]);
+        assert_eq!(declared("outcome", false), [DeclaredReturn::Unknown]);
+        assert_eq!(declared("aliased", false), [DeclaredReturn::Unknown]);
+        assert_eq!(declared("result", false), [DeclaredReturn::Result]);
+        assert_eq!(declared("get", false), [DeclaredReturn::Unknown]);
+        assert_eq!(
+            declared("new", false),
+            [DeclaredReturn::NotResult, DeclaredReturn::Unknown]
+        );
+        assert_eq!(declared("default", false), [DeclaredReturn::NotResult]);
+        assert_eq!(declared("make", false), [DeclaredReturn::Unknown]);
+        assert_eq!(declared("awaited", true), [DeclaredReturn::NotResult]);
+        assert_eq!(declared("future", true), [DeclaredReturn::NotResult]);
+        assert_eq!(declared("free", true), [DeclaredReturn::Unknown]);
+        assert_eq!(declared("boxed", true), [DeclaredReturn::Unknown]);
+        assert_eq!(declared("boxed", false), [DeclaredReturn::NotResult]);
+    }
+
+    #[test]
+    fn helper_fns_keep_the_generics_of_their_owner() {
+        let syntax_tree = syn::parse_file(
+            "fn free() {}\nimpl<V> Cache<V> { fn get(&self) {} }\ntrait Tr<W> { fn tr() {} }",
+        )
+        .expect("valid file");
+        let file_index = FileIndex::build(&syntax_tree);
+        let owner_type_params = |name: &str| -> Option<Vec<String>> {
+            file_index.helper_fns(name)[0]
+                .owner_generics
+                .map(|generics| {
+                    generics
+                        .type_params()
+                        .map(|type_param| type_param.ident.to_string())
+                        .collect()
+                })
+        };
+        assert_eq!(owner_type_params("free"), None);
+        assert_eq!(owner_type_params("get"), Some(vec!["V".to_owned()]));
+        assert_eq!(owner_type_params("tr"), Some(vec!["W".to_owned()]));
+    }
+
+    #[test]
+    fn alias_names_hold_every_type_alias_and_rename() {
+        let syntax_tree = syn::parse_file(
+            "type Outcome = Result<u8, E>;\ntype Pair = (u8, u8);\nuse crate::Ctx as Alias;\nuse \
+             crate::Plain;",
+        )
+        .expect("valid file");
+        let file_index = FileIndex::build(&syntax_tree);
+        for (name, expected) in [
+            ("Outcome", true),
+            ("Pair", true),
+            ("Alias", true),
+            ("Ctx", false),
+            ("Plain", false),
+        ] {
+            assert_eq!(file_index.is_alias_name(name), expected, "`{name}`");
+        }
     }
 }

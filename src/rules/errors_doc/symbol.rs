@@ -57,6 +57,13 @@ impl SymbolScope {
         self.self_names.contains(name)
     }
 
+    /// # Returns
+    ///
+    /// Whether `name` is a generic type parameter in scope.
+    pub fn is_generic_param(&self, name: &str) -> bool {
+        self.generic_params.contains(name)
+    }
+
     /// Two paths match exactly when their last segments are equal and, if both are qualified, their
     /// qualifiers are equal. Two qualifiers are equal when they are the same identifier or both are
     /// names of `Self`.
