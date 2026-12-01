@@ -2329,12 +2329,12 @@ name, spawned tasks and pass-through helpers:
   the [assumption](#closures-passed-to-a-call) doesn't hold, suppress the call's findings with a
   statement-level `allow(errors-doc)` instead. A confirmed opaque site in such a closure now needs
   `## Forwarded from values`.
-* For a `let` closure called by name in a return position, add a bullet for each call and error that
-  leaves the closure, as for a closure that runs in place, with the `as` clause of the closure's own
-  adaptor, such as ``[`create_dir_all`]'s errors, as [`anyhow::Error`].`` for
-  `|d| create_dir_all(d).context("..")` outside an `anyhow` fn. Move an `allow(errors-doc)` from the
-  closure's `let` to the call's statement. A confirmed opaque site in such a closure now needs
-  `## Forwarded from values`.
+* For a `let` closure called by name in a return position, or whose error a `match` or an `if let`
+  on the call passes on, add a bullet for each call and error that leaves the closure, as for a
+  closure that runs in place, with the `as` clause of the closure's own adaptor, such as
+  ``[`create_dir_all`]'s errors, as [`anyhow::Error`].`` for `|d| create_dir_all(d).context("..")`
+  outside an `anyhow` fn. Move an `allow(errors-doc)` from the closure's `let` to the call's
+  statement. A confirmed opaque site in such a closure now needs `## Forwarded from values`.
 * For a call of a `let` binding of a fn path, such as `fetch(self, a)` after
   `let fetch = Self::load;`, call the fn path directly and document its errors.
 * For a traced task, add the join error's head under `Returned directly`, such as

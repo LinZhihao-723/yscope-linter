@@ -1254,16 +1254,19 @@ first `r?` gives its `Try` site, and a `return r` or a tail `r` gives `return_si
 error adaptors other than `.map_err(..)` (`peel_forwarding_adaptors`) and outside nested scopes.
 A later binding of `r` hides it from the look-ahead: `BindingExitFinder` stops at a `let` that
 binds `r` again, after its initializer, and skips the `if let`, `while let` and `for` bodies and
-the `match` arms whose patterns bind `r`. It records the site in `in_place_let_sites` by the
-`let`'s position, and `visit_local` classifies the initializer there, records the `let` in
-`in_place_lets`, and puts `r` in `in_place_bindings`, so that `classify_fallible` records nothing
-for `r`, under the same adaptors, such as `r.context(..)`. A binding whose value doesn't leave,
-such as one only logged, keeps the scope nested, and so does one whose value leaves only through
-`r.map_err(f)`, which maps the scope's errors: `r.map_err(f)?` is then classified like the inline
-`async { .. }.await.map_err(f)?`. A `let` closure's call whose value leaves under `.context(..)`
-or `.with_context(..)` (`has_context_adaptor`) keeps the closure nested too, and `r` stays a call
-binding of its `tail_callee`, like the inline `inner(1).context(..)?`. Visiting a body twice
-records nothing twice that matters: the comparison dedups obligations by `ObligationKey`, the
+the `match` arms whose patterns bind `r`, except that a `let` that passes `r` on under those
+adaptors (`passes_binding_on`), such as `let r = r.context(..);`, continues it. It records the site
+in `in_place_let_sites` by the `let`'s position, and `visit_local` classifies the initializer there,
+records the `let` in `in_place_lets`, and puts `r` in `in_place_bindings`, so that
+`classify_fallible` records nothing for `r`, under the same adaptors, such as `r.context(..)`.
+`bind_local` puts the `r` of a `let` that passes it on in `in_place_bindings` too. A binding whose
+value doesn't leave, such as one only logged, keeps the scope nested, and so does one whose value
+leaves only through `r.map_err(f)`, which maps the scope's errors: `r.map_err(f)?` is then
+classified like the inline `async { .. }.await.map_err(f)?`. A `let` closure's call whose value
+leaves under `.context(..)` or `.with_context(..)` (`has_context_adaptor`), also through a `let`
+that passes it on, keeps the closure nested too, and `r` stays a call binding of its
+`tail_callee`, like the inline `inner(1).context(..)?`. Visiting a body twice records nothing twice
+that matters: the comparison dedups obligations by `ObligationKey`, the
 facts other than `obligations` are sets, `forwarded_sites` is checked before an anyhow macro is
 recorded, the opaque sites are merged by position, and the bindings are recomputed. They come out
 the same unless the closure shadows a binding it used earlier: a tail closure is visited a second

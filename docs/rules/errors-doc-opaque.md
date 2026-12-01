@@ -130,10 +130,12 @@ Sites are reported at every depth of the fn's body:
   `let r = inner(1);` of a `let` closure `inner`, when a later `r?`, `return r` or tail `r` passes
   the value on, under error adaptors such as `.context(..)` but not `.map_err(..)`, and for a `let`
   closure's call, not `.context(..)` or `.with_context(..)` either. The binding itself is then no
-  site. A later `let`, `for`, `if let` or `match` arm that binds `r` again hides the first binding
-  where its own binding is in scope. A value that leaves only through `r.map_err(f)` has its
-  errors mapped, so the scope stays nested, as in `async { .. }.await.map_err(f)?`, and so does a
-  `let` closure's value that leaves through `r.context(..)`, as in `inner(1).context(..)?`.
+  site. A later `let`, `for`, `if let`, `while let` or `match` arm that binds `r` again hides the
+  first binding where its own binding is in scope, except a `let` that passes `r` on under those
+  adaptors, such as `let r = r.map(..);`, which keeps it. A value that leaves only through
+  `r.map_err(f)` has its errors mapped, so the scope stays nested, as in
+  `async { .. }.await.map_err(f)?`, and so does a `let` closure's value that leaves through
+  `r.context(..)`, as in `inner(1).context(..)?`.
 * Other closures, such as the ones passed to iterator and stream adaptors, to a call whose result
   the fn handles itself, or to a `tokio::spawn` whose task the fn doesn't await, the `let` closures
   whose calls the fn handles itself or maps with `.context(..)`, `.with_context(..)` or

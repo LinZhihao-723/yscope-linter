@@ -225,6 +225,7 @@ mod tests {
                 "HashMap::<String, Vec<&'a str>>::new",
             ),
             ("<[u8]>::len", "<[u8]>::len"),
+            ("<fn(u8) as Call>::call", "<fn(u8) as Call>::call"),
         ] {
             let expr_path: syn::ExprPath = syn::parse_str(text).expect("valid path");
             assert_eq!(expr_path_text(&expr_path), expected, "{text}");

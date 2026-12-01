@@ -5039,7 +5039,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// its pattern binds. A call of a `let` binding of a fn path binds the name in
     /// [`Self::in_place_bindings`]. The `Err(binding)` of a `let`-`else` on a call binds the call's
     /// error. If `is_in_place` is set, the initializer is an in-place scope that ran at its site,
-    /// so the name is bound in [`Self::in_place_bindings`]. A call of a constructor fn such as
+    /// so the name is bound in [`Self::in_place_bindings`], and so is a name that such a binding of
+    /// the name passes on, as [`passes_binding_on`] decides. A call of a constructor fn such as
     /// `T::new(..)` is bound as both an error and a call, since the scan can't tell whether it
     /// returns an error or a `Result`. A type annotation, as in `let r: Result<..> = load();`,
     /// changes the binding only as [`Self::record_call_binding`] describes. A new binding of a name
@@ -5055,11 +5056,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let name = pat_ident.ident.to_string();
             let is_typed = matches!(local.pat, syn::Pat::Type(_));
             let fn_path_binding = self.fn_path_binding(&local_init.expr);
-            let replaced = vec![(name.clone(), self.take_bindings(&name))];
+            let earlier_bindings = self.take_bindings(&name);
+            let continues_in_place =
+                earlier_bindings.is_in_place && passes_binding_on(local, &name);
+            let replaced = vec![(name.clone(), earlier_bindings)];
             self.value_origins
                 .insert(name.clone(), bound_from(&name, &local_init.expr));
             let init = peel_parens(&local_init.expr);
-            if is_in_place {
+            if is_in_place || continues_in_place {
                 self.in_place_bindings.insert(name);
             } else if is_spawn_call(init) {
                 let task_arg = spawn_task_arg(init);
@@ -5560,7 +5564,8 @@ impl<'node> Visit<'node> for AssignmentCollector<'node> {
 /// Looks for the places where the value of a binding leaves its scope, outside nested scopes. A
 /// later binding of the name hides the binding: the statements after a `let` that binds it again,
 /// and the `if let` and `while let` bodies, `for` bodies and `match` arms whose patterns bind it,
-/// are skipped.
+/// are skipped. A `let` that passes the binding on, such as `let r = r.context(..);`, continues it
+/// instead.
 ///
 /// # Type Parameters
 ///
@@ -5586,20 +5591,27 @@ struct BindingExitFinder<'name> {
 
 impl BindingExitFinder<'_> {
     /// Visits `stmts` up to a `let` statement that binds the name again, whose initializer and
-    /// `else` block are still visited.
+    /// `else` block are still visited. A `let` that passes the binding on, as [`passes_binding_on`]
+    /// decides, continues the binding instead, and the visit goes on past it.
     ///
     /// # Returns
     ///
-    /// Whether a `let` statement of `stmts` binds the name again.
+    /// Whether a `let` statement of `stmts` binds the name again, other than one that passes the
+    /// binding on.
     fn visit_stmts_until_rebound(&mut self, stmts: &[syn::Stmt]) -> bool {
         for stmt in stmts {
             if let syn::Stmt::Local(local) = stmt
                 && self.binds_name(&local.pat)
             {
-                if let Some(local_init) = &local.init {
-                    self.visit_local_init(local_init);
+                let Some(local_init) = &local.init else {
+                    return true;
+                };
+                self.visit_local_init(local_init);
+                if !passes_binding_on(local, self.name) {
+                    return true;
                 }
-                return true;
+                self.is_context_mapped |= has_context_adaptor(&local_init.expr);
+                continue;
             }
             self.visit_stmt(stmt);
         }
@@ -5686,6 +5698,18 @@ impl<'node> Visit<'node> for BindingExitFinder<'_> {
         }
         syn::visit::visit_expr_return(self, expr_return);
     }
+}
+
+/// # Returns
+///
+/// Whether `local` binds `name` again to the value of the earlier binding of `name`, passed on
+/// under the adaptors that [`peel_forwarding_adaptors`] peels, such as `let r = r.context(..);`.
+fn passes_binding_on(local: &syn::Local, name: &str) -> bool {
+    matches!(peel_pat_type(&local.pat), syn::Pat::Ident(pat_ident) if pat_ident.ident == name)
+        && local.init.as_ref().is_some_and(|local_init| {
+            local_init.diverge.is_none()
+                && is_ident_path(peel_forwarding_adaptors(&local_init.expr), name)
+        })
 }
 
 /// # Returns
@@ -9013,12 +9037,25 @@ mod tests {
                 "`{call}`"
             );
         }
-        for call in [
-            "let r = inner(1);\nlet r = r.context(\"c\");\nr?;\nOk(())",
-            "let r = inner(1);\nif r.is_err() { warn(); }\nif let Ok(r) = other() { r?; }\nOk(())",
-            "let r = inner(1);\nif r.is_err() { warn(); }\nfor r in rs { r?; }\nOk(())",
-            "let r = inner(1);\nif r.is_err() { warn(); }\nmatch a {\n    Some(r) => { r?; }\n    \
-             None => {}\n}\nOk(())",
+        for (call, expected_sites) in [
+            (
+                "let r = inner(1);\nlet r = r.context(\"c\");\nr?;\nOk(())",
+                ["2:29 Closure", "5:2"],
+            ),
+            (
+                "let r = inner(1);\nif r.is_err() { warn(); }\nif let Ok(r) = other() { r?; \
+                 }\nOk(())",
+                ["2:29 Closure", "5:27"],
+            ),
+            (
+                "let r = inner(1);\nif r.is_err() { warn(); }\nfor r in rs { r?; }\nOk(())",
+                ["2:29 Closure", "5:16"],
+            ),
+            (
+                "let r = inner(1);\nif r.is_err() { warn(); }\nmatch a {\n    Some(r) => { r?; \
+                 }\n    None => {}\n}\nOk(())",
+                ["2:29 Closure", "6:19"],
+            ),
         ] {
             let source_text = subject(&format!("{inner}{call}"));
             assert_eq!(
@@ -9026,11 +9063,14 @@ mod tests {
                 Vec::<String>::new(),
                 "`{call}`"
             );
-            assert!(
-                sites_of(&source_text).contains(&"2:29 Closure".to_owned()),
-                "`{call}`"
-            );
+            assert_eq!(sites_of(&source_text), expected_sites, "`{call}`");
         }
+        let source_text = subject(&format!(
+            "{inner}let r = inner(1);\nif r.is_err() {{ warn(); }}\nwhile let Some(r) = next() {{ \
+             r?; }}\nOk(())"
+        ));
+        assert_eq!(obligations_of(&source_text), ["forward store"]);
+        assert_eq!(sites_of(&source_text), ["2:29 Closure"]);
     }
 
     #[test]
@@ -9073,6 +9113,13 @@ mod tests {
             ("r?;\nOk(())", "4:2 forward load"),
             ("r", "3:9 forward load"),
             ("return r;", "3:9 forward load"),
+            ("let r = r?;\nOk(r)", "4:10 forward load"),
+            ("let r = r.map(drop);\nr?;\nOk(())", "5:2 forward load"),
+            ("let r = r;\nr", "3:9 forward load"),
+            (
+                "if let Some(r) = a { drop(r); } else { r?; }\nOk(())",
+                "4:41 forward load",
+            ),
         ] {
             let source_text = subject(&format!("{inner}let r = inner(1);\n{exit}"));
             assert_eq!(
@@ -9427,6 +9474,55 @@ mod tests {
             "async { pending.map_err(to_error)?; Ok(()) }.await",
         ));
         assert_eq!(sites(&facts), ["2:34"]);
+    }
+
+    #[test]
+    fn in_place_scopes_passed_on_by_a_rebinding_leave_where_it_leaves() {
+        for (scope, load_column, store_column) in [
+            ("async { load()?; store() }.await", 23, 26),
+            ("(|| { load()?; store() })()", 21, 24),
+        ] {
+            let forward_load = format!("2:{load_column} forward load");
+            for (rebinding, expected, expected_sites) in [
+                (
+                    "let r = r.context(\"c\");\nr?;\nOk(())",
+                    vec![forward_load.clone(), "4:2 forward store".to_owned()],
+                    vec![],
+                ),
+                (
+                    "let r = r.map(drop);\nr?;\nOk(())",
+                    vec![forward_load.clone(), "4:2 forward store".to_owned()],
+                    vec![],
+                ),
+                (
+                    "let r = r;\nr",
+                    vec![forward_load, format!("2:{store_column} forward store")],
+                    vec![],
+                ),
+                (
+                    "let r = r.map_err(Error::W);\nr?;\nOk(())",
+                    vec![],
+                    vec!["4:2"],
+                ),
+                (
+                    "let r = other();\nr?;\nOk(())",
+                    vec!["4:2 forward other".to_owned()],
+                    vec![],
+                ),
+            ] {
+                let source_text = subject(&format!("let r = {scope};\n{rebinding}"));
+                assert_eq!(
+                    positioned_obligations_of(&source_text),
+                    expected,
+                    "`{scope}` and `{rebinding}`"
+                );
+                assert_eq!(
+                    sites_of(&source_text),
+                    expected_sites,
+                    "`{scope}` and `{rebinding}`"
+                );
+            }
+        }
     }
 
     #[test]
