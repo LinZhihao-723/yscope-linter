@@ -1172,4 +1172,28 @@ mod tests {
         );
         assert_eq!(checked_with(&source_text, true), Vec::<String>::new());
     }
+
+    #[test]
+    fn context_calls_with_other_arities_are_no_sites() {
+        let source_text = concat!(
+            "impl Job {\n",
+            "    fn context(&self) -> Context {\n",
+            "        Context::job(self.id)\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    async fn hit(&self) -> Result<(), Error> {\n",
+            "        self.hooks.hit(|| self.context()).await?;\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
 }

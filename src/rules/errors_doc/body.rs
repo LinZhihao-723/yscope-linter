@@ -1978,7 +1978,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 {
                     expr = &method_call.receiver;
                 }
-                syn::Expr::MethodCall(method_call) if is_context_method(&method_call.method) => {
+                syn::Expr::MethodCall(method_call) if is_context_call(method_call) => {
                     return Mapping::Context;
                 }
                 syn::Expr::Macro(expr_macro)
@@ -2863,8 +2863,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
         match method {
             "ok_or" | "ok_or_else" => self.classify_ok_or(method_call, operand, site),
             "map_err" => self.classify_map_err(method_call, operand, site, is_awaited),
-            "context" | "with_context" if self.is_forwarded_err_call(&method_call.receiver) => {}
-            "context" | "with_context" => {
+            _ if is_context_call(method_call)
+                && self.is_forwarded_err_call(&method_call.receiver) => {}
+            _ if is_context_call(method_call) => {
                 let callees = self.adapted_callees(&method_call.receiver, is_awaited);
                 if callees.is_empty() {
                     self.record_opaque_value(operand, site, true);
@@ -3386,7 +3387,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 mapper: self.map_err_mapper(method_call),
             };
         }
-        if is_context_method(&method_call.method) {
+        if is_context_call(method_call) {
             return BoundAdaptor::Context;
         }
         if !known_apis::PASS_THROUGH_METHODS.contains(&method_call.method.to_string().as_str()) {
@@ -3499,7 +3500,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         let mut joined = &*inner_try.expr;
         while let syn::Expr::MethodCall(method_call) = peel_parens(joined)
-            && is_error_adaptor(&method_call.method.to_string())
+            && is_error_adaptor_call(method_call)
         {
             joined = &method_call.receiver;
         }
@@ -4716,7 +4717,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if let syn::Expr::MethodCall(method_call) = peel_conversions(arg)
             && let Some(callee) = self.err_binding_callee_of(&method_call.receiver)
         {
-            if is_context_method(&method_call.method) {
+            if is_context_call(method_call) {
                 self.record_context_forward(callee, site);
             } else {
                 let mapper = format!("`.{}(..)`", method_call.method);
@@ -5344,7 +5345,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// such as `reader.corrupt(..)`.
     fn is_error_building_method_call(&self, method_call: &syn::ExprMethodCall) -> bool {
         let method = method_call.method.to_string();
-        if is_error_adaptor(&method)
+        if is_error_adaptor_call(method_call)
             || is_value_method(&method)
             || matches!(method.as_str(), "into" | "to_owned" | "to_string")
         {
@@ -6633,8 +6634,8 @@ fn peel_await_and_parens(mut expr: &syn::Expr) -> &syn::Expr {
 
 /// # Returns
 ///
-/// `expr` without `.await`, parentheses and the error adaptors that [`is_error_adaptor`] matches,
-/// such as `.map(..)` and `.context(..)`.
+/// `expr` without `.await`, parentheses and the error adaptors that [`is_error_adaptor_call`]
+/// matches, such as `.map(..)` and `.context(..)`.
 fn peel_error_adaptors(expr: &syn::Expr) -> &syn::Expr {
     peel_awaited_error_adaptors(expr).expr
 }
@@ -6660,9 +6661,7 @@ fn peel_awaited_error_adaptors(mut expr: &syn::Expr) -> PeeledErrorAdaptors<'_> 
                 is_awaited = true;
                 &expr_await.base
             }
-            syn::Expr::MethodCall(method_call)
-                if is_error_adaptor(&method_call.method.to_string()) =>
-            {
+            syn::Expr::MethodCall(method_call) if is_error_adaptor_call(method_call) => {
                 &method_call.receiver
             }
             peeled => {
@@ -6677,15 +6676,14 @@ fn peel_awaited_error_adaptors(mut expr: &syn::Expr) -> PeeledErrorAdaptors<'_> 
 
 /// # Returns
 ///
-/// `expr` without `.await`, parentheses and the error adaptors that [`is_error_adaptor`] matches
-/// other than `.map_err(..)`: those that pass the receiver's error on, such as `.map(..)`, or add
-/// context to it, such as `.context(..)`.
+/// `expr` without `.await`, parentheses and the error adaptors that [`is_error_adaptor_call`]
+/// matches other than `.map_err(..)`: those that pass the receiver's error on, such as `.map(..)`,
+/// or add context to it, such as `.context(..)`.
 fn peel_forwarding_adaptors(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
         expr = match peel_await_and_parens(expr) {
             syn::Expr::MethodCall(method_call)
-                if method_call.method != "map_err"
-                    && is_error_adaptor(&method_call.method.to_string()) =>
+                if method_call.method != "map_err" && is_error_adaptor_call(method_call) =>
             {
                 &method_call.receiver
             }
@@ -6701,12 +6699,11 @@ fn peel_forwarding_adaptors(mut expr: &syn::Expr) -> &syn::Expr {
 fn has_context_adaptor(mut expr: &syn::Expr) -> bool {
     loop {
         expr = match peel_await_and_parens(expr) {
-            syn::Expr::MethodCall(method_call) if is_context_method(&method_call.method) => {
+            syn::Expr::MethodCall(method_call) if is_context_call(method_call) => {
                 return true;
             }
             syn::Expr::MethodCall(method_call)
-                if method_call.method != "map_err"
-                    && is_error_adaptor(&method_call.method.to_string()) =>
+                if method_call.method != "map_err" && is_error_adaptor_call(method_call) =>
             {
                 &method_call.receiver
             }
@@ -6724,8 +6721,7 @@ fn awaits_forwarded(mut expr: &syn::Expr) -> bool {
         expr = match peel_parens(expr) {
             syn::Expr::Await(_) => return true,
             syn::Expr::MethodCall(method_call)
-                if method_call.method != "map_err"
-                    && is_error_adaptor(&method_call.method.to_string()) =>
+                if method_call.method != "map_err" && is_error_adaptor_call(method_call) =>
             {
                 &method_call.receiver
             }
@@ -7022,11 +7018,20 @@ fn is_value_method(method: &str) -> bool {
 
 /// # Returns
 ///
-/// Whether `method` passes its receiver's error on, as `.map(..)` does, or maps it, as
-/// `.map_err(..)`, `.context(..)` and `.with_context(..)` do.
-fn is_error_adaptor(method: &str) -> bool {
-    matches!(method, "map_err" | "context" | "with_context")
+/// Whether `method_call` passes its receiver's error on, as `.map(..)` does, or maps it, as
+/// `.map_err(..)` and the context adaptors that [`is_context_call`] matches do.
+fn is_error_adaptor_call(method_call: &syn::ExprMethodCall) -> bool {
+    is_error_adaptor_method(&method_call.method.to_string(), method_call.args.len())
+}
+
+/// # Returns
+///
+/// Whether a call of the method `method` with `arg_count` arguments is an error adaptor, as
+/// [`is_error_adaptor_call`] decides.
+fn is_error_adaptor_method(method: &str, arg_count: usize) -> bool {
+    method == "map_err"
         || known_apis::PASS_THROUGH_METHODS.contains(&method)
+        || is_context_adaptor(method, arg_count)
 }
 
 /// # Returns
@@ -7117,7 +7122,7 @@ fn runs_passed_scopes(name: &str, is_method: bool, arg_count: usize) -> bool {
             || known_apis::CLOSURE_ADAPTOR_METHODS.contains(&name)
             || known_apis::SINK_METHODS.contains(&name)
             || is_value_method(name)
-            || is_error_adaptor(name));
+            || is_error_adaptor_method(name, arg_count));
     !is_spawn && !has_own_rule && !is_closure_adaptor
 }
 
@@ -7141,15 +7146,13 @@ fn spawn_task_arg(expr: &syn::Expr) -> Option<&syn::Expr> {
 
 /// # Returns
 ///
-/// `expr` without parentheses and the error adaptors that [`is_error_adaptor`] matches, such as
-/// `.map_err(..)` and `.context(..)`, but with a final `.await` kept, so that
+/// `expr` without parentheses and the error adaptors that [`is_error_adaptor_call`] matches, such
+/// as `.map_err(..)` and `.context(..)`, but with a final `.await` kept, so that
 /// `handle.await.map_err(f)` gives `handle.await`.
 fn peel_join_adaptors(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
         expr = match peel_parens(expr) {
-            syn::Expr::MethodCall(method_call)
-                if is_error_adaptor(&method_call.method.to_string()) =>
-            {
+            syn::Expr::MethodCall(method_call) if is_error_adaptor_call(method_call) => {
                 &method_call.receiver
             }
             peeled => return peeled,
@@ -7474,24 +7477,21 @@ fn closure_has_result_evidence(closure: &syn::ExprClosure) -> bool {
 /// # Returns
 ///
 /// Whether some branch of `expr`, through blocks, `if` and `match`, is `Ok(..)` or `Err(..)`, or a
-/// method call that only a `Result` or an `Option` turned into one has: `.map_err(..)`,
-/// `.context(..)`, `.with_context(..)`, `.and_then(..)`, `.or_else(..)`, `.ok_or(..)` or
+/// method call that only a `Result` or an `Option` turned into one has: `.map_err(..)`, a context
+/// adaptor that [`is_context_call`] matches, `.and_then(..)`, `.or_else(..)`, `.ok_or(..)` or
 /// `.ok_or_else(..)`.
 fn is_result_value(expr: &syn::Expr) -> bool {
     match peel_await_and_parens(expr) {
         syn::Expr::Call(call) => {
             call_path_last(call).is_some_and(|last| last == "Ok" || last == "Err")
         }
-        syn::Expr::MethodCall(method_call) => matches!(
-            method_call.method.to_string().as_str(),
-            "map_err"
-                | "context"
-                | "with_context"
-                | "and_then"
-                | "or_else"
-                | "ok_or"
-                | "ok_or_else"
-        ),
+        syn::Expr::MethodCall(method_call) => {
+            is_context_call(method_call)
+                || matches!(
+                    method_call.method.to_string().as_str(),
+                    "map_err" | "and_then" | "or_else" | "ok_or" | "ok_or_else"
+                )
+        }
         syn::Expr::Block(expr_block) => {
             blocks::tail(&expr_block.block).is_some_and(is_result_value)
         }
@@ -8001,7 +8001,7 @@ fn forwarded_binding_sites<'expr>(
             }
             None
         }
-        syn::Expr::MethodCall(method_call) if is_context_method(&method_call.method) => {
+        syn::Expr::MethodCall(method_call) if is_context_call(method_call) => {
             match peel_parens(&method_call.receiver) {
                 syn::Expr::Call(call)
                     if is_err_call(call)
@@ -8034,16 +8034,26 @@ fn forwarded_binding_sites<'expr>(
 fn is_context_of(expr: &syn::Expr, binding: &str) -> bool {
     matches!(
         expr,
-        syn::Expr::MethodCall(method_call) if is_context_method(&method_call.method)
+        syn::Expr::MethodCall(method_call) if is_context_call(method_call)
             && is_ident_path(peel_conversions(&method_call.receiver), binding)
     )
 }
 
 /// # Returns
 ///
-/// Whether `method` is `context` or `with_context`, which wrap an error in an anyhow context.
-fn is_context_method(method: &syn::Ident) -> bool {
-    method == "context" || method == "with_context"
+/// Whether `method_call` wraps its receiver's error in an anyhow context: a call of `context` or
+/// `with_context` with exactly one argument. A call with any other number of arguments is an
+/// ordinary method call, such as one of a same-file `fn context(&self)`.
+fn is_context_call(method_call: &syn::ExprMethodCall) -> bool {
+    is_context_adaptor(&method_call.method.to_string(), method_call.args.len())
+}
+
+/// # Returns
+///
+/// Whether a call of the method `method` with `arg_count` arguments wraps its receiver's error in
+/// an anyhow context, as [`is_context_call`] decides.
+fn is_context_adaptor(method: &str, arg_count: usize) -> bool {
+    matches!(method, "context" | "with_context") && arg_count == 1
 }
 
 /// # Type Parameters
@@ -8473,6 +8483,43 @@ mod tests {
             ]
         );
         assert_eq!(sites_of(&source_text), ["3:19"]);
+    }
+
+    #[test]
+    fn context_adaptors_take_exactly_one_argument() {
+        for (body, expected) in [
+            ("x.context()?;\nOk(())", vec!["forward context"]),
+            (
+                "x.context(tracer, \"c\")?;\nOk(())",
+                vec!["forward context"],
+            ),
+            ("x.with_context()?;\nOk(())", vec!["forward with_context"]),
+            ("let r = x.context();\nr?;\nOk(())", vec!["forward context"]),
+            (
+                "run(|| x.context())?;\nOk(())",
+                vec!["forward run", "forward context"],
+            ),
+            (
+                "load().context(\"c\")?;\nOk(())",
+                vec!["forward load in context"],
+            ),
+            (
+                "load().with_context(|| \"c\")?;\nOk(())",
+                vec!["forward load in context"],
+            ),
+            (
+                "match load() { Ok(v) => Ok(v), Err(e) => Err(e).context(\"c\") }",
+                vec!["forward load in context"],
+            ),
+            (
+                "match load() { Ok(v) => Ok(v), Err(e) => Err(e.context(\"c\")) }",
+                vec!["forward load in context"],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
     }
 
     #[test]

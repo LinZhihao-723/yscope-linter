@@ -7261,4 +7261,100 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn context_calls_with_other_arities_are_ordinary_method_calls() {
+        let source_text = concat!(
+            "impl Job {\n",
+            "    fn context(&self) -> Result<Context, Error> {\n",
+            "        Context::load(self.id)\n",
+            "    }\n",
+            "\n",
+            "    /// Reads the context.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Self::context`]'s errors.\n",
+            "    fn read(&self) -> Result<Context, Error> {\n",
+            "        let context = self.context()?;\n",
+            "        Ok(context)\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Traced::context`]'s errors.\n",
+            "fn load_in(id: u64, tracer: &Tracer) -> Result<Record, Error> {\n",
+            "    let record = load(id).context(tracer, \"load\")?;\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn same_file_context_method_in_a_closure_is_no_adaptor() {
+        let source_text = concat!(
+            "impl Job {\n",
+            "    fn context(&self) -> Context {\n",
+            "        Context::job(self.id)\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    async fn hit(&self) -> Result<(), Error> {\n",
+            "        self.hooks.hit(|| self.context()).await?;\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn one_argument_context_calls_are_still_adaptors() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn load_record(id: u64) -> Result<Record, Error> {\n",
+            "    let record = load(id).context(\"load\")?;\n",
+            "    Ok(record)\n",
+            "}\n",
+            "\n",
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn load_lazily(id: u64) -> anyhow::Result<Record> {\n",
+            "    let record = load(id).with_context(|| format!(\"load {id}\"))?;\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `load_record` wraps errors from `load` in an [`anyhow::Error`], but its \
+                 bullet has no `as` clause; write \"* [`load`]'s errors, as [`anyhow::Error`].\"",
+            ]
+        );
+    }
 }
