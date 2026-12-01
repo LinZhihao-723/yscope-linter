@@ -1056,6 +1056,7 @@ rule checks its targets against the mapping:
 | `call()?`, a tail `call()`, `Err(e) => Err(e)` (an implicit `From` through `?`, or none) | none |
 | `.map_err(E::V)`, `.map_err(\|e\| E::V(e))`, `Err(e) => Err(E::V(e))`, `.or_else(\|e\| Err(E::V(e)))` | ``as [`E::V`]`` |
 | a closure mapper that builds several variants | ``as [`E::A`] or [`E::B`]`` |
+| a mapper that builds a tuple variant around another value, `.map_err(\|e\| E::V(T::new(e)))`, `.map_err(\|_\| E::V(Inner::X))`, `Err(e) => Err(E::V(T::new(e)))` | ``as [`E::V`]`` |
 | `.map_err(Into::into)`, `.map_err(From::from)`, `.map_err(Box::new)`, `\|e\| e.into()`, `Err(e) => Err(e.into())` | ``as [`E`]``, the fn's error type, or variants of it |
 | `.map_err(X::from)`, `\|e\| X::from(e)`, `Err(e) => Err(X::from(e))` | ``as [`X`]``, or variants of it |
 | `.map_err(\|e\| e)` | none |
@@ -1071,6 +1072,33 @@ checked.
 A target spelled as the mapper spells it is accepted, and so is the variant that a `From` conversion
 of the same file builds from it. A target that isn't a link, such as a literal `[..]`, gets a format
 finding.
+
+The target of a mapper that builds a tuple variant is the variant, whatever its arguments build. A
+constructor or a variant nested in the arguments, such as the `Detail` of
+`WireError::Overflow(Detail::new(e))`, is never the target:
+
+```rust
+/// Converts the length.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`u32::try_from`]'s errors, as [`Detail`].
+pub fn wire_length(n: usize) -> Result<u32, WireError> {
+    u32::try_from(n).map_err(|e| WireError::Overflow(Detail::new(e)))
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: `wire_length` maps errors from `u32::try_from` into [`WireError::Overflow`], but its bullet says ", as [`Detail`]"; write "* [`u32::try_from`]'s errors, as [`WireError::Overflow`]."
+```
+
+The same holds for a mapped join failure, such as the ``[`tokio::task::JoinError`], as
+[`Error::Join`]`` of `.map_err(|e| Error::Join(Detail::new(e)))`. An error returned directly in a
+wrapping variant keeps its inner error as its head instead, as in
+``[`Inner::X`], as [`Outer::V`]`` for `Err(Outer::V(Inner::X))`.
 
 The fn's error type `E` is the path of the `Result`'s error type without its generic arguments, so a
 conversion in a fn that returns `Result<T, Box<dyn Error>>` takes ``as [`Box`]``.
@@ -2760,6 +2788,9 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   around the calling fn is in scope without a `use super::*;`, and a `use` of a nested module's fn,
   as in `use inner::wrap;`, isn't followed, so such a name is resolved as one that the file doesn't
   declare. A fn item declared in another fn's body is in scope in its whole module.
+* A constructor wrapped in a variant and returned directly, as in
+  `Err(WireError::Overflow(String::new()))`, is read as an inner error, so the rule asks for
+  ``[`String`], as [`WireError::Overflow`]``. ``[`WireError::Overflow`] if ..`` documents it too.
 * A call of a closure's own parameter inside a closure that is part of the fn, such as the `cb()` of
   `let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`, forwards `cb`, which no bullet
   can link. Call the fn that the passed closure calls directly, or suppress the statement with an

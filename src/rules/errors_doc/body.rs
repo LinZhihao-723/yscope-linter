@@ -267,6 +267,19 @@ impl Spellings {
 
     /// # Returns
     ///
+    /// The spellings that name the error as a mapper's target: the outermost variant that the error
+    /// is wrapped in and the spellings after it, or every spelling if it isn't wrapped.
+    pub fn target_paths(&self) -> &[SymbolPath] {
+        let wrapper_index = self
+            .wrapper
+            .as_ref()
+            .and_then(|wrapper| self.paths.iter().position(|path| path == wrapper))
+            .unwrap_or_default();
+        &self.paths[wrapper_index..]
+    }
+
+    /// # Returns
+    ///
     /// The outermost variant that the error is wrapped in, if any.
     pub const fn wrapper(&self) -> Option<&SymbolPath> {
         self.wrapper.as_ref()
@@ -8779,6 +8792,53 @@ mod tests {
         ] {
             assert_eq!(obligations_of(&source_text), [expected], "{source_text}");
         }
+    }
+
+    #[test]
+    fn mapper_targets_start_at_the_outermost_variant() {
+        let targets_of = |source_text: &str| -> Vec<String> {
+            facts_of(source_text)
+                .obligations
+                .iter()
+                .flat_map(|obligation| obligation.kind.errors())
+                .map(|error| {
+                    error
+                        .target_paths()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect()
+        };
+        for (mapper, expected) in [
+            ("|_| Error::A", "Error::A"),
+            ("|_| Outer::V(Inner::X)", "Outer::V"),
+            ("|_| Outer::V(Middle::W(Inner::X))", "Outer::V"),
+            ("|_| Outer::V(String::new())", "Outer::V"),
+            ("|_| Outer::V(Default::default())", "Outer::V"),
+            ("|e| Outer::V(Detail::new(e))", "Outer::V"),
+            ("|_| Detail::new(1)", "Detail|Detail::New|Detail::new"),
+        ] {
+            let source_text = subject(&format!("load().map_err({mapper})?;\nOk(())"));
+            assert_eq!(targets_of(&source_text), [expected], "`{mapper}`");
+        }
+        let converted = concat!(
+            "impl From<Outer> for Error {\n",
+            "    fn from(error: Outer) -> Self {\n",
+            "        Self::Outer(error)\n",
+            "    }\n",
+            "}\n",
+            "fn subject() -> Result<(), Error> {\n",
+            "    load().map_err(|_| Outer::V(Inner::X))?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            obligations_of(converted),
+            ["either load Inner::X|Outer::V|Error::Outer"]
+        );
+        assert_eq!(targets_of(converted), ["Outer::V|Error::Outer"]);
     }
 
     #[test]

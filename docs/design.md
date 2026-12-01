@@ -2293,6 +2293,14 @@ any paired bullet that is misplaced or malformed:
   since its receiver may be an `Option`.
 * `Either { errors }`: `Targets`, matched both ways: each documented target names one of the errors,
   and each error is named.
+
+The targets of `Into { errors }` and `Either { errors }` are each error's `Spellings::target_paths`
+(`mapped_targets`), once each: the paths from the error's `wrapper` on, or all of them for an
+unwrapped error. So `.map_err(|_| Outer::V(Inner::X))` and `.map_err(|e| Outer::V(T::new(e)))` are
+targeted only by `Outer::V`, a `From` respelling after the wrapper still counts, and two branches
+that build `Outer::V(Inner::A)` and `Outer::V(Inner::B)` name one target. The messages and
+suggestions name each target's first path. A head is still paired with any spelling of a mapped
+error, so a head naming `Inner::X` is reported as standing for the call.
 * `EitherUnknown`: `Unchecked`, any `as` clause with a link.
 * `HelperError { error_type }`: a head that names `error_type` or one of its variants, or any head
   when `error_type` is unknown. A call bullet never documents it.
@@ -3127,6 +3135,9 @@ Matching:
   without a `use super::*;`, doesn't follow a `use` of a nested module's fn, and takes a fn item in
   another fn's body as in scope module-wide. `while let` patterns and `select!` arm bindings aren't
   in `value_origins`, so they don't shadow a same-file fn.
+* A constructor wrapped in a variant and returned directly, `Err(E::V(String::new()))`, keeps the
+  constructor as its primary spelling, so the suggestion names ``[`String`], as [`E::V`]``. Only a
+  mapper's `as` targets start at the wrapper (`Spellings::target_paths`).
 * A call of a closure's own parameter inside a closure that is part of the fn
   (`let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`) is a forward of `cb`, since
   `path_callee` names any called path, which no bullet can link.

@@ -609,7 +609,7 @@ impl FnCheck<'_, '_> {
         match kind {
             ObligationKind::Forward { mapping, .. } => Some(self.mapping_requirement(mapping)),
             ObligationKind::Either { errors, .. } => Some(AsRequirement::Targets {
-                targets: errors.iter().map(|error| error.paths().to_vec()).collect(),
+                targets: mapped_targets(errors),
             }),
             ObligationKind::EitherUnknown { .. } => Some(AsRequirement::Unchecked),
             ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => None,
@@ -625,7 +625,7 @@ impl FnCheck<'_, '_> {
     fn mapping_requirement(&self, mapping: &Mapping) -> AsRequirement {
         match mapping {
             Mapping::Into { errors } => AsRequirement::Targets {
-                targets: errors.iter().map(|error| error.paths().to_vec()).collect(),
+                targets: mapped_targets(errors),
             },
             Mapping::Unchanged => AsRequirement::Absent,
             Mapping::Converted {
@@ -1486,9 +1486,10 @@ impl FnCheck<'_, '_> {
             ),
             (AsRequirement::Absent, ..) => String::new(),
             (_, _, Mapping::Into { errors }) => {
-                let errors: Vec<SymbolPath> =
-                    errors.iter().map(|error| error.primary().clone()).collect();
-                format!(", mapped into {}", join_links(&errors, " or "))
+                format!(
+                    ", mapped into {}",
+                    join_links(&mapped_primaries(errors), " or ")
+                )
             }
             (AsRequirement::Targets { .. }, Some(wrapper), _)
                 if !self.fn_item.scope.matches_exactly(wrapper, error_path) =>
@@ -1522,11 +1523,9 @@ impl FnCheck<'_, '_> {
         let mapping = match kind {
             ObligationKind::Forward { mapping, .. } => mapping,
             ObligationKind::Either { errors, .. } => {
-                let errors: Vec<SymbolPath> =
-                    errors.iter().map(|error| error.primary().clone()).collect();
                 return format!(
                     "`{fn_name}` maps errors from `{callee}` into {}",
-                    join_links(&errors, " or ")
+                    join_links(&mapped_primaries(errors), " or ")
                 );
             }
             ObligationKind::EitherUnknown { mapper, .. } => {
@@ -1563,14 +1562,10 @@ impl FnCheck<'_, '_> {
                 "`{fn_name}` converts errors from `{callee}` into an error type that `errors-doc` \
                  can't name"
             ),
-            Mapping::Into { errors } => {
-                let errors: Vec<SymbolPath> =
-                    errors.iter().map(|error| error.primary().clone()).collect();
-                format!(
-                    "`{fn_name}` maps errors from `{callee}` into {}",
-                    join_links(&errors, " or ")
-                )
-            }
+            Mapping::Into { errors } => format!(
+                "`{fn_name}` maps errors from `{callee}` into {}",
+                join_links(&mapped_primaries(errors), " or ")
+            ),
         }
     }
 
@@ -1918,6 +1913,32 @@ fn join_links(paths: &[SymbolPath], separator: &str) -> String {
         .map(|path| format!("[`{path}`]"))
         .collect::<Vec<_>>()
         .join(separator)
+}
+
+/// # Returns
+///
+/// The spellings of each target that a mapper maps errors into, as [`Spellings::target_paths`]
+/// gives them, once each.
+fn mapped_targets(errors: &[Spellings]) -> Vec<Vec<SymbolPath>> {
+    let mut targets: Vec<Vec<SymbolPath>> = Vec::new();
+    for error in errors {
+        let target = error.target_paths().to_vec();
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// # Returns
+///
+/// The primary spelling of each target that a mapper maps errors into, as [`mapped_targets`] gives
+/// them.
+fn mapped_primaries(errors: &[Spellings]) -> Vec<SymbolPath> {
+    mapped_targets(errors)
+        .into_iter()
+        .filter_map(|target| target.into_iter().next())
+        .collect()
 }
 
 /// # Returns
@@ -6432,6 +6453,257 @@ mod tests {
                 "11:1: \"[`compute`]'s errors\" names a function whose errors `run` never \
                  forwards from a call; remove the bullet, or, if a value that `run` forwards \
                  carries them, move the bullet under `Forwarded from values`",
+            ]
+        );
+    }
+
+    #[test]
+    fn variant_mappers_are_targeted_by_the_variant() {
+        let source_text = concat!(
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`u32::try_from`]'s errors, as [`WireError::Overflow`].\n",
+            "pub fn accepted(n: usize) -> Result<u32, WireError> {\n",
+            "    u32::try_from(n).map_err(|_| WireError::Overflow(String::new()))\n",
+            "}\n",
+            "\n",
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`u32::try_from`]'s errors, as [`String`].\n",
+            "pub fn nested_ctor(n: usize) -> Result<u32, WireError> {\n",
+            "    u32::try_from(n).map_err(|_| WireError::Overflow(String::new()))\n",
+            "}\n",
+            "\n",
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`u32::try_from`]'s errors.\n",
+            "pub fn nested_default(n: usize) -> Result<u32, WireError> {\n",
+            "    u32::try_from(n).map_err(|_| WireError::Overflow(Default::default()))\n",
+            "}\n",
+            "\n",
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`u32::try_from`]'s errors, as [`Detail`].\n",
+            "pub fn nested_new(n: usize) -> Result<u32, WireError> {\n",
+            "    u32::try_from(n).map_err(|e| WireError::Detailed(Detail::new(e)))\n",
+            "}\n",
+            "\n",
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`u32::try_from`]'s errors, as [`Inner::Bad`].\n",
+            "pub fn nested_variant(n: usize) -> Result<u32, WireError> {\n",
+            "    u32::try_from(n).map_err(|_| WireError::Wrapped(Inner::Bad))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "18:1: `nested_ctor` maps errors from `u32::try_from` into \
+                 [`WireError::Overflow`], but its bullet says \", as [`String`]\"; write \"* \
+                 [`u32::try_from`]'s errors, as [`WireError::Overflow`].\"",
+                "29:1: `nested_default` maps errors from `u32::try_from` into \
+                 [`WireError::Overflow`], but its bullet has no `as` clause; write \"* \
+                 [`u32::try_from`]'s errors, as [`WireError::Overflow`].\"",
+                "40:1: `nested_new` maps errors from `u32::try_from` into \
+                 [`WireError::Detailed`], but its bullet says \", as [`Detail`]\"; write \"* \
+                 [`u32::try_from`]'s errors, as [`WireError::Detailed`].\"",
+                "51:1: `nested_variant` maps errors from `u32::try_from` into \
+                 [`WireError::Wrapped`], but its bullet says \", as [`Inner::Bad`]\"; write \"* \
+                 [`u32::try_from`]'s errors, as [`WireError::Wrapped`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn mapped_join_failures_and_err_arms_are_targeted_by_the_variant() {
+        let source_text = concat!(
+            "/// Computes.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`tokio::task::JoinError`], as [`String`], if the task panics.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`compute`]'s errors.\n",
+            "/// * [`load`]'s errors, as [`Detail`].\n",
+            "pub async fn run() -> Result<u8, Error> {\n",
+            "    let value = tokio::task::spawn_blocking(|| compute())\n",
+            "        .await\n",
+            "        .map_err(|_| Error::Join(String::new()))??;\n",
+            "    match load() {\n",
+            "        Ok(_) => Ok(value),\n",
+            "        Err(e) => Err(Error::Load(Detail::new(e))),\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `run` returns [`tokio::task::JoinError`] directly, mapped into \
+                 [`Error::Join`], but its bullet says \", as [`String`]\"; write \"* \
+                 [`tokio::task::JoinError`], as [`Error::Join`], if ...\"",
+                "12:1: `run` maps errors from `load` into [`Error::Load`], but its bullet says \
+                 \", as [`Detail`]\"; write \"* [`load`]'s errors, as [`Error::Load`].\"",
+            ]
+        );
+        let source_text = source_text
+            .replace("as [`String`], if", "as [`Error::Join`], if")
+            .replace("as [`Detail`]", "as [`Error::Load`]");
+        assert_eq!(checked(&source_text), Vec::<String>::new());
+        let source_text = concat!(
+            "/// Computes.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`String`] if the task panics.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`compute`]'s errors.\n",
+            "pub async fn run() -> Result<u8, Error> {\n",
+            "    let value = tokio::task::spawn_blocking(|| compute())\n",
+            "        .await\n",
+            "        .map_err(|_| Error::Join(String::new()))??;\n",
+            "    Ok(value)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`String`] is what `run` maps [`tokio::task::JoinError`] into; replace the \
+                 bullet with \"* [`tokio::task::JoinError`], as [`Error::Join`], if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn variant_targets_are_named_once() {
+        let source_text = concat!(
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn both(n: usize) -> Result<u32, Outer> {\n",
+            "    load(n).map_err(|e| if e.is_a() { Outer::V(Inner::A) } else { Outer::V(Inner::B) \
+             })\n",
+            "}\n",
+            "\n",
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Outer::V`].\n",
+            "pub fn both_ok(n: usize) -> Result<u32, Outer> {\n",
+            "    load(n).map_err(|e| if e.is_a() { Outer::V(Inner::A) } else { Outer::V(Inner::B) \
+             })\n",
+            "}\n",
+            "\n",
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Outer::V`] or [`Outer::W`].\n",
+            "pub fn two(n: usize) -> Result<u32, Outer> {\n",
+            "    load(n).map_err(|e| if e.is_a() { Outer::V(Inner::A) } else { Outer::W(Inner::B) \
+             })\n",
+            "}\n",
+            "\n",
+            "/// Converts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::A`] if bad.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Outer::V`].\n",
+            "pub fn head(n: usize) -> Result<u32, Outer> {\n",
+            "    load(n).map_err(|_| Outer::V(Inner::A))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `both` maps errors from `load` into [`Outer::V`], but its bullet has no \
+                 `as` clause; write \"* [`load`]'s errors, as [`Outer::V`].\"",
+                "40:1: [`Inner::A`] is what `head` maps `load`'s errors into, which \"* \
+                 [`load`]'s errors, as [`Outer::V`].\" documents under `Forwarded from calls`; \
+                 remove the bullet",
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_returned_directly_keep_their_inner_first_form_around_a_constructor() {
+        let source_text = concat!(
+            "/// Checks.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::Leaf`], as [`Outer::Wrap`], if `n` is too small.\n",
+            "pub fn check(n: usize) -> Result<u32, WireError> {\n",
+            "    if n < 1 {\n",
+            "        return Err(Outer::Wrap(Inner::Leaf));\n",
+            "    }\n",
+            "    if n > 3 {\n",
+            "        return Err(WireError::Overflow(String::new()));\n",
+            "    }\n",
+            "    Ok(1)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "13:16: `check` returns [`String`] directly, wrapped in [`WireError::Overflow`], \
+                 but `Returned directly` has no bullet for it; add \"* [`String`], as \
+                 [`WireError::Overflow`], if ...\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "* [`Inner::Leaf`], as [`Outer::Wrap`], if",
+                "* [`Outer::Wrap`] if"
+            )),
+            [
+                "13:16: `check` returns [`String`] directly, wrapped in [`WireError::Overflow`], \
+                 but `Returned directly` has no bullet for it; add \"* [`String`], as \
+                 [`WireError::Overflow`], if ...\"",
             ]
         );
     }
