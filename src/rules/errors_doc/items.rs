@@ -12,6 +12,7 @@ use crate::rules::errors_doc::symbol::SymbolScope;
 use crate::syntax::patterns;
 use crate::syntax::span;
 use crate::syntax::symbol_path::SymbolPath;
+use crate::syntax::symbol_path::WrittenPath;
 use crate::syntax::test_code;
 use crate::syntax::types::is_result_path;
 use crate::syntax::types::peel_type_parens;
@@ -68,6 +69,14 @@ pub struct FnItem<'ast> {
     /// outside a trait impl, for a self type that isn't a path, or for a self type that is a type
     /// parameter of the impl.
     pub trait_impl_self_type: Option<String>,
+
+    /// The self type of the impl the fn is a method of, as written, or [`None`] outside an impl,
+    /// for a self type that isn't a path, or for a self type that is a type parameter of the impl.
+    pub self_type_path: Option<WrittenPath>,
+
+    /// The trait that the impl the fn is a method of implements, as written, or the trait the fn
+    /// is declared in, by its name, or [`None`] outside a trait and a trait impl.
+    pub trait_path: Option<WrittenPath>,
 
     /// The error type of the returned `Result`, as `own_error_type` finds it, with `Self` spelled
     /// as the impl's self type.
@@ -134,6 +143,12 @@ struct ItemContext {
     impl_self_type: Option<String>,
 
     trait_impl_self_type: Option<String>,
+
+    /// The impl's self type as written, unless it is a type parameter of the impl.
+    self_type_path: Option<WrittenPath>,
+
+    /// The implemented trait as written, or the enclosing trait's name.
+    trait_path: Option<WrittenPath>,
 }
 
 /// The `syn` visitor that collects [`FnItem`]s.
@@ -274,6 +289,8 @@ impl<'ast> ItemWalker<'ast> {
             is_associated: context.is_associated,
             impl_self_type: context.impl_self_type,
             trait_impl_self_type: context.trait_impl_self_type,
+            self_type_path: context.self_type_path,
+            trait_path: context.trait_path,
             own_error_type,
             is_anyhow,
             anchor: LineSpan::new(first_line, last_line).expect("a fn ends after it starts"),
@@ -323,12 +340,24 @@ impl<'ast> Visit<'ast> for ItemWalker<'ast> {
             .trait_
             .as_ref()
             .and_then(|_| impl_self_type.clone());
+        let self_type_path = match peel_type_parens(&item_impl.self_ty) {
+            syn::Type::Path(type_path) if type_path.qself.is_none() && impl_self_type.is_some() => {
+                WrittenPath::from_syn_path(&type_path.path)
+            }
+            _ => None,
+        };
+        let trait_path = item_impl
+            .trait_
+            .as_ref()
+            .and_then(|(trait_path, _)| WrittenPath::from_syn_path(trait_path));
         let context = ItemContext {
             self_names,
             generic_params,
             is_associated: true,
             impl_self_type,
             trait_impl_self_type,
+            self_type_path,
+            trait_path,
         };
         self.with_context(context, |item_walker| {
             syn::visit::visit_item_impl(item_walker, item_impl);
@@ -345,6 +374,11 @@ impl<'ast> Visit<'ast> for ItemWalker<'ast> {
             is_associated: true,
             impl_self_type: None,
             trait_impl_self_type: None,
+            self_type_path: None,
+            trait_path: Some(WrittenPath {
+                path: SymbolPath::single(&item_trait.ident.to_string()),
+                is_rooted: false,
+            }),
         };
         self.with_context(context, |item_walker| {
             syn::visit::visit_item_trait(item_walker, item_trait);
@@ -1063,5 +1097,51 @@ mod tests { use anyhow::Result; }"
         assert_eq!(described("pinned"), ["unknown"]);
         assert_eq!(described("fut"), ["unknown"]);
         assert!(!outputs.contains_key("plain"));
+    }
+
+    #[test]
+    fn fn_items_record_their_self_type_and_trait_paths() {
+        let source_text = concat!(
+            "fn free() -> Result<(), E> { Ok(()) }\n",
+            "impl crate::store::Store { fn inherent() -> Result<(), E> { Ok(()) } }\n",
+            "impl Loader for Store<u8> { fn implemented() -> Result<(), E> { Ok(()) } }\n",
+            "impl<T> super::Run for T { fn blanket() -> Result<(), E> { Ok(()) } }\n",
+            "trait Loader { fn provided() -> Result<(), E> { Ok(()) } }\n",
+        );
+        let syntax_tree = syn::parse_file(source_text).expect("valid file");
+        let written = |written_path: Option<&WrittenPath>| {
+            written_path.map_or_else(
+                || "-".to_owned(),
+                |written_path| {
+                    let rooted = if written_path.is_rooted {
+                        " rooted"
+                    } else {
+                        ""
+                    };
+                    format!("{}{rooted}", written_path.path)
+                },
+            )
+        };
+        let paths: Vec<String> = collect(&syntax_tree, false)
+            .iter()
+            .map(|fn_item| {
+                format!(
+                    "{} {} {}",
+                    fn_item.name,
+                    written(fn_item.self_type_path.as_ref()),
+                    written(fn_item.trait_path.as_ref())
+                )
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "free - -",
+                "inherent store::Store rooted -",
+                "implemented Store Loader",
+                "blanket - Run rooted",
+                "provided - Loader",
+            ]
+        );
     }
 }

@@ -193,6 +193,43 @@ impl SymbolPath {
     }
 }
 
+/// A symbol path with whether it was written rooted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WrittenPath {
+    pub path: SymbolPath,
+
+    /// Whether the path as written starts with `::`, `crate` or `super`.
+    pub is_rooted: bool,
+}
+
+impl WrittenPath {
+    /// Parses a path written in doc text, as [`SymbolPath::parse`] does, with its rootedness, as
+    /// [`is_rooted_text`] decides.
+    ///
+    /// # Returns
+    ///
+    /// The path, or [`None`] if the text isn't a path of identifiers.
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(Self {
+            path: SymbolPath::parse(text)?,
+            is_rooted: is_rooted_text(text),
+        })
+    }
+
+    /// Converts a `syn` path, as [`SymbolPath::from_syn_path`] does, with its rootedness, as
+    /// [`is_rooted_syn_path`] decides.
+    ///
+    /// # Returns
+    ///
+    /// The path, or [`None`] if nothing is left after normalization.
+    pub fn from_syn_path(path: &syn::Path) -> Option<Self> {
+        Some(Self {
+            path: SymbolPath::from_syn_path(path)?,
+            is_rooted: is_rooted_syn_path(path),
+        })
+    }
+}
+
 impl fmt::Display for SymbolPath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.segments.join("::"))
