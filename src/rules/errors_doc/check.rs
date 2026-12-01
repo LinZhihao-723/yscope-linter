@@ -7600,4 +7600,88 @@ mod tests {
         );
         assert_eq!(checked(source_text), Vec::<String>::new());
     }
+
+    #[test]
+    fn plain_block_bound_with_let_returns_its_errors_in_place() {
+        let source_text = concat!(
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::A`], as [`Outer`], if the list is closed.\n",
+            "pub fn count(closed: bool) -> Result<u8, Outer> {\n",
+            "    let r: Result<_, Inner> = {\n",
+            "        if closed {\n",
+            "            return Err(Inner::A.into());\n",
+            "        }\n",
+            "        Ok(1)\n",
+            "    };\n",
+            "    Ok(r?)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn plain_blocks_bound_with_let_need_the_bullets_of_their_tails() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn load_record(id: u64) -> Result<Record, Outer> {\n",
+            "    check(id)?;\n",
+            "    let loaded = {\n",
+            "        let key = Key::new(id);\n",
+            "        load(key)\n",
+            "    };\n",
+            "    let record = loaded?;\n",
+            "    let size: Result<u64, Inner> = { Err(Inner::B) };\n",
+            "    record.resize(size?);\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "14:24: `load_record` forwards errors from `load`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`load`]'s errors.\"",
+                "15:38: `load_record` returns [`Inner::B`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Inner::B`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn mutable_bindings_of_plain_blocks_keep_their_tail_bullets_stale() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn load_record(id: u64) -> Result<Record, Outer> {\n",
+            "    let mut loaded = { load(id) };\n",
+            "    if loaded.is_err() {\n",
+            "        loaded = reload(id);\n",
+            "    }\n",
+            "    Ok(loaded?)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`load`]'s errors\" names a function whose errors `load_record` never \
+                 forwards from a call; remove the bullet, or, if a value that `load_record` \
+                 forwards carries them, move the bullet under `Forwarded from values`",
+            ]
+        );
+    }
 }

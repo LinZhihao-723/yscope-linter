@@ -1465,4 +1465,56 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn plain_blocks_bound_with_let_are_no_sites() {
+        let source_text = concat!(
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::A`], as [`Outer`], if the list is closed.\n",
+            "pub fn count(closed: bool) -> Result<u8, Outer> {\n",
+            "    let r: Result<_, Inner> = {\n",
+            "        if closed {\n",
+            "            return Err(Inner::A.into());\n",
+            "        }\n",
+            "        Ok(1)\n",
+            "    };\n",
+            "    Ok(r?)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn mutable_bindings_of_plain_blocks_stay_sites() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn load_record(id: u64) -> Result<Record, Outer> {\n",
+            "    let mut loaded = { load(id) };\n",
+            "    if loaded.is_err() {\n",
+            "        loaded = reload(id);\n",
+            "    }\n",
+            "    Ok(loaded?)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "13:14: `loaded?` forwards an error whose source can't be traced, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+            ]
+        );
+    }
 }

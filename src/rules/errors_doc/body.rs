@@ -6150,21 +6150,25 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Visits a sequence of statements, after finding the site where the value of each `let`
     /// binding of an in-place scope, such as `let x = async { .. }.await;` or `let x = inner(1);`
-    /// of a `let` closure `inner`, as [`Self::is_in_place_scope`] decides, leaves the sequence. The
-    /// value of a `let` closure's call that leaves under `.context(..)` or `.with_context(..)`
-    /// doesn't leave it, as [`Self::binding_exit_site`] describes, so the binding stays bound to
-    /// the call.
+    /// of a `let` closure `inner`, as [`Self::is_in_place_scope`] decides, or of a plain block
+    /// bound to a name that can't be assigned again, such as `let x = { .. };`, as
+    /// [`is_plain_block`] and [`is_immutable_ident`] decide, leaves the sequence. The value of a
+    /// `let` closure's call or of a plain block that leaves under `.context(..)` or
+    /// `.with_context(..)` doesn't leave it, as [`Self::binding_exit_site`] describes, so the
+    /// binding stays bound to the call or the block.
     fn visit_stmts(&mut self, stmts: &[syn::Stmt]) {
         for (index, stmt) in stmts.iter().enumerate() {
             if let syn::Stmt::Local(local) = stmt
                 && let syn::Pat::Ident(pat_ident) = peel_pat_type(&local.pat)
                 && let Some(local_init) = &local.init
                 && local_init.diverge.is_none()
-                && self.is_in_place_scope(&local_init.expr)
+                && let is_bound_block = is_plain_block(&local_init.expr)
+                && is_immutable_ident(&local.pat)
+                && (is_bound_block || self.is_in_place_scope(&local_init.expr))
                 && let Some(binding_exit) = self.binding_exit_site(
                     &pat_ident.ident.to_string(),
                     stmts.get(index + 1..).unwrap_or_default(),
-                    self.is_let_closure_call(&local_init.expr),
+                    is_bound_block || self.is_let_closure_call(&local_init.expr),
                 )
             {
                 if let Site::Try { question_position } = binding_exit.site {
@@ -6995,6 +6999,17 @@ fn is_always_ok(expr: &syn::Expr) -> bool {
             let branches: Vec<&syn::Expr> = expr_match.arms.iter().map(|arm| &*arm.body).collect();
             branches.iter().all(|branch| is_ok_or_diverging(branch)) && has_ok(&branches)
         }
+        _ => false,
+    }
+}
+
+/// # Returns
+///
+/// Whether `expr`, after peeling parentheses, is a block without a label or an `unsafe` block.
+fn is_plain_block(expr: &syn::Expr) -> bool {
+    match peel_parens(expr) {
+        syn::Expr::Block(expr_block) => expr_block.label.is_none(),
+        syn::Expr::Unsafe(_) => true,
         _ => false,
     }
 }
@@ -15122,6 +15137,54 @@ mod tests {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), Vec::<String>::new(), "{body}");
             assert_eq!(sites_of(&source_text), ["3:2"], "{body}");
+        }
+    }
+
+    #[test]
+    fn plain_blocks_bound_with_let_run_in_place() {
+        for (body, expected) in [
+            ("let r = { load() };\nr?;\nOk(())", vec!["3:2 forward load"]),
+            (
+                "let r = { Err(Error::A) };\nr",
+                vec!["2:11 direct Error::A"],
+            ),
+            (
+                "let r = { if a { return Err(Error::A); } check()?; Ok(1) };\nr?;\nOk(())",
+                vec!["2:25 direct Error::A", "2:49 forward check"],
+            ),
+            (
+                "let r = { let key = key(); load(key) };\nreturn r;",
+                vec!["2:28 forward load"],
+            ),
+            (
+                "let r = { if a { load() } else { store() } };\nr?;\nOk(())",
+                vec!["3:2 forward load", "3:2 forward store"],
+            ),
+            (
+                "let r = unsafe { load() };\nr?;\nOk(())",
+                vec!["3:2 forward load"],
+            ),
+            (
+                "let r = { load() };\nlet r = other();\nr?;\nOk(())",
+                vec!["4:2 forward other"],
+            ),
+            (
+                "let r = { load() };\nif r.is_err() { return Ok(()); }\nOk(())",
+                vec![],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(positioned_obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
+        for (body, expected) in [
+            ("let mut r = { load() };\nr?;\nOk(())", "3:2"),
+            ("let r = 'b: { load() };\nr?;\nOk(())", "3:2"),
+            ("let r = { load() };\nr.context(\"c\")?;\nOk(())", "3:15"),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), Vec::<String>::new(), "{body}");
+            assert_eq!(sites_of(&source_text), [expected], "{body}");
         }
     }
 }
