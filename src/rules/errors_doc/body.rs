@@ -2061,15 +2061,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * An async block awaited directly, such as `async { .. }.await`, or run by `block_on(..)`,
     ///   such as `rt.block_on(async { .. })`, also behind a future wrapper, runs in place, as
     ///   [`Self::classify_in_place_async`] describes.
-    /// * A variable bound to an in-place scope, such as `let x = async { .. }.await;`, under the
+    /// * A variable bound to an in-place scope, such as `let x = async { .. }.await;`, also to a
+    ///   plain block, or to a value that is always `Ok(..)`, as [`is_always_ok`] decides, under the
     ///   adaptors that [`peel_forwarding_adaptors`] peels, records nothing, since the scope's
     ///   errors are recorded where it runs.
     /// * A call of a `let` binding of a fn path, under error adaptors, records nothing, since the
     ///   call is reported instead, as [`Self::fn_path_bindings`] describes.
-    /// * A traced spawned task awaited or joined, as [`Self::traced_join`] finds it, under error
-    ///   adaptors, fails with a join error of a fixed head, a `Direct` error mapped by the
-    ///   outermost adaptor, as [`Self::record_join_failure`] records it. The task's own result, the
-    ///   value of `handle.await?` or of `handle.join().expect(..)`, is what the task runs, as
+    /// * A traced spawned task awaited or joined, also under a timeout, as [`Self::traced_join`]
+    ///   finds it, under error adaptors, fails with a join error of a fixed head, a `Direct` error
+    ///   mapped by the outermost adaptor, as [`Self::record_join_failure`] records it. The task's
+    ///   own result, the value of `handle.await?` or of `handle.join().expect(..)`, or a variable
+    ///   bound to it, as [`Self::joined_task`] finds it, is what the task runs, as
     ///   [`Self::classify_task`] classifies it.
     /// * Any other awaited `spawn(..)` or `spawn_blocking(..)` fails with a join error, which is an
     ///   opaque site.
