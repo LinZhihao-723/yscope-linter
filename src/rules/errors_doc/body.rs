@@ -6288,7 +6288,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// binding of an in-place scope, such as `let x = async { .. }.await;` or `let x = inner(1);`
     /// of a `let` closure `inner`, as [`Self::is_in_place_scope`] decides, or of a plain block
     /// bound to a name that can't be assigned again, such as `let x = { .. };`, as
-    /// [`is_plain_block`] and [`is_immutable_ident`] decide, leaves the sequence. The value of a
+    /// [`binds_plain_block`] decides, leaves the sequence. The value of a
     /// `let` closure's call or of a plain block that leaves under `.context(..)` or
     /// `.with_context(..)` doesn't leave it, as [`Self::binding_exit_site`] describes, so the
     /// binding stays bound to the call or the block.
@@ -6298,13 +6298,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 && let syn::Pat::Ident(pat_ident) = peel_pat_type(&local.pat)
                 && let Some(local_init) = &local.init
                 && local_init.diverge.is_none()
-                && let is_bound_block = is_plain_block(&local_init.expr)
-                && is_immutable_ident(&local.pat)
-                && (is_bound_block || self.is_in_place_scope(&local_init.expr))
+                && (binds_plain_block(local) || self.is_in_place_scope(&local_init.expr))
                 && let Some(binding_exit) = self.binding_exit_site(
                     &pat_ident.ident.to_string(),
                     stmts.get(index + 1..).unwrap_or_default(),
-                    is_bound_block || self.is_let_closure_call(&local_init.expr),
+                    binds_plain_block(local) || self.is_let_closure_call(&local_init.expr),
                 )
             {
                 if let Site::Try { question_position } = binding_exit.site {
@@ -7156,13 +7154,18 @@ fn is_always_ok(expr: &syn::Expr) -> bool {
 
 /// # Returns
 ///
-/// Whether `expr`, after peeling parentheses, is a block without a label or an `unsafe` block.
-fn is_plain_block(expr: &syn::Expr) -> bool {
-    match peel_parens(expr) {
-        syn::Expr::Block(expr_block) => expr_block.label.is_none(),
-        syn::Expr::Unsafe(_) => true,
-        _ => false,
-    }
+/// Whether `local` binds a name that can't be assigned again, as [`is_immutable_ident`] decides,
+/// to a block without a label or an `unsafe` block, after peeling parentheses, without an `else`.
+fn binds_plain_block(local: &syn::Local) -> bool {
+    let is_plain_block = local.init.as_ref().is_some_and(|local_init| {
+        local_init.diverge.is_none()
+            && match peel_parens(&local_init.expr) {
+                syn::Expr::Block(expr_block) => expr_block.label.is_none(),
+                syn::Expr::Unsafe(_) => true,
+                _ => false,
+            }
+    });
+    is_plain_block && is_immutable_ident(&local.pat)
 }
 
 /// # Returns
@@ -15283,6 +15286,7 @@ mod tests {
             "let mut r = Ok(1);\nr?;\nOk(())",
             "let r = Ok(1) else { return Ok(()); };\nr?;\nOk(())",
             "let r = match x { _ => return Ok(()) };\nr?;\nOk(())",
+            "let r = if a { return Ok(()) } else { panic!(\"none\") };\nr?;\nOk(())",
             "let r = Err(Error::A);\nr?;\nOk(())",
         ] {
             let source_text = subject(body);
@@ -15322,6 +15326,10 @@ mod tests {
             (
                 "let r = { load() };\nif r.is_err() { return Ok(()); }\nOk(())",
                 vec![],
+            ),
+            (
+                "let mut r = async { load().await }.await;\nr?;\nOk(())",
+                vec!["3:2 forward load"],
             ),
         ] {
             let source_text = subject(body);
@@ -15405,6 +15413,11 @@ mod tests {
                 "3:1 f fs::read",
             ),
             (subject("let f = parse;\nf(1)?;\nOk(())"), "3:1 f parse"),
+            (
+                subject("let f = Error::from;\nErr(f(e))"),
+                "3:5 f Error::from",
+            ),
+            (subject("let f = Box::new;\nErr(f(e))"), "3:5 f Box::new"),
             (
                 subject("let f = <T as Load>::load;\nf(1)?;\nOk(())"),
                 "3:1 f <T as Load>::load",
