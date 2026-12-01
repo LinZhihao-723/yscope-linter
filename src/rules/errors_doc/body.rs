@@ -154,7 +154,7 @@ pub struct Obligation {
     /// return type that the scan can't resolve, as [`BodyScanner::record_forward`] describes, so
     /// the closure may declare its return type in place of a bullet for the call. A call that is
     /// also an obligation of the same kind elsewhere isn't.
-    pub is_unresolved_closure_value: bool,
+    pub(super) is_unresolved_closure_value: bool,
 }
 
 /// The kinds of [`Obligation`].
@@ -393,16 +393,20 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         body_scanner.classify_block_value(block, Site::Tail);
     }
     let mut facts = body_scanner.facts;
-    let exit_kinds: Vec<ObligationKind> = facts
+    let also_exit_indices: Vec<usize> = facts
         .obligations
         .iter()
-        .filter(|obligation| !obligation.is_unresolved_closure_value)
-        .map(|obligation| obligation.kind.clone())
+        .enumerate()
+        .filter(|(_, obligation)| {
+            obligation.is_unresolved_closure_value
+                && facts.obligations.iter().any(|other| {
+                    !other.is_unresolved_closure_value && other.kind == obligation.kind
+                })
+        })
+        .map(|(index, _)| index)
         .collect();
-    for obligation in &mut facts.obligations {
-        if exit_kinds.contains(&obligation.kind) {
-            obligation.is_unresolved_closure_value = false;
-        }
+    for index in also_exit_indices {
+        facts.obligations[index].is_unresolved_closure_value = false;
     }
     facts.opaque_sites = body_scanner
         .opaque_sites
@@ -14414,6 +14418,9 @@ mod tests {
         let optional = subject("retry(|| -> Option<Ctx> { load() })");
         assert_eq!(obligations_of(&optional), ["forward retry"]);
         assert_eq!(nested_callees_of(&optional), ["load"]);
+        let async_return = subject("retry(|| -> Fut { async move { return load(); } })");
+        assert_eq!(obligations_of(&async_return), ["forward retry"]);
+        assert_eq!(nested_callees_of(&async_return), ["load"]);
     }
 
     #[test]
@@ -14464,6 +14471,14 @@ mod tests {
                 "retry(|| { let n = 1; Ctx::job(n) })",
                 vec!["forward Ctx::job"],
             ),
+            (
+                "retry(|| { let n = inner(|| check()?); Ctx::load(1) })",
+                vec!["forward Ctx::load"],
+            ),
+            (
+                "retry(|| { let n = async { check()? }; Ctx::load(1) })",
+                vec!["forward Ctx::load"],
+            ),
         ] {
             assert_eq!(unresolved_values_of(&subject(body)), expected, "`{body}`");
         }
@@ -14473,7 +14488,13 @@ mod tests {
             "retry(|| { if c { return Ok(1); } Ctx::load(1) })",
             "retry(|| Ctx::load(1).map_err(Error::Load))",
             "retry(|| Ctx::load(1).context(\"loading\"))",
+            "retry(|| Ctx::load(1).with_context(|| \"loading\"))",
+            "retry(|| Ctx::load(1).and_then(check))",
+            "retry(|| Ctx::load(1).or_else(recover))",
             "retry(|| ctx.find().ok_or(Error::Missing))",
+            "retry(|| ctx.find().ok_or_else(|| Error::Missing))",
+            "retry(|| if c { Ctx::load(1) } else { Err(Error::Closed) })",
+            "retry(|| match c { 1 => Ctx::load(1), _ => Err(Error::Closed) })",
             "retry(|| async move { Ctx::load(1).await })",
             "retry(async move { Ctx::load(1).await })",
             "retry(|| -> Result<Ctx, Error> { Ctx::load(1) })",

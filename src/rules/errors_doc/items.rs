@@ -88,7 +88,6 @@ pub struct FnItem<'ast> {
 /// # Type Parameters
 ///
 /// * `'ast` - The lifetime of the syntax tree the fn is in.
-#[derive(Clone, Copy)]
 pub enum CallableOutput<'ast> {
     /// A `Fn`, `FnMut` or `FnOnce` bound or a fn pointer, whose call returns `output`.
     Call { output: &'ast syn::ReturnType },
@@ -738,8 +737,6 @@ fn type_param_names(generics: &syn::Generics) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use quote::ToTokens;
-
     use super::*;
 
     fn fn_names(source_text: &str, skip_tests: bool) -> Vec<String> {
@@ -1021,6 +1018,8 @@ mod tests { use anyhow::Result; }"
 
     #[test]
     fn callable_param_outputs_are_found_in_every_callable_form() {
+        use quote::ToTokens;
+
         let source_text = concat!(
             "fn f<Make: FnOnce() -> Ctx, Build, Run: AsyncFn() -> Ctx>(\n",
             "    make: Make,\n",

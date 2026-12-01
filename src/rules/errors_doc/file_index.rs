@@ -405,9 +405,9 @@ impl<'ast> FileIndex<'ast> {
             .push(HelperFn {
                 owner: owner.ident,
                 kind: owner.kind,
-                owner_generics: owner.generics,
                 sig,
                 block,
+                owner_generics: owner.generics,
                 module_index,
             });
     }
@@ -576,11 +576,11 @@ pub struct HelperFn<'ast> {
     /// The kind of item the fn is declared in.
     pub kind: HelperKind,
 
-    /// The generics of the impl or trait the fn is declared in, or [`None`] for a free fn.
-    pub owner_generics: Option<&'ast syn::Generics>,
-
     pub sig: &'ast syn::Signature,
     pub block: &'ast syn::Block,
+
+    /// The generics of the impl or trait the fn is declared in, or [`None`] for a free fn.
+    owner_generics: Option<&'ast syn::Generics>,
 
     /// The index of the inline module the fn is declared in, as [`FileIndex::free_fns_in_scope`]
     /// reads it.
