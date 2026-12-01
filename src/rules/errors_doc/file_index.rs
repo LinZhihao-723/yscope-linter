@@ -354,9 +354,9 @@ impl<'ast> FileIndex<'ast> {
             .push(HelperFn {
                 owner,
                 kind,
-                module_index,
                 sig,
                 block,
+                module_index,
             });
     }
 
@@ -516,12 +516,12 @@ pub struct HelperFn<'ast> {
     /// The kind of item the fn is declared in.
     pub kind: HelperKind,
 
+    pub sig: &'ast syn::Signature,
+    pub block: &'ast syn::Block,
+
     /// The index of the inline module the fn is declared in, as [`FileIndex::free_fns_in_scope`]
     /// reads it.
     module_index: usize,
-
-    pub sig: &'ast syn::Signature,
-    pub block: &'ast syn::Block,
 }
 
 impl<'ast> HelperFn<'ast> {
