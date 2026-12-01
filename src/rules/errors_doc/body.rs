@@ -2214,10 +2214,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Finds the task that `expr` awaits or joins, if the scan traces it to its spawn call: `expr`
-    /// is `X.await` or `X.join()`, where `X`, also as the value of a closure that runs in place, is
-    /// a spawn call that [`spawn_task_arg`] traces, or a variable bound to one, also behind `&` or
-    /// `&mut`, as in `(&mut handle).await`. An awaited `X` may also be behind future wrappers, as
-    /// [`peel_future_wrappers`] peels them, as in `Box::pin(tokio::spawn(run())).await`.
+    /// is `X.await` or `X.join()`, or the timeout's result under `?`, `.expect(..)` or `.unwrap()`
+    /// of a timeout that runs `X`, as [`timed_out_future`] finds it, such as the
+    /// `timeout(d, X).await?` of `timeout(d, X).await??`, where `X`, also as the value of a closure
+    /// that runs in place, is a spawn call that [`spawn_task_arg`] traces, or a variable bound to
+    /// one, also behind `&` or `&mut`, as in `(&mut handle).await`. An awaited or timed-out `X` may
+    /// also be behind future wrappers, as [`peel_future_wrappers`] peels them, as in
+    /// `Box::pin(tokio::spawn(run())).await`.
     ///
     /// # Returns
     ///
@@ -2237,6 +2240,18 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 (
                     JoinFailure::ThreadPanic,
                     Cow::Borrowed(&*method_call.receiver),
+                )
+            }
+            syn::Expr::Try(expr_try) => (
+                JoinFailure::TaskJoin,
+                peel_owned_future_wrappers(timed_out_future(&expr_try.expr)?),
+            ),
+            syn::Expr::MethodCall(method_call)
+                if matches!(method_call.method.to_string().as_str(), "expect" | "unwrap") =>
+            {
+                (
+                    JoinFailure::TaskJoin,
+                    peel_owned_future_wrappers(timed_out_future(&method_call.receiver)?),
                 )
             }
             _ => return None,
@@ -3478,15 +3493,16 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// classifies before, is never such an opaque site.
     fn classify_inner_try(&mut self, expr: &syn::Expr, inner_try: &syn::ExprTry, site: Site) {
         let root = chain_root(&inner_try.expr);
-        let timed_out_call = match &*root {
+        let timed_out_call = timed_out_future(&inner_try.expr).or_else(|| match &*root {
             syn::Expr::Call(call)
                 if call_path_last(call)
                     .is_some_and(|last| last == "timeout" || last == "timeout_at") =>
             {
-                call.args.iter().nth(1)
+                call.args.iter().nth(1).map(Cow::Borrowed)
             }
             _ => None,
-        };
+        });
+        let timed_out_call = timed_out_call.as_deref();
         if let Some(expr_async) = timed_out_call.and_then(run_async_block) {
             self.classify_in_place_async(&expr_async, site);
             return;
@@ -6968,6 +6984,56 @@ fn peel_future_wrappers(expr: &syn::Expr) -> Cow<'_, syn::Expr> {
         Some(Cow::Borrowed(operand)) => peel_future_wrappers(operand),
         Some(Cow::Owned(operand)) => Cow::Owned(peel_future_wrappers(&operand).into_owned()),
         None => Cow::Borrowed(peel_parens(expr)),
+    }
+}
+
+/// # Returns
+///
+/// `future` without the future wrappers that [`peel_future_wrappers`] peels, owned if `future` is.
+fn peel_owned_future_wrappers(future: Cow<'_, syn::Expr>) -> Cow<'_, syn::Expr> {
+    match future {
+        Cow::Borrowed(future) => peel_future_wrappers(future),
+        Cow::Owned(future) => Cow::Owned(peel_future_wrappers(&future).into_owned()),
+    }
+}
+
+/// # Returns
+///
+/// The future `x` that `expr` runs under a timeout, `timeout(_, x)` or `timeout_at(_, x)`, after
+/// peeling parentheses, `.await`, the future wrappers that [`future_wrapper_operand`] matches and
+/// the error adaptors that keep the timeout's `Ok` value, `.map_err(..)`, `.inspect(..)`,
+/// `.inspect_err(..)` and the context adaptors that [`is_context_call`] matches, and after stepping
+/// into the future of `block_on(..)`, its last argument, or of `recv.block_on(..)`, its only one.
+/// The future is owned if a wrapper is a macro, and [`None`] if `expr` runs no timeout so.
+fn timed_out_future(expr: &syn::Expr) -> Option<Cow<'_, syn::Expr>> {
+    let peeled = peel_await_and_parens(expr);
+    if let Some(operand) = future_wrapper_operand(peeled) {
+        return match operand {
+            Cow::Borrowed(operand) => timed_out_future(operand),
+            Cow::Owned(operand) => {
+                timed_out_future(&operand).map(|future| Cow::Owned(future.into_owned()))
+            }
+        };
+    }
+    match peeled {
+        syn::Expr::MethodCall(method_call)
+            if is_context_call(method_call)
+                || matches!(
+                    method_call.method.to_string().as_str(),
+                    "map_err" | "inspect" | "inspect_err"
+                ) =>
+        {
+            timed_out_future(&method_call.receiver)
+        }
+        syn::Expr::MethodCall(method_call) if method_call.method == "block_on" => {
+            timed_out_future(only_argument(&method_call.args)?)
+        }
+        syn::Expr::Call(call) => match call_path_last(call)?.as_str() {
+            "timeout" | "timeout_at" => call.args.iter().nth(1).map(Cow::Borrowed),
+            "block_on" => timed_out_future(call.args.last()?),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -14572,5 +14638,96 @@ mod tests {
             unresolved_values_of(&subject("retry(|| Ctx::load(1))?;\nretry(|| Ctx::load(2))")),
             ["forward Ctx::load", "forward Ctx::load"]
         );
+    }
+
+    #[test]
+    fn task_handles_run_under_a_timeout_are_traced() {
+        for (body, expected) in [
+            (
+                "let h = tokio::spawn(work());\ntimeout(d, h).await???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+            (
+                "timeout(d, tokio::spawn(work())).await???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+            (
+                "let mut h = tokio::spawn(async { load().await });\ntimeout(d, &mut \
+                 h).await???;\nOk(())",
+                vec![
+                    "forward load",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\ntimeout_at(t, Box::pin(h)).await???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout_at",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\nBox::pin(timeout(d, h)).await???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+            (
+                "let h = tokio::task::spawn_blocking(|| load());\ntimeout(d, h).await.map_err(|_| \
+                 Error::Timeout)???;\nOk(())",
+                vec![
+                    "forward load",
+                    "direct tokio::task::JoinError",
+                    "either timeout Error::Timeout",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\ntimeout(d, \
+                 h).await?.map_err(Error::Join)??;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError into Error::Join",
+                    "forward timeout",
+                ],
+            ),
+            (
+                "let h = tokio::spawn(work());\ntimeout(d, h).await.expect(\"in time\")??;\nOk(())",
+                vec!["forward work", "direct tokio::task::JoinError"],
+            ),
+            (
+                "let h = tokio::spawn(work());\nrt.block_on(timeout(d, h))???;\nOk(())",
+                vec![
+                    "forward work",
+                    "direct tokio::task::JoinError",
+                    "forward timeout",
+                ],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
+        for body in [
+            "timeout(d, h).await???;\nOk(())",
+            "let h = tokio::spawn(work(), 1);\ntimeout(d, h).await???;\nOk(())",
+            "let mut h = tokio::spawn(work());\nh = other();\ntimeout(d, h).await???;\nOk(())",
+            "let h = tokio::spawn(work());\ntimeout(d, h).await.map(f)???;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), ["forward timeout"], "{body}");
+            assert_eq!(sites_of(&source_text).len(), 2, "{body}");
+        }
     }
 }

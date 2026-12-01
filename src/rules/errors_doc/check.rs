@@ -7357,4 +7357,57 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn timed_out_task_handle_needs_the_join_error_and_the_task_bullets() {
+        let source_text = concat!(
+            "/// Runs the work in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`tokio::task::JoinError`] if the task panics.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`timeout`]'s errors.\n",
+            "/// * [`work`]'s errors.\n",
+            "pub async fn run(d: Duration) -> anyhow::Result<()> {\n",
+            "    let h = tokio::spawn(work());\n",
+            "    timeout(d, h).await???;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn spawn_fn_bullet_of_a_timed_out_task_is_stale() {
+        let source_text = concat!(
+            "/// Runs the work in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`timeout`]'s errors.\n",
+            "/// * [`tokio::spawn`]'s errors.\n",
+            "pub async fn run(d: Duration) -> anyhow::Result<()> {\n",
+            "    timeout(d, tokio::spawn(work())).await???;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: \"[`tokio::spawn`]'s errors\" names a function whose errors `run` never \
+                 forwards",
+                "10:44: `run` returns [`tokio::task::JoinError`] directly, but `Returned \
+                 directly` has no bullet for it; add \"* [`tokio::task::JoinError`] if ...\"",
+                "10:45: `run` forwards errors from `work`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`work`]'s errors.\"",
+            ]
+        );
+    }
 }

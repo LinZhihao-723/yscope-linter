@@ -1196,4 +1196,35 @@ mod tests {
         );
         assert_eq!(checked(source_text), Vec::<String>::new());
     }
+
+    #[test]
+    fn untraced_timed_out_handles_stay_sites() {
+        let source_text = concat!(
+            "/// Waits for the task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`timeout`]'s errors.\n",
+            "pub async fn wait(d: Duration, h: JoinHandle<anyhow::Result<()>>) -> \
+             anyhow::Result<()> {\n",
+            "    timeout(d, h).await???;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:25: `timeout(..).await??` forwards the error inside the value of \
+                 `timeout(..)`, which `errors-doc` can't attribute; confirm that `# Errors` \
+                 documents its errors with `// yscope-linter: allow(errors-doc-opaque): <reason>` \
+                 on its statement, or name its source, such as with `.map_err(..)`",
+                "9:26: `timeout(..).await???` forwards the error inside the value of \
+                 `timeout(..).await?`, which `errors-doc` can't attribute; confirm that `# \
+                 Errors` documents its errors with `// yscope-linter: allow(errors-doc-opaque): \
+                 <reason>` on its statement, or name its source, such as with `.map_err(..)`",
+            ]
+        );
+    }
 }
