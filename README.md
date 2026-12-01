@@ -299,6 +299,33 @@ its name or code.
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#29](https://github.com/y-scope/yscope-linter/issues/29) treats a `let` closure whose value is an
+> error, such as `let too_large = || Error::TooLarge { max };`, as an error factory that builds that
+> error. A run that passed before may fail:
+>
+> * A call of an error factory in `Err(..)`, `.ok_or(..)` or `.ok_or_else(|| ..)`, or bound with
+>   `let` and returned later, as in `let error = too_large(); .. return Err(error);`, returns its
+>   error directly. So `return Err(too_large());` requires ``[`Error::TooLarge`]`` under
+>   `## Returned directly`, where any head passed, and `.ok_or_else(|| too_large())?` requires it
+>   where a head naming the error type, such as ``[`Error`]``, passed. A head that nothing else
+>   builds is now reported as stale.
+> * A factory named in `.ok_or_else(..)`, as in `x.ok_or_else(too_large)?`, returns its error
+>   directly, where it was a `DOC005` opaque site. An `allow(errors-doc-opaque)` that confirmed the
+>   site is now reported as unused (`LNT003`), and a `## Forwarded from values` that only the site
+>   needed is now reported as unneeded.
+> * A `let` closure's parameters hide the earlier bindings of the same names in its body, so
+>   `load().map_err(wrap)?` with `let wrap = |e| Error::Wrap(e);` after `let e = Error::A;` maps
+>   into `Error::Wrap` alone and requires ``[`load`]'s errors, as [`Error::Wrap`].``, where
+>   ``[`load`]'s errors, as [`Error::A`].`` passed.
+>
+> To migrate: add a head under `Returned directly` for each error that a factory builds, remove the
+> heads reported as stale and the `allow(errors-doc-opaque)` reported as unused, and remove
+> `## Forwarded from values` if nothing else needs it. A call under `.map_err(..)` keeps mapping
+> into the factory's error with an `as` clause. See
+> [What builds an error](docs/rules/errors-doc.md#what-builds-an-error) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >
