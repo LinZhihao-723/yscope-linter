@@ -2553,9 +2553,13 @@ name, spawned tasks, future wrappers, pass-through helpers and error factories:
   keep or add a head that names its return type or a variant of it.
 * For an [error factory](#what-builds-an-error), add a head under `Returned directly` for each error
   it builds in `Err(..)`, `.ok_or(..)` or `.ok_or_else(..)`, or in a call bound with `let` and
-  returned, and remove the heads now reported as stale. For a factory named in `.ok_or_else(..)`,
-  remove the `allow(errors-doc-opaque)` now reported as unused (`LNT003`), and
-  `## Forwarded from values` if nothing else needs it.
+  returned, and remove the heads now reported as stale. For a factory whose value is a conversion,
+  give the head the `as` clause the finding names, such as ``[`Error::TooLarge`], as [`Outer`]``.
+  For a factory named in `.ok_or_else(..)`, remove the `allow(errors-doc-opaque)` now reported as
+  unused (`LNT003`), and `## Forwarded from values` if nothing else needs it. For a call mapped by
+  a `let` closure whose parameter shares a name with an earlier binding, as in
+  `load().map_err(wrap)?` with `let wrap = |e| Error::Wrap(e);` after `let e = Error::A;`, rewrite
+  its `as` clause to the target the finding names.
 
 ## Known limits and when to suppress
 
@@ -2580,7 +2584,10 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   `match`. A `return` in its body isn't read, so `|| { if c { return Error::A; } Error::B }` builds
   only `Error::B`: write the value as an `if` instead. A value that calls an error-building helper
   or another factory isn't a factory, since helpers are resolved one level deep. A factory's call
-  inside a wrapping variant, as in `Err(Error::Outer(too_large()))`, builds only `Error::Outer`.
+  inside a wrapping variant, as in `Err(Error::Outer(too_large()))`, builds only `Error::Outer`. A
+  closure whose value has a diverging branch, such as `_ => unreachable!()` or `panic!(..)`, isn't a
+  factory, and its call is a helper's, as [Helpers](#helpers) describes, so its errors aren't
+  required under `Returned directly`. Make every branch an error to have them checked.
 * An adaptor applied to an awaited async block, as in `async { load().await }.await.map_err(..)`,
   also behind a [future wrapper](#future-wrappers), is read as building its mapped errors
   directly, so the fn is told to add ``* [`Error::Io`] if ..`` under `Returned directly` instead of

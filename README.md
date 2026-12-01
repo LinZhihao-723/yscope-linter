@@ -320,10 +320,13 @@ its name or code.
 >   into `Error::Wrap` alone and requires ``[`load`]'s errors, as [`Error::Wrap`].``, where
 >   ``[`load`]'s errors, as [`Error::A`].`` passed.
 >
-> To migrate: add a head under `Returned directly` for each error that a factory builds, remove the
-> heads reported as stale and the `allow(errors-doc-opaque)` reported as unused, and remove
-> `## Forwarded from values` if nothing else needs it. A call under `.map_err(..)` keeps mapping
-> into the factory's error with an `as` clause. See
+> To migrate: add a head under `Returned directly` for each error that a factory builds, with the
+> `as` clause the finding names for a conversion factory, such as
+> ``[`Error::TooLarge`], as [`Outer`]``, remove the heads reported as stale and the
+> `allow(errors-doc-opaque)` reported as unused, and remove `## Forwarded from values` if nothing
+> else needs it. A call under `.map_err(..)` keeps mapping into the factory's error with an `as`
+> clause. For a call mapped by a `let` closure whose parameter shares a name with an earlier
+> binding, rewrite its `as` clause to the target the finding names. See
 > [What builds an error](docs/rules/errors-doc.md#what-builds-an-error) and
 > [Migrating](docs/rules/errors-doc.md#migrating).
 

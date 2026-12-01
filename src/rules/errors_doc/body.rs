@@ -11090,6 +11090,11 @@ mod tests {
                 "Box::new(Error::TooLarge)",
                 "direct Error::TooLarge as Box",
             ),
+            (
+                "Top",
+                "Mid::from(Error::TooLarge)",
+                "direct Error::TooLarge as Mid",
+            ),
         ] {
             for body in [
                 "if a {\nreturn Err({e});\n}\nOk(())",
