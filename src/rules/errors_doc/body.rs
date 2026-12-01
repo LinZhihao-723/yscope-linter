@@ -15433,13 +15433,15 @@ mod tests {
                  h.await.unwrap();\nlet c = |r: u8| r;\nr",
                 vec!["2:35 forward load"],
             ),
+            (
+                "let total = a + b;\nlet total = load();\nErr(total)",
+                vec!["4:1 helper-error load ?"],
+            ),
         ] {
             let source_text = subject(body);
             assert_eq!(positioned_obligations_of(&source_text), expected, "{body}");
             assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
         }
-        let source_text = subject("let total = a + b;\nlet total = load();\nErr(total)");
-        assert!(!obligations_of(&source_text).contains(&"direct Error".to_owned()));
     }
 
     #[test]
