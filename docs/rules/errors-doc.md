@@ -1412,8 +1412,9 @@ The fix adds ``* [`Error::Closed`] if the client is closed.`` under `Returned di
 ``* [`Client::start_job`]'s errors.`` under `Forwarded from calls`. The same holds for:
 
 * each closure of a call that takes several, such as `with_both(|| load(), |x| store(x))`;
-* a closure behind a [future wrapper](#future-wrappers), such as `retry(Box::new(|| ping()))`,
-  since a boxed closure is called as the closure is;
+* a closure behind a [future wrapper](#future-wrappers), such as `retry(Box::new(|| ping()))`, also
+  when the boxed closure is bound with `let` and passed by name, as in
+  `let c = Box::new(|| ping()); retry(3, c)`, since a boxed closure is called as the closure is;
 * a `let` closure passed by name, such as `retry(3, attempt)`, `retry(3, &attempt)` or
   `retry(3, Box::new(attempt))`, whose findings are at the call, as for a closure written in it,
   also under an error adaptor at the call, unlike a `let` closure that the fn calls by name itself,
@@ -1651,11 +1652,19 @@ future:
   `c().await?` is classified as for `|| async { .. }`;
 * in a `match` or an `if let` on the awaited value that passes the error on, as in
   `match Box::pin(call()).await { Err(e) => Err(e), .. }`;
-* among the futures of `try_join!(..)`, `timeout(..)` and `block_on(..)`;
+* among the futures of `try_join!(..)`, `timeout(..)` and `block_on(..)`, and the futures that a
+  closure produces for `try_join_all(..)` or `join_all(..)`;
 * around an async block passed to a call, as [Closures passed to a
   call](#closures-passed-to-a-call) describes;
 * around what a spawned task runs, and around an awaited task handle, as [Spawned
   tasks](#spawned-tasks) describes, so `Box::pin(tokio::spawn(run())).await??` is a traced task.
+
+A fn's own method may share a wrapper method's name, so `.boxed()`, `.boxed_local()` and the
+tracing wrappers are wrappers only around a future that the fn runs in one of these ways. Anywhere
+else, such as at a `?` that nothing awaits, the call is a call of the method:
+`self.builder().boxed()?` forwards `boxed`, as `let s = self.builder().boxed(); s?` does, while
+`let f = call().boxed(); f.await?` forwards `call`. `Box::pin(..)`, `Box::new(..)` and `pin!(..)`
+are wrappers everywhere.
 
 ```rust
 /// Prepares the children.
@@ -1706,12 +1715,13 @@ What the wrapped future is decides what the wrapper forwards:
   `let f = async { .. }; f.await?` is, and the bound awaited value of a wrapped binding, as in
   `let f = load(); let r = Box::pin(f).await; r?`, as `let r = f.await; r?` is.
 
-A wrapper around a closure, as `Box::new(..)` is in `retry(Box::new(|| ping()))` or
-`spawn_blocking(Box::new(|| compute()))`, boxes a callable that runs as the closure does, so the
-closure is unwrapped as without the wrapper, unless the wrapper is `pin!(..)`, whose argument is in
-a macro body. A boxed call of the fn itself, such as `Box::pin(self.walk(child)).await?` in `walk`,
-is [recursion](#recursion), and needs no bullet. `tokio::pin!(f);` is a statement that pins `f`
-under its own name, so `f` stays the binding it was.
+A wrapper around a closure, as `Box::new(..)` is in `retry(Box::new(|| ping()))`,
+`spawn_blocking(Box::new(|| compute()))` or `let c = Box::new(|| load()); c()?`, boxes a callable
+that runs as the closure does, so the closure is unwrapped as without the wrapper, passed to a call,
+run by a task or bound with `let` and then called or passed by name, unless the wrapper is
+`pin!(..)`, whose argument is in a macro body. A boxed call of the fn itself, such as
+`Box::pin(self.walk(child)).await?` in `walk`, is [recursion](#recursion), and needs no bullet.
+`tokio::pin!(f);` is a statement that pins `f` under its own name, so `f` stays the binding it was.
 
 ### Opaque sites
 
@@ -2493,13 +2503,14 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * Closures and async blocks inside macro bodies, such as those of `select!` arms or `try_join!`
   futures, aren't unwrapped when passed to a call. So an async block or a closure inside `pin!(..)`
   isn't unwrapped when it is passed to a call, and a task that runs one is an opaque site. Use
-  `Box::pin(..)` there. Awaited directly or by `try_join!`, as in `pin!(async { .. }).await?`, the
-  block runs in place.
+  `Box::pin(..)` there. Awaited directly or by `try_join!`, run by `block_on(..)` or timed out by
+  `timeout(..)`, as in `pin!(async { .. }).await?` or `rt.block_on(pin!(async { .. }))?`, the block
+  runs in place.
 * A [future wrapper](#future-wrappers) around an async block bound with `let`, as in
   `let f = Box::pin(async { .. }); f.await?`, is an opaque site, as an async block bound with `let`
   is. Await the block in place instead.
-* Future wrappers are matched by name, so a fn's own `boxed()`, `instrument(..)` or `pin!` is taken
-  as a wrapper, and `x.boxed()?` classifies `x`.
+* Future wrappers are matched by name, so a fn's own `pin!` is taken as a wrapper, and so is its
+  own `boxed()` or `instrument(..)` around a future that the fn runs, as in `x.boxed().await?`.
 * An awaited spawn call with several arguments is an untraced task, also when one of them is a
   closure, as in `tokio_retry::Retry::spawn(strategy, || async { .. }).await`, whose closure stays
   nested. A custom `spawn(..)` or `spawn_blocking(..)` with one argument is traced as a task, and a

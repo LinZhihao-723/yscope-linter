@@ -1406,12 +1406,14 @@ value, or around the value of the closure it is, again (`bind_value_lets`), and 
 afterwards; a name that the `let` itself binds keeps, as its replaced binding, the one from before
 the statement:
 
-* A closure (`let to_status = |e| ..;`) keeps its position, for unwrapping it when it is passed by
-  name to a call, and three summaries: the errors its body classifies to, for use as a mapper, the
-  callee of its value, for a call of the closure, and the errors that its value returns directly
-  (`value_errors`), when they all resolve. The callee comes from `callee_of`, which peels the error
-  adaptors (see [Callees](#callees)), so `let create = |d| create_dir_all(d).context(..);` keeps
-  `create_dir_all`. A call of a closure without a callee, such as `internal(..)` after
+* A closure (`let to_status = |e| ..;`), also behind the future wrappers that
+  `peel_borrowed_future_wrappers` peels (`let c = Box::new(|| load());`), keeps its position, for
+  unwrapping it when it is called or passed by name to a call, and three summaries: the errors its
+  body classifies to, for use as a mapper, the callee of its value, for a call of the closure, and
+  the errors that its value returns directly (`value_errors`), when they all resolve. The callee
+  comes from `callee_of`, which peels the error adaptors (see [Callees](#callees)), so
+  `let create = |d| create_dir_all(d).context(..);` keeps `create_dir_all`. A call of a closure
+  without a callee, such as `internal(..)` after
   `let internal = |reason| Err(Error::Internal { reason });`, returns its `value_errors` as `Direct`
   errors at the call's site.
 * A spawn (`let handle = tokio::spawn(..);`), also behind future wrappers
@@ -1440,14 +1442,21 @@ the statement:
   UpperCamelCase qualifier, so `is_error_constructor` would take
   `let f = Box::pin(PreparedChild::create(s));` and `let r = Box::pin(check()).await;` as building
   an error, and bind the call without its adaptor. A wrapper around a call, a call binding or a
-  callable parameter records the call binding below, through `callee_of`, which sees through
-  wrappers ([Callees](#callees)), or through the alias case, which peels them
-  (`peel_future_wrappers`), so `let g = Box::pin(f);` keeps `f`'s binding. A wrapper around a
-  closure or an async block of the body (`wrapped_future` gives none), `Box::new(..)` included,
-  binds no call, so `f.await?` is an opaque site of the value's origin, as for
-  `let f = async { .. };`. Any other `Box::new(..)` takes the paths below, which see through it as a
-  conversion: the error constructor and helper cases keep `let e = Box::new(Error::A);` an error
-  binding, and the call binding of `let f = Box::new(load());` names `load` through `callee_of`.
+  callable parameter records the call binding below, through `let_call_binding`, which takes the
+  initializer as a future (`callee_in`, see [Callees](#callees)), or through the alias case, which
+  peels them (`peel_future_wrappers`), so `let g = Box::pin(f);` keeps `f`'s binding. A wrapper
+  around an async block of the body (`wrapped_future` gives none), `Box::new(..)` included, binds no
+  call, so `f.await?` is an opaque site of the value's origin, as for `let f = async { .. };`. A
+  wrapper around a closure of the body is the closure binding above. The binding of an initializer
+  that is a wrapper method under error adaptors and that isn't awaited, as in `let s = x.boxed();`,
+  keeps a second binding, of the method's own call, in `CallBinding::unawaited`
+  (`with_unawaited_binding`), since a same-named method of the fn's own may be called. A use
+  resolves it (`CallBinding::resolve`): one that runs the name as a future, such as `s.await?`, a
+  `try_join!` future or a spawned task, gets the wrapped call, and any other, such as `s?` or
+  `match s { .. }`, gets the method's call, as without the wrapper. Any other `Box::new(..)` takes
+  the paths below, which see through it as a conversion: the error constructor and helper cases keep
+  `let e = Box::new(Error::A);` an error binding, and the call binding of
+  `let f = Box::new(load());` names `load` through `callee_of`.
 * Any other call or method call (`let result = run().await;`), unless the `let` has an `else`, keeps
   its callee, so `result` or `result?` in a return position forwards `run`. The callee comes from
   `callee_of` too, so `let result = run().context(..);` keeps `run`. The binding (a `CallBinding`)
@@ -1460,10 +1469,12 @@ the statement:
   (`let result: Result<u8, Error> = run();`) keeps it the same way, except for a sink call such as
   `.collect()`, whose errors come from its items, which stays unbound and so an opaque site. An
   alias of a call binding (`let other = result;`) keeps the call's binding too. `bound_adaptor` and
-  `bound_call` see through future wrappers, so
-  `let f = Box::pin(run().map_err(Error::Io)); f.await?` and `Box::pin(f).await?` map and forward as
-  without the wrapper, and `scrutinee_binding` falls back to `bound_call` for a scrutinee whose
-  callee `callee_of` can't name, such as `match Box::pin(f).await { .. }` or, without a wrapper,
+  `bound_call` see through future wrappers, a wrapper method only in a future, and `bound_call`
+  peels error adaptors both around and inside them, so
+  `let f = Box::pin(run().map_err(Error::Io)); f.await?`, `Box::pin(f).await?` and
+  `Box::pin(f.map_err(Error::Io)).await?` map and forward as without the wrapper, and
+  `scrutinee_binding` falls back to `bound_call` for a scrutinee whose callee `callee_of` can't
+  name, such as `match Box::pin(f).await { .. }` or, without a wrapper,
   `match f.map_err(Error::Io) { .. }`, with the scrutinee's own adaptor composed around the
   binding's. A binding of a sink call without an annotation keeps the sink's callee, but
   `sink_bindings` records it, so neither an alias of it nor a `match` or `if let` on it
@@ -1615,13 +1626,17 @@ resolves it, and an `EitherUnknown` otherwise. So
 
 #### Values that leave the fn
 
-`classify_fallible(expr, site)` classifies a value at a `Try` or `Tail` site. It peels `.await` and
-parentheses, then takes the first case that applies. An opaque site below is recorded in
-`opaque_sites`:
+`classify_fallible(expr, site)` classifies a value at a `Try` or `Tail` site, through
+`classify_fallible_value(expr, site, is_future)`, which `classify_future` calls with `is_future` set
+for a future that the fn runs without a `.await` of its own: a `try_join!` future, a wrapped future
+and the value of a closure that produces the futures of `try_join_all(..)` (case 11). An awaited
+`expr` is a future too. It peels `.await` and parentheses, then takes the first case that applies.
+An opaque site below is recorded in `opaque_sites`:
 
 1. An async block awaited directly, `async { .. }.await`, also behind future wrappers, as in
    `Box::pin(async { .. }).await` or `std::pin::pin!(async { .. }).await` (`awaited_async_block`),
-   or run by `block_on(..)`, as in `rt.block_on(async { .. })` (`blocked_on_async_block`):
+   or run by `block_on(..)`, as in `rt.block_on(async { .. })`, also behind future wrappers
+   (`blocked_on_async_block`, through `run_async_block`):
    `classify_in_place_async` visits the block at the current depth, and classifies its value and
    `return` values at the same site, as for an in-place closure (case 16). Its opaque sites are at
    the fn's depth, and its literal errors don't count, since `literal_error_nesting` counts the
@@ -1634,11 +1649,12 @@ parentheses, then takes the first case that applies. An opaque site below is rec
    closure that runs in place (`(|| Listener::spawn(a, b))().await`): an error-shaped opaque site,
    since `?` turns its join error into some variant of the fn's error type.
 3. A future wrapper around anything but a closure or an async block of the body (`wrapped_future`,
-   see [Future wrappers](#future-wrappers)): classify the future it wraps, at the same site, and a
-   wrapped `.collect()` under the wrapper's `.await` as an awaited one, as in case 11. This comes
-   before the conversions, so `Box::new(f).await?` on a call binding `f` forwards the call.
-   Then a conversion (`x.into()`, `Into::into(x)`, `X::from(x)`): classify `x`. A converted value
-   that isn't a call is an opaque site, so a tail `r.into()` never suggests forwarding `into`.
+   see [Future wrappers](#future-wrappers)), a wrapper method only in a future: classify the
+   future it wraps, at the same site, as a future (`classify_future`), and a wrapped `.collect()`
+   under the wrapper's `.await` as an awaited one, as in case 11. This comes before the
+   conversions, so `Box::new(f).await?` on a call binding `f` forwards the call. Then a
+   conversion (`x.into()`, `Into::into(x)`, `X::from(x)`): classify `x`. A converted value that
+   isn't a call is an opaque site, so a tail `r.into()` never suggests forwarding `into`.
 4. `Err(e)`: as in [Error expressions](#error-expressions). `Ok(..)` and `Some(..)` give nothing.
 5. `.ok_or(e)` and `.ok_or_else(|..| e)`: `Direct` for the errors of the argument or the closure
    body, and an error-shaped opaque site for an unknown or a value branch. An all-unknown argument
@@ -1681,10 +1697,12 @@ parentheses, then takes the first case that applies. An opaque site below is rec
     adds mentions.
 11. Sinks, whose errors come from the items of an iterator or stream:
     * `.try_for_each(f)`, `.try_fold(init, f)` and `.try_for_each_concurrent(n, f)`: classify the
-      value of `f`.
+      value of `f`, a future for `.try_for_each_concurrent(n, f)`.
     * `SINK_METHODS` and `SINK_FNS`: walk the receiver chain back past `ITEM_KEEPING_METHODS` to one
       of `ITEM_PRODUCING_METHODS`, and classify the value of its callable. In this position any
-      lower-case path is a fn, so `.map(parse).collect()?` forwards `parse`.
+      lower-case path is a fn, so `.map(parse).collect()?` forwards `parse`. The value is a future
+      for `SINK_FNS`, after `.buffered(..)` or `.buffer_unordered(..)`, and for `.then(f)` and
+      `.and_then(f)`, so `try_join_all(ids.iter().map(|id| load(*id).boxed()))` forwards `load`.
     * When the walk finds no callable: an opaque site, except for an awaited `.collect()`, such as
       `body.collect().await?`, which forwards `collect`, since an iterator's `.collect()` isn't a
       future.
@@ -1704,7 +1722,7 @@ parentheses, then takes the first case that applies. An opaque site below is rec
     value `handle.await.map_err(Error::Join)?`, whose value is the `Result` inside `y`: when the
     call at the root of `y`'s chain, also behind future wrappers (`chain_root`), ends in `timeout`
     or `timeout_at`, `Forward` of its future's callee, or an async block future, also behind future
-    wrappers (`passed_async_block`), run in place as in case 1. A traced task is classified in case
+    wrappers (`run_async_block`), run in place as in case 1. A traced task is classified in case
     2. Otherwise (an untraced `JoinHandle`, a channel reply, a call that returns a nested `Result`),
        an opaque site, at the `?` of `y??` or at the start of a returned `y?`. Its origin names the
        task when `y`, under error adaptors, is an awaited task. A `y` that is an `Err(..)` call,
@@ -1724,14 +1742,15 @@ parentheses, then takes the first case that applies. An opaque site below is rec
     would otherwise be missing: `{ let r = call(); r }?` forwards `call`. The value of a closure
     passed to a sink or an adaptor is classified the same way, through the blocks around it
     (`with_value_bindings`).
-15. A macro: a `select!`'s arm bodies and a `try_join!`'s futures are classified at the same site. A
-    `try_join!` future that is an async block, also behind future wrappers (`peel_future_wrappers`),
-    runs in place, as in case 1. A `select!` or a `try_join!` whose tokens don't parse is an opaque
-    site at a `?` site. A macro of the `Other` kind is a callee, spelled as its path with `!`
-    (`macro_callee`), so `write!(f, "..")?` and a tail `writeln!(..)` are a `Forward` of `write!`
-    and `writeln!`. `callee_of` names it too, so it composes with error adaptors, `match` forwarding
-    and `let` bindings as a call does: `write!(..).map_err(Error::Fmt)?` is an `Either`. An anyhow
-    macro gives nothing here, since `visit_macro` records it, and neither does any other macro.
+15. A macro: a `select!`'s arm bodies and a `try_join!`'s futures are classified at the same site,
+    the futures as futures (`classify_future`). A `try_join!` future that is an async block, also
+    behind future wrappers (`peel_future_wrappers`), runs in place, as in case 1. A `select!` or a
+    `try_join!` whose tokens don't parse is an opaque site at a `?` site. A macro of the `Other`
+    kind is a callee, spelled as its path with `!` (`macro_callee`), so `write!(f, "..")?` and a
+    tail `writeln!(..)` are a `Forward` of `write!` and `writeln!`. `callee_of` names it too, so it
+    composes with error adaptors, `match` forwarding and `let` bindings as a call does:
+    `write!(..).map_err(Error::Fmt)?` is an `Either`. An anyhow macro gives nothing here, since
+    `visit_macro` records it, and neither does any other macro.
 16. A call that runs a closure in place: the closure called on the spot, `(|..| ..)(..)`, or the
     only argument of an `IN_PLACE_FNS` fn, such as `std::thread::scope(|scope| ..)`, unless the
     closure is `async` or its body is an `async` block (`is_async_closure`). The closure's body is
@@ -1767,20 +1786,23 @@ parentheses, then takes the first case that applies. An opaque site below is rec
 
 `callee_of` gives a call's callee path (`foo`, `Self::foo`, `module::func`), or a method call's
 method path with the chain's earlier method calls as alternative spellings, and then adds the
-spellings of callable arguments:
+spellings of callable arguments. It is `callee_in(expr, false)`: `callee_in(expr, is_future)` takes
+`expr` as a future that the fn runs if `is_future` is set or it peels a `.await`, which decides
+whether a wrapper method is a wrapper:
 
 * The error adaptors are peeled first: `.map_err(..)`, `.context(..)`, `.with_context(..)` and the
   `PASS_THROUGH_METHODS`, after `.await` and parentheses. So a closure binding `|d|
   create_dir_all(d).context(..)` gives `create_dir_all`, not `context`.
 * Future wrappers are transparent. For a wrapper whose future isn't a closure or an async block of
-  the body (`wrapped_future`), it gives the callee of the wrapped future, or of a callable parameter
-  it wraps, and none for any other value, so its callers fall back to `bound_call` or record an
-  opaque site. So `Box::pin(PreparedChild::create(s)).await?` forwards `PreparedChild::create`,
-  every caller of `callee_of` sees through wrappers, `timeout`'s future, `block_on`'s and the
-  `and_then` and context callees included, and `Box::pin(self.walk(c)).await?` in `walk` is
-  recursion.
+  the body (`wrapped_future`), it gives the callee of the wrapped future, taken as a future, or of
+  a callable parameter it wraps, and none for any other value, so its callers fall back to
+  `bound_call` or record an opaque site. A wrapper method is one only in a future, so
+  `self.builder().boxed()?` gives `boxed`. So `Box::pin(PreparedChild::create(s)).await?` forwards
+  `PreparedChild::create`, every caller of `callee_of` sees through wrappers, `timeout`'s future,
+  `block_on`'s and the `and_then` and context callees included, and
+  `Box::pin(self.walk(c)).await?` in `walk` is recursion.
 * `block_on` is transparent. For a call whose path ends in `block_on`, or a method call
-  `.block_on(x)`, it gives `callee_of(x)`. So
+  `.block_on(x)`, it gives `callee_in(x, true)`. So
   `runtime.block_on(provider.provide_credentials()).context(..)?` forwards `provide_credentials`. An
   async block `x` runs in place instead (case 1 of [Values that leave the
   fn](#values-that-leave-the-fn)).
@@ -1947,24 +1969,40 @@ them unwraps through `scope_index` instead, so `retry(Box::new(|| ..))`,
 own rules. An `Owned` async block isn't in `scope_index`, which `ScopeIndexer` builds outside macro
 bodies, so `passed_async_block` gives none for it, and `task_source` maps a scope position that the
 index doesn't hold to `TaskSource::Unknown`, rather than leave it to `unwrap_scope`, which would
-drop it.
+drop it. A future that runs in place, awaited, joined by `try_join!`, run by `block_on(..)` or timed
+out by `timeout(..)` (`awaited_async_block`, `run_async_block`), runs an `Owned` async block in
+place all the same, since `classify_in_place_async` visits the block itself.
+
+A fn's own method may share a `FUTURE_WRAPPER_METHODS` name (`is_future_wrapper_method_call`), so a
+wrapper method is a wrapper only around a future that the fn runs. `wrapped_future` takes an
+`is_future` flag, and the scan sets it where it knows the value is such a future: under a `.await`
+(`peel_awaited_error_adaptors` reports one peeled under error adaptors), inside another wrapper, and
+in the future positions, which are the futures of `try_join!` (`classify_future`), `timeout(..)` and
+`block_on(..)` (`callee_in(x, true)`), what a spawned task runs, and the closure values that produce
+the futures of a sink (case 11 of [Values that leave the fn](#values-that-leave-the-fn)).
+Elsewhere, as at a `?` or a tail that nothing awaits, `self.builder().boxed()?` forwards `boxed`. A
+`let` binding can't tell yet how its name is used, so it keeps both bindings
+(`CallBinding::unawaited`, see [Bindings](#bindings)). The fn wrappers and the macro wrapper are
+wrappers everywhere: their value can only be awaited, so no other use of them compiles.
 
 The same peeling is used wherever the scan meets a future:
 
 * `classify_fallible` classifies the wrapped future in place of the wrapper (case 3 of [Values that
-  leave the fn](#values-that-leave-the-fn)), and runs an awaited wrapped async block, borrowed or
-  owned, in place (`awaited_async_block`, case 1).
-* `callee_of`, `bound_call` and `bound_adaptor` see through wrappers, so every caller does: `let`
+  leave the fn](#values-that-leave-the-fn)), and runs an awaited wrapped async block, or one run by
+  `block_on(..)`, borrowed or owned, in place (`awaited_async_block`, `blocked_on_async_block`,
+  case 1).
+* `callee_in`, `bound_call` and `bound_adaptor` see through wrappers, so every caller does: `let`
   bindings, adaptors, `match` and `if let` scrutinees ([Bindings](#bindings)), the futures of
   `try_join!`, `timeout(..)` and `block_on(..)`, the `and_then` and context callees and a closure's
   `tail_callee`.
 * `passed_async_block` peels them around an async block passed to a call ([Closures passed to
-  calls](#closures-passed-to-calls)), run by `block_on(..)` or `timeout(..)`, or joined by
-  `try_join!`, `passed_scope_position` and `named_closure_binding` around a closure passed to a
-  call, through `peel_borrowed_future_wrappers`, which stops at a macro, whose closure isn't in
-  `scope_index`, and `task_source` around what a spawned task runs ([Spawned
-  tasks](#spawned-tasks)). So a boxed closure, as in `retry(Box::new(|| ..))` or
-  `spawn_blocking(Box::new(|| ..))`, is unwrapped as the closure is: `Box<F>` calls `F`.
+  calls](#closures-passed-to-calls)), run by `block_on(..)` or `timeout(..)` (`run_async_block`),
+  or joined by `try_join!`, `passed_scope_position` and `named_closure_binding` around a closure
+  passed to a call, and `bind_local` around a closure bound with `let`, through
+  `peel_borrowed_future_wrappers`, which stops at a macro, whose closure isn't in `scope_index`,
+  and `task_source` around what a spawned task runs ([Spawned tasks](#spawned-tasks)). So a boxed
+  closure, as in `retry(Box::new(|| ..))`, `spawn_blocking(Box::new(|| ..))` or
+  `let c = Box::new(|| ..); c()?`, is unwrapped as the closure is: `Box<F>` calls `F`.
 * `traced_join` and `is_awaited_spawn` peel them around an awaited task handle, and `bind_local`
   around a spawn call that it binds, so a wrapped handle is traced as the handle it wraps.
 * `chain_root` peels them around a `timeout(..)` at the root of an inner `?`'s chain, so
@@ -1977,7 +2015,8 @@ The same peeling is used wherever the scan meets a future:
   `Box::pin(async { .. }).await.map_err(Error::Wrap)?`, is classified as on the block.
 * `rewrapped_binding` keeps the binding of a name that a `let` wraps under the same name, as in
   `let fut = std::pin::pin!(fut);`.
-* `origin` peels them around a site's value, so a message names what the wrapper wraps, as in
+* `origin` peels them around a site's value, a wrapper method only under a `.await`, so a message
+  names what the wrapper wraps, as in
   "`Box::pin(..).await.context(..)?` forwards an error whose source can't be traced" for a wrapped
   async block, as for the block without the wrapper.
 

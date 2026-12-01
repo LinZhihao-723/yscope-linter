@@ -258,13 +258,14 @@ its name or code.
 >   sites, where they forwarded the wrapper. So are an async block behind a wrapper bound with
 >   `let`, as in `let f = Box::pin(async { .. }); f.await?`, and the bound awaited value of a
 >   wrapped binding, as in `let r = Box::pin(f).await; r?`, as `let r = f.await; r?` is.
-> * An async block awaited behind a wrapper, as in `Box::pin(async { .. }).await?`, runs in place:
->   its calls and errors need bullets, its opaque sites are at the fn's own depth, and a bullet for
->   the wrapper is stale. Under an error adaptor, as in
->   `Box::pin(async { .. }).await.map_err(Error::Io)?`, or as the value of a closure, as in
->   `let c = || Box::pin(async { .. }); c().await?`, it is classified as the block without the
->   wrapper, so a bullet for the wrapper is stale there too. Under the adaptor, the mapped error is
->   now required under `Returned directly`, as in ``[`Error::Io`] if ..``, where
+> * An async block awaited behind a wrapper, as in `Box::pin(async { .. }).await?`, or run behind
+>   `pin!(..)`, `Box::new(..)` or a tracing wrapper by `block_on(..)` or `timeout(..)`, as in
+>   `rt.block_on(std::pin::pin!(async { .. }))?`, runs in place: its calls and errors need bullets,
+>   its opaque sites are at the fn's own depth, and a bullet for the wrapper is stale. Under an
+>   error adaptor, as in `Box::pin(async { .. }).await.map_err(Error::Io)?`, or as the value of a
+>   closure, as in `let c = || Box::pin(async { .. }); c().await?`, it is classified as the block
+>   without the wrapper, so a bullet for the wrapper is stale there too. Under the adaptor, the
+>   mapped error is now required under `Returned directly`, as in ``[`Error::Io`] if ..``, where
 >   ``[`load`]'s errors, as [`Error::Io`].`` was, as for a block without the wrapper, which [Known
 >   limits and when to suppress](docs/rules/errors-doc.md#known-limits-and-when-to-suppress)
 >   describes.
@@ -279,8 +280,9 @@ its name or code.
 > * An async block passed to a call behind `Box::new(..)` or a tracing wrapper, as in
 >   `retry(Box::new(async { .. }))` or `retry(async { .. }.instrument(span))`, is now unwrapped too,
 >   so its calls and errors need bullets. So is a closure behind a wrapper passed to a call, as in
->   `retry(Box::new(|| ping()))`, or run by a task, as in `spawn_blocking(Box::new(|| compute()))`,
->   where a bullet for `Box::new` is stale.
+>   `retry(Box::new(|| ping()))`, run by a task, as in `spawn_blocking(Box::new(|| compute()))`, or
+>   bound with `let` and then called or passed by name, as in `let c = Box::new(|| load()); c()?`,
+>   where a bullet for `Box::new` or for the closure's name is stale.
 > * A task that runs a closure or an async block inside `pin!(..)`, as in
 >   `tokio::spawn(std::pin::pin!(async { .. })).await??`, is an opaque site, where it forwarded the
 >   macro, such as `std::pin::pin!`.
