@@ -779,11 +779,19 @@ struct ErrBinding {
 /// A task that `let name = spawn(..);` spawns, as [`BodyScanner::spawned_bindings`] keeps it.
 #[derive(Debug, Clone)]
 struct SpawnedTask {
-    /// Whether the handle traces to a spawn call that [`spawn_task_arg`] traces. Assigning the
-    /// handle another value ends that.
-    is_traced: bool,
+    /// What the task runs, if the handle traces to a spawn call that [`spawn_task_arg`] traces.
+    /// Assigning the handle another value ends that.
+    traced_task: Option<TaskSource>,
+}
 
-    task: TaskSource,
+/// The binding that `let name = init;` keeps when `init` is a future wrapper around `name` itself,
+/// as [`BodyScanner::rewrapped_binding`] finds it.
+enum RewrappedBinding {
+    /// The call that `name` is bound to, or the callable parameter `name`.
+    Call(CallBinding),
+
+    /// The task that `name` is a handle of.
+    SpawnedTask(SpawnedTask),
 }
 
 /// What a traced spawned task runs.
@@ -2006,9 +2014,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let spawned_task = self
             .spawned_bindings
             .get(&expr_path.path.get_ident()?.to_string())?;
-        spawned_task
-            .is_traced
-            .then(|| (failure, spawned_task.task.clone()))
+        Some((failure, spawned_task.traced_task.clone()?))
     }
 
     /// Finds the result of a traced task in `expr`, after peeling error adaptors: the value of a
@@ -2371,10 +2377,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.sink_bindings.remove(&name);
         self.err_binding_calls.remove(&name);
         if let Some(spawned_task) = self.spawned_bindings.get_mut(&name) {
-            *spawned_task = SpawnedTask {
-                is_traced: false,
-                task: TaskSource::Unknown,
-            };
+            spawned_task.traced_task = None;
         }
     }
 
@@ -3107,14 +3110,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Classifies the value of `inner?`, the expression `expr` whose value leaves the fn at `site`:
     /// the operand of an outer `?`, or a tail or `return` value, such as `return x?`, whose value
     /// is the `Result` inside `x`. It forwards the timed-out call when `inner`'s chain starts with
-    /// `timeout(_, x)` or `timeout_at(_, x)`, and runs `x` in place, as
-    /// [`Self::classify_in_place_async`] describes, when it is an async block, also behind a future
-    /// wrapper, as [`passed_async_block`] finds it. It is an opaque site otherwise, unless `inner`
-    /// is an `Err(..)` value, which diverges at the inner `?` and so leaves no `Result` to return.
-    /// The result of a traced task, which [`Self::classify_fallible`] classifies before, is never
-    /// such an opaque site.
+    /// `timeout(_, x)` or `timeout_at(_, x)`, also behind future wrappers, as [`chain_root`] finds
+    /// it, and runs `x` in place, as [`Self::classify_in_place_async`] describes, when it is an
+    /// async block, also behind a future wrapper, as [`passed_async_block`] finds it. It is an
+    /// opaque site otherwise, unless `inner` is an `Err(..)` value, which diverges at the inner `?`
+    /// and so leaves no `Result` to return. The result of a traced task, which
+    /// [`Self::classify_fallible`] classifies before, is never such an opaque site.
     fn classify_inner_try(&mut self, expr: &syn::Expr, inner_try: &syn::ExprTry, site: Site) {
-        let timed_out_call = match chain_root(&inner_try.expr) {
+        let root = chain_root(&inner_try.expr);
+        let timed_out_call = match &*root {
             syn::Expr::Call(call)
                 if call_path_last(call)
                     .is_some_and(|last| last == "timeout" || last == "timeout_at") =>
@@ -3164,7 +3168,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A future wrapper, as [`wrapped_future`] finds it, gives the callee of the future it wraps,
     ///   or of a callable parameter it wraps, so `Box::pin(load(key))` gives the callee of `load`.
     ///   It gives [`None`] for any other value, such as a variable bound to a call, which callers
-    ///   find through [`Self::bound_call`].
+    ///   find through [`Self::bound_call`], and for an async block of the body, as an async block
+    ///   without the wrapper does.
     /// * A call to a path gives the callee of [`Self::path_callee`].
     /// * A method call gives its method name. On a query builder that [`Self::builder_type`] names,
     ///   the name is qualified by the builder's type, such as `QueryAs::fetch_all`. The earlier
@@ -3191,6 +3196,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// no callee, or is a macro that [`Self::macro_callee`] doesn't name.
     fn callee_of(&self, expr: &syn::Expr) -> Option<Callee> {
         let peeled = peel_error_adaptors(expr);
+        if passed_async_block(peeled).is_some() {
+            return None;
+        }
         if let Some(wrapped) = wrapped_future(peeled) {
             return match &*wrapped {
                 syn::Expr::Path(expr_path) => self.callable_param_callee(&expr_path.path),
@@ -4999,17 +5007,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// # Returns
     ///
-    /// The call that the initializer `local_init` binds `name` to in `let name = init;`, where
+    /// The binding that the initializer `local_init` keeps for `name` in `let name = init;`, where
     /// `init` is a future wrapper, as [`future_wrapper_operand`] matches it, around `name` itself,
-    /// as in `let fut = std::pin::pin!(fut);`: the call that `name` is bound to, unless it is a
-    /// sink call, or the callable parameter `name`. It is read before the `let` replaces the
-    /// bindings of `name`, and is [`None`] if the `let` has an `else`, if `init` is no such wrapper
-    /// or if `name` is bound to neither.
-    fn rewrapped_call_binding(
+    /// as in `let fut = std::pin::pin!(fut);`: the task that `name` is a handle of, the call that
+    /// `name` is bound to, unless it is a sink call, or the callable parameter `name`. It is read
+    /// before the `let` replaces the bindings of `name`, and is [`None`] if the `let` has an
+    /// `else`, if `init` is no such wrapper or if `name` is bound to none of these.
+    fn rewrapped_binding(
         &self,
         name: &str,
         local_init: &syn::LocalInit,
-    ) -> Option<CallBinding> {
+    ) -> Option<RewrappedBinding> {
         if local_init.diverge.is_some() {
             return None;
         }
@@ -5022,13 +5030,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if !expr_path.path.is_ident(name) {
             return None;
         }
-        if let Some(call_binding) = self.call_bindings.get(name) {
-            return (!self.sink_bindings.contains(name)).then(|| call_binding.clone());
+        if let Some(spawned_task) = self.spawned_bindings.get(name) {
+            return Some(RewrappedBinding::SpawnedTask(spawned_task.clone()));
         }
-        Some(CallBinding {
+        if let Some(call_binding) = self.call_bindings.get(name) {
+            return (!self.sink_bindings.contains(name))
+                .then(|| RewrappedBinding::Call(call_binding.clone()));
+        }
+        Some(RewrappedBinding::Call(CallBinding {
             callee: self.callable_param_callee(&expr_path.path)?,
             adaptor: BoundAdaptor::None,
-        })
+        }))
     }
 
     /// # Returns
@@ -5041,10 +5053,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if !is_spawn_call(&unwrapped) {
             return None;
         }
-        let task_arg = spawn_task_arg(&unwrapped);
         Some(SpawnedTask {
-            is_traced: task_arg.is_some(),
-            task: task_arg.map_or(TaskSource::Unknown, |arg| self.task_source(arg)),
+            traced_task: spawn_task_arg(&unwrapped).map(|arg| self.task_source(arg)),
         })
     }
 
@@ -5157,8 +5167,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// constructor fn such as `T::new(..)` is bound as both an error and a call, since the scan
     /// can't tell whether it returns an error or a `Result`. A future wrapper, as
     /// [`future_wrapper_operand`] matches it, around the name itself, as in
-    /// `let fut = std::pin::pin!(fut);`, keeps the call that [`Self::rewrapped_call_binding`]
-    /// finds. Any other future wrapper binds the name as the future it wraps, as
+    /// `let fut = std::pin::pin!(fut);`, keeps the task or the call that
+    /// [`Self::rewrapped_binding`] finds. Any other future wrapper, also awaited, as in
+    /// `let r = Box::pin(load()).await;`, binds the name as the future it wraps, as
     /// [`Self::record_call_binding`] describes, unless it wraps a closure or an async block of the
     /// body, which binds no call. `Box::new(..)` around anything else is a conversion too, so it
     /// binds as what it boxes. A type annotation, as in `let r: Result<..> = load();`, changes the
@@ -5175,7 +5186,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let name = pat_ident.ident.to_string();
             let is_typed = matches!(local.pat, syn::Pat::Type(_));
             let fn_path_binding = self.fn_path_binding(&local_init.expr);
-            let rewrapped_binding = self.rewrapped_call_binding(&name, local_init);
+            let rewrapped_binding = self.rewrapped_binding(&name, local_init);
             let earlier_bindings = self.take_bindings(&name);
             let continues_in_place =
                 earlier_bindings.is_in_place && passes_binding_on(local, &name);
@@ -5183,19 +5194,22 @@ impl<'ast> BodyScanner<'_, 'ast> {
             self.value_origins
                 .insert(name.clone(), bound_from(&name, &local_init.expr));
             let init = peel_parens(&local_init.expr);
+            let awaited_init = peel_await_and_parens(init);
             if is_in_place || continues_in_place {
                 self.in_place_bindings.insert(name);
+            } else if let Some(RewrappedBinding::SpawnedTask(spawned_task)) = rewrapped_binding {
+                self.spawned_bindings.insert(name, spawned_task);
             } else if let Some(spawned_task) = self.spawned_task(init) {
                 self.spawned_bindings.insert(name, spawned_task);
             } else if let syn::Expr::Closure(closure) = init {
                 self.record_closure_binding(name, closure);
-            } else if let Some(call_binding) = rewrapped_binding {
+            } else if let Some(RewrappedBinding::Call(call_binding)) = rewrapped_binding {
                 self.call_bindings.insert(name, call_binding);
             } else if local_init.diverge.is_none()
-                && future_wrapper_operand(init).is_some()
-                && (!is_conversion(init) || wrapped_future(init).is_none())
+                && future_wrapper_operand(awaited_init).is_some()
+                && (!is_conversion(awaited_init) || wrapped_future(awaited_init).is_none())
             {
-                if wrapped_future(init).is_some() {
+                if wrapped_future(awaited_init).is_some() {
                     self.record_call_binding(name, init, is_typed);
                 }
             } else if let Some(fn_path_binding) = fn_path_binding {
@@ -5921,14 +5935,19 @@ fn has_context_adaptor(mut expr: &syn::Expr) -> bool {
 
 /// # Returns
 ///
-/// The expression at the root of a method chain: `expr` without `.await`, parentheses and method
-/// calls, so `timeout(d, f).await.map_err(g)` gives `timeout(d, f)`.
-fn chain_root(mut expr: &syn::Expr) -> &syn::Expr {
-    loop {
-        expr = match peel_await_and_parens(expr) {
-            syn::Expr::MethodCall(method_call) => &method_call.receiver,
-            peeled => return peeled,
-        };
+/// The expression at the root of a method chain: `expr` without `.await`, parentheses, method calls
+/// and the future wrappers that [`future_wrapper_operand`] matches, in any order, so
+/// `Box::pin(timeout(d, f)).await.map_err(g)` gives `timeout(d, f)`. The root is owned if a wrapper
+/// is a macro.
+fn chain_root(mut expr: &syn::Expr) -> Cow<'_, syn::Expr> {
+    while let syn::Expr::MethodCall(method_call) = peel_await_and_parens(expr) {
+        expr = &method_call.receiver;
+    }
+    let root = peel_await_and_parens(expr);
+    match future_wrapper_operand(root) {
+        Some(Cow::Borrowed(operand)) => chain_root(operand),
+        Some(Cow::Owned(operand)) => Cow::Owned(chain_root(&operand).into_owned()),
+        None => Cow::Borrowed(root),
     }
 }
 
@@ -6052,15 +6071,12 @@ fn let_bound_names(expr: &syn::Expr) -> Vec<String> {
 /// # Returns
 ///
 /// The expression whose value a closure returns: its body's tail, or the tail of an `async` block
-/// that its body is.
+/// that its body is, also behind the future wrappers that [`passed_async_block`] peels.
 fn closure_result(closure: &syn::ExprClosure) -> &syn::Expr {
     let value = peel_block_tail(&closure.body);
-    match value {
-        syn::Expr::Async(expr_async) => {
-            blocks::tail(&expr_async.block).map_or(value, peel_block_tail)
-        }
-        _ => value,
-    }
+    passed_async_block(value)
+        .and_then(|expr_async| blocks::tail(&expr_async.block))
+        .map_or(value, peel_block_tail)
 }
 
 /// # Returns
@@ -6363,10 +6379,10 @@ fn in_place_closure(call: &syn::ExprCall) -> Option<&syn::ExprClosure> {
 
 /// # Returns
 ///
-/// Whether `closure` is async or its body is an async block, so that calling it doesn't run its
-/// body.
+/// Whether `closure` is async or its body is an async block, also behind the future wrappers that
+/// [`passed_async_block`] peels, so that calling it doesn't run its body.
 fn is_async_closure(closure: &syn::ExprClosure) -> bool {
-    closure.asyncness.is_some() || matches!(peel_block_tail(&closure.body), syn::Expr::Async(_))
+    closure.asyncness.is_some() || passed_async_block(&closure.body).is_some()
 }
 
 /// # Returns
@@ -11524,25 +11540,22 @@ mod tests {
     #[test]
     fn awaited_futures_are_the_calls_they_wrap() {
         for (body, expected) in [
-            ("Box::pin(create(s)).await?;\nOk(())", "forward create"),
             ("Box::pin(create(s)).await", "forward create"),
             (
                 "let f = Box::pin(create(s));\nf.await?;\nOk(())",
                 "forward create",
             ),
             ("let f = Box::pin(create(s));\nf.await", "forward create"),
-            ("create(s).boxed().await?;\nOk(())", "forward create"),
+            (
+                "let r = Box::pin(create(s)).await;\nr?;\nOk(())",
+                "forward create",
+            ),
             (
                 "let f = create(s).boxed();\nf.await?;\nOk(())",
                 "forward create",
             ),
-            ("create(s).boxed_local().await?;\nOk(())", "forward create"),
             (
                 "let f = create(s).boxed_local();\nf.await?;\nOk(())",
-                "forward create",
-            ),
-            (
-                "std::pin::pin!(create(s)).await?;\nOk(())",
                 "forward create",
             ),
             (
@@ -11550,24 +11563,15 @@ mod tests {
                 "forward create",
             ),
             (
-                "core::pin::pin!(create(s)).await?;\nOk(())",
-                "forward create",
-            ),
-            (
                 "let f = core::pin::pin!(create(s));\nf.await?;\nOk(())",
                 "forward create",
             ),
-            ("pin!(create(s)).await?;\nOk(())", "forward create"),
             (
                 "let f = pin!(create(s));\nf.await?;\nOk(())",
                 "forward create",
             ),
             (
                 "let f = Box::new(create(s));\nf.await?;\nOk(())",
-                "forward create",
-            ),
-            (
-                "create(s).instrument(span).await?;\nOk(())",
                 "forward create",
             ),
             (
@@ -11614,6 +11618,8 @@ mod tests {
             "Box::pin(create(s)).map_err(Error::Wrap).await?;\nOk(())",
             "let f = Box::pin(create(s).map_err(Error::Wrap));\nf.await?;\nOk(())",
             "let f = Box::pin(create(s));\nf.await.map_err(Error::Wrap)?;\nOk(())",
+            "let r = Box::pin(create(s).map_err(Error::Wrap)).await;\nr?;\nOk(())",
+            "let r = Box::pin(create(s).map_err(Error::Wrap)).await;\nr",
         ] {
             let source_text = subject(body);
             assert_eq!(
@@ -11813,6 +11819,12 @@ mod tests {
             assert_eq!(obligations_of(&source_text), ["forward fut"], "`{body}`");
             assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
         }
+        let sink = subject("let f = body.collect();\nlet f = Box::pin(f);\nf.await?;\nOk(())");
+        assert_eq!(obligations_of(&sink), Vec::<String>::new());
+        assert_eq!(
+            descriptions_of(&sink),
+            ["`f.await?` forwards `f`, bound from `Box::pin(..)`"]
+        );
     }
 
     #[test]
@@ -11822,6 +11834,10 @@ mod tests {
             "std::pin::pin!(tokio::spawn(run())).await??;\nOk(())",
             "let handle = Box::pin(tokio::spawn(run()));\nhandle.await??;\nOk(())",
             "let handle = tokio::spawn(run());\nBox::pin(handle).await??;\nOk(())",
+            "let handle = tokio::spawn(run());\nlet handle = \
+             Box::pin(handle);\nhandle.await??;\nOk(())",
+            "let handle = tokio::spawn(run());\nlet handle = \
+             std::pin::pin!(handle);\nhandle.await??;\nOk(())",
         ] {
             let source_text = subject(body);
             let mut obligations = obligations_of(&source_text);
@@ -11902,6 +11918,26 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_timeouts_forward_the_timed_out_call() {
+        for body in [
+            "Box::pin(tokio::time::timeout(D, load())).await??;\nOk(())",
+            "std::pin::pin!(tokio::time::timeout(D, load())).await??;\nOk(())",
+            "tokio::time::timeout(D, load()).boxed().await??;\nOk(())",
+            "Box::pin(tokio::time::timeout(D, load()).boxed()).await??;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            let mut obligations = obligations_of(&source_text);
+            obligations.sort();
+            assert_eq!(
+                obligations,
+                ["forward load", "forward tokio::time::timeout"],
+                "`{body}`"
+            );
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
     fn every_future_wrapper_is_peeled_in_awaits_passed_scopes_and_tasks() {
         for wrap in [
             "Box::pin({})",
@@ -11919,6 +11955,7 @@ mod tests {
             let wrapped = |future: &str| wrap.replace("{}", future);
             let awaited = subject(&format!("{}.await?;\nOk(())", wrapped("load()")));
             assert_eq!(obligations_of(&awaited), ["forward load"], "`{wrap}`");
+            assert_eq!(sites_of(&awaited), Vec::<String>::new(), "`{wrap}`");
             let passed = subject(&format!(
                 "retry({}).await",
                 wrapped("async { ping().await }")
@@ -12021,20 +12058,59 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_async_blocks_under_closures_and_adaptors_keep_forwarding_the_wrapper() {
-        for body in [
-            "let c = || Box::pin(async { load().await });\nc().await?;\nOk(())",
-            "Box::pin(async { load().await }).await.context(\"x\")?;\nOk(())",
+    fn wrapped_async_blocks_under_closures_and_adaptors_are_the_blocks_they_wrap() {
+        let async_block = "async { load().await }";
+        let adapted =
+            |future: &str| subject(&format!("{future}.await.map_err(Error::Wrap)?;\nOk(())"));
+        let in_context = |future: &str| {
+            format!(
+                "fn subject() -> anyhow::Result<()> \
+                 {{\n{future}.await.context(\"x\")?;\nOk(())\n}}"
+            )
+        };
+        let closure_value =
+            |future: &str| subject(&format!("let c = || {future};\nc().await?;\nOk(())"));
+        assert_eq!(
+            obligations_of(&adapted(async_block)),
+            ["direct Error::Wrap"]
+        );
+        assert_eq!(
+            obligations_of(&closure_value(async_block)),
+            ["forward load"]
+        );
+        for wrap in [
+            "Box::pin({})",
+            "Box::new({})",
+            "{}.boxed()",
+            "{}.boxed_local()",
+            "{}.instrument(span)",
+            "{}.in_current_span()",
+            "{}.with_subscriber(s)",
+            "{}.with_current_subscriber()",
+            "std::pin::pin!({})",
+            "core::pin::pin!({})",
+            "pin!({})",
         ] {
-            let source_text = subject(body);
-            let obligations = obligations_of(&source_text);
-            assert!(
-                obligations
-                    .iter()
-                    .any(|obligation| obligation.starts_with("forward Box::pin")),
-                "`{body}`: {obligations:?}"
-            );
-            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+            let wrapped = wrap.replace("{}", async_block);
+            let mut source_texts = vec![
+                (adapted(&wrapped), adapted(async_block)),
+                (in_context(&wrapped), in_context(async_block)),
+            ];
+            if !wrap.contains("pin!") {
+                source_texts.push((closure_value(&wrapped), closure_value(async_block)));
+            }
+            for (source_text, unwrapped) in source_texts {
+                assert_eq!(
+                    obligations_of(&source_text),
+                    obligations_of(&unwrapped),
+                    "`{source_text}`"
+                );
+                assert_eq!(
+                    sites_of(&source_text).len(),
+                    sites_of(&unwrapped).len(),
+                    "`{source_text}`"
+                );
+            }
         }
     }
 }

@@ -258,7 +258,14 @@ its name or code.
 >   as in `let f = Box::pin(async { .. }); f.await?`.
 > * An async block awaited behind a wrapper, as in `Box::pin(async { .. }).await?`, runs in place:
 >   its calls and errors need bullets, its opaque sites are at the fn's own depth, and a bullet for
->   the wrapper is stale.
+>   the wrapper is stale. Under an error adaptor, as in
+>   `Box::pin(async { .. }).await.map_err(Error::Io)?`, or as the value of a closure, as in
+>   `let c = || Box::pin(async { .. }); c().await?`, it is classified as the block without the
+>   wrapper, so a bullet for the wrapper is stale there too.
+> * A wrapper around `timeout(..)`, as in `Box::pin(timeout(d, load())).await??`, forwards the
+>   timed-out call at the inner `?`, which was a `DOC005` opaque site, so it requires
+>   ``[`load`]'s errors.`` and an `allow(errors-doc-opaque)` that confirmed it is now reported as
+>   unused.
 > * An async block passed to a call behind `Box::new(..)` or a tracing wrapper, as in
 >   `retry(Box::new(async { .. }))` or `retry(async { .. }.instrument(span))`, is now unwrapped too,
 >   so its calls and errors need bullets.

@@ -200,7 +200,8 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
 * An awaited callable parameter: `fut.await?` with `fut: impl Future<Output = Result<..>>`.
 * A [future wrapper](errors-doc.md#future-wrappers) around a call, a variable bound to one or a
   callable parameter: `Box::pin(load()).await?`, `let f = std::pin::pin!(load()); f.await?`,
-  `let f = load(); Box::pin(f).await?`, `Box::pin(fut).await?`.
+  `let f = load(); Box::pin(f).await?`, `Box::pin(fut).await?`, and the inner `?` of a wrapped
+  `timeout(..)`: `Box::pin(timeout(d, load())).await??`.
 
 The message names the site and, where the rule can trace it, where its value comes from:
 

@@ -1430,14 +1430,16 @@ the statement:
   `let handle = Handle::new(..);`, is also a call binding, since the scan can't tell an error built
   in place from a `Result`, so a tail `handle` forwards `Handle::new`.
 * A future wrapper (`future_wrapper_operand`) around the name's own binding, as in
-  `let fut = std::pin::pin!(fut);`, unless the `let` has an `else`, keeps the call that the name is
-  bound to, or the callable parameter of that name (`rewrapped_call_binding`). Both are read before
-  `take_bindings` drops the name's earlier bindings and `value_origins` shadows the parameter.
-* Any other future wrapper, unless the `let` has an `else` or the wrapper is a conversion
-  (`Box::new(..)`) of anything but a closure or an async block of the body, is bound as the future
-  it wraps, and the branch comes before the error constructors: `Box::pin(..)` has an
-  UpperCamelCase qualifier, so `is_error_constructor` would take
-  `let f = Box::pin(PreparedChild::create(s));` as building an error. A wrapper around a call, a
+  `let fut = std::pin::pin!(fut);`, unless the `let` has an `else`, keeps the task that the name is
+  a handle of, traced or not, the call that the name is bound to, or the callable parameter of that
+  name (`rewrapped_binding`). They are read before `take_bindings` drops the name's earlier
+  bindings and `value_origins` shadows the parameter.
+* Any other future wrapper, also under an `.await`, unless the `let` has an `else` or the wrapper
+  is a conversion (`Box::new(..)`) of anything but a closure or an async block of the body, is
+  bound as the future it wraps, and the branch comes before the error constructors: `Box::pin(..)`
+  has an UpperCamelCase qualifier, so `is_error_constructor` would take
+  `let f = Box::pin(PreparedChild::create(s));` and `let r = Box::pin(check()).await;` as building
+  an error, and bind the call without its adaptor. A wrapper around a call, a
   call binding or a callable parameter records the call binding below, through `callee_of`, which
   sees through wrappers ([Callees](#callees)), or through the alias case, which peels them
   (`peel_future_wrappers`), so `let g = Box::pin(f);` keeps `f`'s binding. A wrapper around a
@@ -1701,9 +1703,9 @@ parentheses, then takes the first case that applies. An opaque site below is rec
       8.
 13. An inner `?`, the outer `?` of `y??`, or a `y?` at a `Tail` site, such as a tail or `return`
     value `handle.await.map_err(Error::Join)?`, whose value is the `Result` inside `y`: when the
-    call at the root of `y`'s chain ends in `timeout` or `timeout_at`, `Forward` of its future's
-    callee, or an async block future, also behind future wrappers (`passed_async_block`), run in
-    place as in case 1. A traced task is classified in case
+    call at the root of `y`'s chain, also behind future wrappers (`chain_root`), ends in `timeout`
+    or `timeout_at`, `Forward` of its future's callee, or an async block future, also behind future
+    wrappers (`passed_async_block`), run in place as in case 1. A traced task is classified in case
     2. Otherwise (an untraced `JoinHandle`, a channel reply, a call that returns a nested `Result`),
        an opaque site, at the `?` of `y??` or at the start of a returned `y?`. Its origin names the
        task when `y`, under error adaptors, is an awaited task. A `y` that is an `Err(..)` call,
@@ -1963,8 +1965,16 @@ The same peeling is used wherever the scan meets a future:
   tasks](#spawned-tasks)).
 * `traced_join` and `is_awaited_spawn` peel them around an awaited task handle, and `bind_local`
   around a spawn call that it binds, so a wrapped handle is traced as the handle it wraps.
-* `rewrapped_call_binding` keeps the binding of a name that a `let` wraps under the same name, as
-  in `let fut = std::pin::pin!(fut);`.
+* `chain_root` peels them around a `timeout(..)` at the root of an inner `?`'s chain, so
+  `Box::pin(timeout(d, load())).await??` forwards `load` at the inner `?`.
+* `is_async_closure` and `closure_result` peel them around a closure's async block, so
+  `|| Box::pin(async { .. })` is an async closure, which doesn't run in place, and its value is the
+  block's tail, as for `|| async { .. }`.
+* `callee_of` gives no callee for a wrapper around an async block of the body, as for the block
+  itself, so an adaptor on an awaited wrapped block, as in
+  `Box::pin(async { .. }).await.map_err(Error::Wrap)?`, is classified as on the block.
+* `rewrapped_binding` keeps the binding of a name that a `let` wraps under the same name, as in
+  `let fut = std::pin::pin!(fut);`.
 
 #### Conversions
 
@@ -2972,13 +2982,12 @@ Errors the scan can't attribute:
   names the receiver's callee (`(|| ..)().context(..)?`), or in a `match` whose `Err(e)` arm wraps
   the error. Bindings store no syntax, so the first can't be deferred. Re-visiting the second would
   record a plain `Forward` where the adaptor makes the error an `Either`.
-* The async exclusion of in-place closures is syntactic. A closure whose value is a future without
-  a literal `async` block, such as `(|| Box::pin(async { .. }))().await?` or
-  `(|| async { .. }.boxed())().await?`, runs in place, and its value is classified as the future
-  itself: `Box::pin(async { load().await })` forwards `load` (or `Box::pin`), and
-  `async { .. }.boxed()` forwards `boxed`. `wrapped_future` keeps this on purpose ([Future
-  wrappers](#future-wrappers)), and so does an adaptor on an awaited wrapped async block,
-  `Box::pin(async { .. }).await.context(..)?`, whose `adapted_callees` take the wrapper's callee.
+* The async exclusion of in-place closures is syntactic: a closure is async when it is `async` or
+  its body is an async block, also behind future wrappers (`is_async_closure`). A closure whose
+  value is any other future, such as `(|| load())().await?`, runs in place, and its value is
+  classified as the future itself. The async block of `|| pin!(async { .. })` is `Owned`, so the
+  closure runs in place and its value is an opaque site; `pin!` pins its future in place, so a
+  closure can't return it anyway.
 * The future wrapper case of `classify_fallible` classifies the wrapped future without the
   `.await` around the wrapper. The cases that check for an `.await` peel the wrappers themselves
   (`traced_join`, `is_awaited_spawn`), and an awaited wrapped `.collect()` is classified as awaited,

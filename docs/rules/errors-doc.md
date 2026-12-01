@@ -1584,8 +1584,9 @@ are attributed by fixed rules:
   joined in the same fn, also through a reference, as in `(&mut handle).await`, and the `.await` or
   `.join()` is in a return position, also under error adaptors, as in
   `handle.await.map_err(Error::Join)??`. An awaited handle may also be behind a [future
-  wrapper](#future-wrappers), as in `Box::pin(tokio::spawn(..)).await??` or
-  `let handle = Box::pin(tokio::spawn(..)); handle.await??`.
+  wrapper](#future-wrappers), as in `Box::pin(tokio::spawn(..)).await??`,
+  `let handle = Box::pin(tokio::spawn(..)); handle.await??` or, under the handle's own name,
+  `let handle = Box::pin(handle);`.
 
 ```rust
 /// Uploads the job in a task.
@@ -1638,7 +1639,12 @@ future:
 * awaited, as in `Box::pin(call()).await?` or a tail `call().boxed().await`;
 * under an error adaptor, before or after the `.await`, as in `Box::pin(call()).await.context(..)?`;
 * bound with `let` and awaited later, as in `let f = Box::pin(call()); f.await?`, also when the
-  wrapper takes the name's own binding, as in `let f = call(); let f = std::pin::pin!(f);`;
+  wrapper takes the name's own binding, as in `let f = call(); let f = std::pin::pin!(f);`, or
+  when the awaited value is bound, as in `let r = Box::pin(call()).await; r?`;
+* around `timeout(..)`, as in `Box::pin(timeout(d, call())).await??`, whose inner `?` forwards
+  `call` as without the wrapper;
+* around an async block that a closure returns, as in `let c = || Box::pin(async { .. });`, so
+  `c().await?` is classified as for `|| async { .. }`;
 * in a `match` or an `if let` on the awaited value that passes the error on, as in
   `match Box::pin(call()).await { Err(e) => Err(e), .. }`;
 * among the futures of `try_join!(..)`, `timeout(..)` and `block_on(..)`;
@@ -2467,7 +2473,7 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
     `if let Some(error) = run.error.take()`.
 * A `break Err(..)` value of a loop is neither checked nor an opaque site.
 * An adaptor applied to an awaited async block, as in `async { load().await }.await.map_err(..)`,
-  is read as building its mapped errors directly, so the fn is told to add
+  also behind a [future wrapper](#future-wrappers), is read as building its mapped errors directly, so the fn is told to add
   ``* [`Error::Io`] if ..`` under `Returned directly` instead of
   ``* [`load`]'s errors, as [`Error::Io`].``. Map the call inside the block instead. In the same
   way, `.collect::<Result<..>>().map_err(..)` maps the errors of `collect`, not of the calls whose
@@ -2481,10 +2487,7 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   block runs in place.
 * A [future wrapper](#future-wrappers) around an async block bound with `let`, as in
   `let f = Box::pin(async { .. }); f.await?`, is an opaque site, as an async block bound with `let`
-  is. Await the block in place instead. The value of a closure that returns a wrapped async block,
-  as in `let c = || Box::pin(async { .. }); c().await?`, and an error adaptor on an awaited wrapped
-  async block, as in `Box::pin(async { .. }).await.context(..)?`, still forward the wrapper beside
-  the block's calls, so they need a bullet for `Box::pin`.
+  is. Await the block in place instead.
 * Future wrappers are matched by name, so a fn's own `boxed()`, `instrument(..)` or `pin!` is taken
   as a wrapper, and `x.boxed()?` classifies `x`.
 * An awaited spawn call with several arguments is an untraced task, also when one of them is a
