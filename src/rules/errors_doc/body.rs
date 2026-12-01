@@ -11221,13 +11221,15 @@ mod tests {
                 "let e = Error::A;\nlet pass = |e| e;\nErr(pass(x))",
                 "helper-error pass ?",
             ),
-            (
-                "let wrap = |e| {\nlet e = Error::B;\ne\n};\nErr(wrap(x))",
-                "direct Error::B",
-            ),
         ] {
             assert_eq!(obligations_of(&subject(body)), [expected], "`{body}`");
         }
+    }
+
+    #[test]
+    fn lets_in_error_factory_bodies_hide_their_parameters() {
+        let body = "let wrap = |e| {\nlet e = Error::B;\ne\n};\nErr(wrap(x))";
+        assert_eq!(obligations_of(&subject(body)), ["direct Error::B"]);
     }
 
     #[test]
