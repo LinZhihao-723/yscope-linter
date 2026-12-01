@@ -239,10 +239,18 @@ its name or code.
 > * An awaited, `let`-bound, matched or spawned wrapped call forwards the call, mapped as its
 >   adaptor maps it, so `let f = Box::pin(PreparedChild::create(s)); f.await?` requires
 >   ``[`PreparedChild::create`]'s errors.``, and `Box::pin(load()).await.map_err(Error::Io)?`
->   requires ``[`load`]'s errors, as [`Error::Io`].``. A bullet for the wrapper, such as
->   ``[`Box::pin`]'s errors.``, ``[`boxed`]'s errors.``, ``[`std::pin::pin!`]'s errors.`` or
->   ``[`instrument`]'s errors.``, is stale, and a finding for a tail wrapped call moves to the
+>   requires ``[`load`]'s errors, as [`Error::Io`].``. So does a wrapper that takes its name's own
+>   binding, as in `let f = load(); let f = std::pin::pin!(f); f.await?`. A bullet for the wrapper,
+>   such as ``[`Box::pin`]'s errors.``, ``[`boxed`]'s errors.``, ``[`std::pin::pin!`]'s errors.``
+>   or ``[`instrument`]'s errors.``, is stale, and a finding for a tail wrapped call moves to the
 >   call's name.
+> * A task handle awaited behind a wrapper, as in `Box::pin(tokio::spawn(run())).await??`, is a
+>   traced task, so it requires the join error and the bullets of what the task runs, and a bullet
+>   for the wrapper is stale.
+> * A `match` or an `if let` on a binding of a call under an error adaptor, also without a wrapper,
+>   as in `let f = load(); match f.map_err(Error::Io) { .. }`, forwards the call, mapped by the
+>   adaptor, so it requires ``[`load`]'s errors, as [`Error::Io`].``, and an
+>   `allow(errors-doc-opaque)` that confirmed it is now reported as unused.
 > * `Box::pin(..)`, `.boxed()` and the other wrappers around a value that isn't a call, a binding of
 >   one or a callable parameter, such as `Box::pin(self.fut).await?` or
 >   `let f = Box::pin(fut); f.await?` on a parameter that isn't callable, are now `DOC005` opaque
@@ -255,8 +263,8 @@ its name or code.
 >   `retry(Box::new(async { .. }))` or `retry(async { .. }.instrument(span))`, is now unwrapped too,
 >   so its calls and errors need bullets.
 > * A task that runs a closure or an async block inside `pin!(..)`, as in
->   `tokio::spawn(pin!(async { .. })).await??`, is an opaque site, where it forwarded
->   `std::pin::pin!`.
+>   `tokio::spawn(std::pin::pin!(async { .. })).await??`, is an opaque site, where it forwarded the
+>   macro, such as `std::pin::pin!`.
 > * A boxed call of the fn itself, such as `Box::pin(self.walk(child)).await?` in `walk`, is
 >   recursion, so a bullet for `Box::pin` or for the fn is stale.
 >

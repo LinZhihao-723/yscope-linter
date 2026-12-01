@@ -839,7 +839,9 @@ mapping, and each bullet there must name a function whose errors the body forwar
   instead, as [Closures called by name](#closures-called-by-name) describes.
 * A `match` arm or an `if let` that passes the error on, as the `match` on `self.start(..)` below
   does, also when the `match` or the `if let` is on a binding of a call, such as `match &result`
-  after `let result = call();`. So do `Err(e @ Error::A(..))`, a guarded arm `Err(e) if c => ..`,
+  after `let result = call();`, also under an error adaptor, such as
+  `match result.map_err(Error::Io) { .. }`, which maps the call's error as [The `as`
+  clause](#the-as-clause) describes. So do `Err(e @ Error::A(..))`, a guarded arm `Err(e) if c => ..`,
   `Err(e.clone())` and `Err(e)?`. `Err(e.into())`, `Err(X::from(e))`, `Err(E::V(e))`,
   `Err(e.context(..))`, `Err(e).with_context(..)` and `Err(e).map_err(f)` map the call's error as
   [The `as` clause](#the-as-clause) describes. Any other method of the error, such as
@@ -1581,7 +1583,9 @@ are attributed by fixed rules:
   or joined expression itself, as in `tokio::spawn(..).await`, or is bound with `let` and awaited or
   joined in the same fn, also through a reference, as in `(&mut handle).await`, and the `.await` or
   `.join()` is in a return position, also under error adaptors, as in
-  `handle.await.map_err(Error::Join)??`.
+  `handle.await.map_err(Error::Join)??`. An awaited handle may also be behind a [future
+  wrapper](#future-wrappers), as in `Box::pin(tokio::spawn(..)).await??` or
+  `let handle = Box::pin(tokio::spawn(..)); handle.await??`.
 
 ```rust
 /// Uploads the job in a task.
@@ -1633,13 +1637,15 @@ future:
 
 * awaited, as in `Box::pin(call()).await?` or a tail `call().boxed().await`;
 * under an error adaptor, before or after the `.await`, as in `Box::pin(call()).await.context(..)?`;
-* bound with `let` and awaited later, as in `let f = Box::pin(call()); f.await?`;
+* bound with `let` and awaited later, as in `let f = Box::pin(call()); f.await?`, also when the
+  wrapper takes the name's own binding, as in `let f = call(); let f = std::pin::pin!(f);`;
 * in a `match` or an `if let` on the awaited value that passes the error on, as in
   `match Box::pin(call()).await { Err(e) => Err(e), .. }`;
 * among the futures of `try_join!(..)`, `timeout(..)` and `block_on(..)`;
 * around an async block passed to a call, as [Closures passed to a
   call](#closures-passed-to-a-call) describes;
-* around what a spawned task runs, as [Spawned tasks](#spawned-tasks) describes.
+* around what a spawned task runs, and around an awaited task handle, as [Spawned
+  tasks](#spawned-tasks) describes, so `Box::pin(tokio::spawn(run())).await??` is a traced task.
 
 ```rust
 /// Prepares the children.
@@ -2431,7 +2437,11 @@ name, spawned tasks, future wrappers and pass-through helpers:
   call and error that leaves the block. For a wrapper around a value that isn't a call, a binding of
   one or a callable parameter, such as `Box::pin(self.fut).await?` or
   `let f = Box::pin(async { .. }); f.await?`, confirm the new opaque site, or await the async block
-  in place.
+  in place. For a task handle awaited behind a wrapper, as in
+  `Box::pin(tokio::spawn(run())).await??`, document the task as a traced one, as above.
+* For a `match` or an `if let` on a binding of a call under an error adaptor, such as
+  `match r.map_err(Error::Io) { .. }`, add a bullet for the call with the adaptor's `as` clause, and
+  remove the `allow(errors-doc-opaque)` on the statement, which is now reported as unused.
 * For a helper that isn't a pass-through helper any more, such as an `async` one or a `self.`
   method, replace the call's plain bullet and the heads of the helper's errors with one bullet for
   the call with those errors as its `as` targets. For an error-building helper that doesn't qualify,
