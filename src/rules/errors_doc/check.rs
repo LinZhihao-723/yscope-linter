@@ -8040,4 +8040,1206 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn an_unrelated_qualified_bullet_documents_neither_call_it_names() {
+        let source_text = concat!(
+            "use spider_core::JobState;\n",
+            "\n",
+            "use crate::storage;\n",
+            "\n",
+            "/// Converts a raw state.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`other::JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+            "fn convert(raw: i32) -> Result<JobState, ClientError> {\n",
+            "    let proto_state = storage::JobState::try_from(raw)\n",
+            "        .map_err(|error| ClientError::Transport(error.to_string()))?;\n",
+            "    JobState::try_from(proto_state).map_err(|error| \
+             ClientError::Transport(error.to_string()))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:1: \"[`other::JobState::try_from`]'s errors\" names a function whose errors \
+                 `convert` never forwards; if it documents a call that `convert` spells \
+                 differently, write [`storage::JobState::try_from`] or [`JobState::try_from`]",
+                "14:68: `convert` maps errors from `storage::JobState::try_from` into \
+                 [`ClientError::Transport`], but `Forwarded from calls` has no bullet for it; add \
+                 \"* [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`].\"",
+                "15:15: `convert` maps errors from `JobState::try_from` into \
+                 [`ClientError::Transport`], but `Forwarded from calls` has no bullet for it; add \
+                 \"* [`JobState::try_from`]'s errors, as [`ClientError::Transport`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_call_is_documented_through_the_files_imports() {
+        let source_text = concat!(
+            "use spider_core::JobState;\n",
+            "\n",
+            "use crate::storage;\n",
+            "\n",
+            "/// Converts a raw state.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+            "/// * [`JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+            "fn convert(raw: i32) -> Result<JobState, ClientError> {\n",
+            "    let proto_state = storage::JobState::try_from(raw)\n",
+            "        .map_err(|error| ClientError::Transport(error.to_string()))?;\n",
+            "    JobState::try_from(proto_state).map_err(|error| \
+             ClientError::Transport(error.to_string()))\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`JobState::try_from`]'s errors, as [`ClientError::Transport`].",
+                "/// * [`spider_core::JobState::try_from`]'s errors, as \
+                 [`ClientError::Transport`]."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`].",
+                "/// * [`crate::storage::JobState::try_from`]'s errors, as \
+                 [`ClientError::Transport`]."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn an_imported_name_documents_only_the_call_it_resolves_to() {
+        let source_text = concat!(
+            "use spider_core::JobState;\n",
+            "\n",
+            "use crate::storage;\n",
+            "\n",
+            "/// Converts a raw state.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+            "fn convert(raw: i32) -> Result<JobState, ClientError> {\n",
+            "    let proto_state = storage::JobState::try_from(raw)\n",
+            "        .map_err(|error| ClientError::Transport(error.to_string()))?;\n",
+            "    JobState::try_from(proto_state).map_err(|error| \
+             ClientError::Transport(error.to_string()))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "14:68: `convert` maps errors from `storage::JobState::try_from` into \
+                 [`ClientError::Transport`], but `Forwarded from calls` has no bullet for it; add \
+                 \"* [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_different_path_to_a_reexported_item_is_stale_with_the_files_spelling() {
+        let source_text = concat!(
+            "use spider_core::JobState;\n",
+            "\n",
+            "use crate::storage;\n",
+            "\n",
+            "/// Converts a raw state.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+            "/// * [`spider_core::types::JobState::try_from`]'s errors, as \
+             [`ClientError::Transport`].\n",
+            "fn convert(raw: i32) -> Result<JobState, ClientError> {\n",
+            "    let proto_state = storage::JobState::try_from(raw)\n",
+            "        .map_err(|error| ClientError::Transport(error.to_string()))?;\n",
+            "    JobState::try_from(proto_state).map_err(|error| \
+             ClientError::Transport(error.to_string()))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:1: \"[`spider_core::types::JobState::try_from`]'s errors\" names a function \
+                 whose errors `convert` never forwards; if it documents a call that `convert` \
+                 spells differently, write [`JobState::try_from`]",
+                "16:15: `convert` maps errors from `JobState::try_from` into \
+                 [`ClientError::Transport`], but `Forwarded from calls` has no bullet for it; add \
+                 \"* [`JobState::try_from`]'s errors, as [`ClientError::Transport`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_one_segment_bullet_never_documents_an_own_call() {
+        let source_text = concat!(
+            "impl Store {\n",
+            "    /// Reloads an entry.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`load`]'s errors.\n",
+            "    fn reload(&self, id: u64) -> Result<(), Error> {\n",
+            "        Self::load(id)\n",
+            "    }\n",
+            "\n",
+            "    /// Refreshes an entry.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`load`]'s errors.\n",
+            "    fn refresh(&self, id: u64) -> Result<(), Error> {\n",
+            "        self.load(id)\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:5: \"[`load`]'s errors\" names a function whose errors `reload` never \
+                 forwards; if it documents a call that `reload` spells differently, write \
+                 [`Self::load`]",
+                "10:15: `reload` forwards errors from `Self::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Self::load`]'s errors.\"",
+                "19:5: \"[`load`]'s errors\" names a function whose errors `refresh` never \
+                 forwards; if it documents a call that `refresh` spells differently, write \
+                 [`Self::load`]",
+                "21:14: `refresh` forwards errors from `Self::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Self::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn own_calls_take_self_the_types_path_or_the_implemented_traits_path() {
+        let source_text = concat!(
+            "use crate::store::Loader;\n",
+            "use crate::store::Store;\n",
+            "\n",
+            "impl Store {\n",
+            "    /// Reloads an entry.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Self::load`]'s errors.\n",
+            "    fn reload(&self, id: u64) -> Result<(), Error> {\n",
+            "        Self::load(id)\n",
+            "    }\n",
+            "\n",
+            "    /// Refreshes an entry.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Store::load`]'s errors.\n",
+            "    fn refresh(&self, id: u64) -> Result<(), Error> {\n",
+            "        self.load(id)\n",
+            "    }\n",
+            "\n",
+            "    /// Resets an entry.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`crate::store::Store::load`]'s errors.\n",
+            "    fn reset(&self, id: u64) -> Result<(), Error> {\n",
+            "        Store::load(id)\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "impl Loader for Store {\n",
+            "    /// Runs the loader.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Loader::prepare`]'s errors.\n",
+            "    /// * [`Self::finish`]'s errors.\n",
+            "    fn run(&self) -> Result<(), Error> {\n",
+            "        self.prepare()?;\n",
+            "        Loader::finish(self)\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn own_method_calls_of_a_method_the_file_defines_need_self_the_type_or_the_trait() {
+        let source_text = concat!(
+            "impl Store {\n",
+            "    fn load(&self, id: u64) -> Result<(), Error> {\n",
+            "        Ok(())\n",
+            "    }\n",
+            "\n",
+            "    /// Reloads.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Cache::load`]'s errors.\n",
+            "    fn reload(&self, id: u64) -> Result<(), Error> {\n",
+            "        self.load(id)?;\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:5: \"[`Cache::load`]'s errors\" names a function whose errors `reload` never \
+                 forwards; if it documents a call that `reload` spells differently, write \
+                 [`Self::load`]",
+                "14:22: `reload` forwards errors from `Self::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Self::load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Cache::load`]'s errors.",
+                "/// * [`load`]'s errors."
+            )),
+            [
+                "12:5: \"[`load`]'s errors\" names a function whose errors `reload` never \
+                 forwards; if it documents a call that `reload` spells differently, write \
+                 [`Self::load`]",
+                "14:22: `reload` forwards errors from `Self::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Self::load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Cache::load`]'s errors.",
+                "/// * [`Self::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Cache::load`]'s errors.",
+                "/// * [`Store::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn self_method_calls_of_a_method_the_file_doesnt_define_take_any_qualified_bullet() {
+        let source_text = concat!(
+            "impl Client {\n",
+            "    /// Sends.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Inner::send`]'s errors.\n",
+            "    fn run(&self) -> Result<(), Error> {\n",
+            "        self.send()?;\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Inner::send`]'s errors.",
+                "/// * [`Self::send`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&format!("use crate::inner::Inner;\n\n{source_text}")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Inner::send`]'s errors.",
+                "/// * [`send`]'s errors."
+            )),
+            [
+                "8:5: \"[`send`]'s errors\" names a function whose errors `run` never forwards; \
+                 if it documents a call that `run` spells differently, write [`Self::send`]",
+                "10:20: `run` forwards errors from `Self::send`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`Self::send`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_one_segment_bullet_never_documents_a_qualified_path_call() {
+        let source_text = concat!(
+            "use crate::storage::Storage;\n",
+            "\n",
+            "/// Loads an entry.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn load_entry(id: u64) -> Result<Entry, Error> {\n",
+            "    Storage::load(id)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:1: \"[`load`]'s errors\" names a function whose errors `load_entry` never \
+                 forwards; if it documents a call that `load_entry` spells differently, write \
+                 [`Storage::load`]",
+                "11:14: `load_entry` forwards errors from `Storage::load`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replacen("use crate::storage::Storage;\n\n", "", 1)),
+            [
+                "7:1: \"[`load`]'s errors\" names a function whose errors `load_entry` never \
+                 forwards; if it documents a call that `load_entry` spells differently, write \
+                 [`Storage::load`]",
+                "9:14: `load_entry` forwards errors from `Storage::load`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_same_file_free_fn_is_documented_by_its_name_or_its_rooted_path() {
+        let source_text = concat!(
+            "fn load(id: u64) -> Result<(), Error> {\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Cache::load`]'s errors.\n",
+            "fn run(id: u64) -> Result<(), Error> {\n",
+            "    load(id)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:1: \"[`Cache::load`]'s errors\" names a function whose errors `run` never \
+                 forwards; if it documents a call that `run` spells differently, write [`load`]",
+                "13:13: `run` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Cache::load`]'s errors.",
+                "/// * [`load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Cache::load`]'s errors.",
+                "/// * [`self::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Cache::load`]'s errors.",
+                "/// * [`crate::store::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn method_calls_on_other_receivers_need_a_qualified_bullet_with_any_qualifier() {
+        let source_text = concat!(
+            "impl Server {\n",
+            "    /// Fetches an entry.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Store::load`]'s errors.\n",
+            "    fn fetch(&self, id: u64) -> Result<Entry, Error> {\n",
+            "        self.store.load(id)\n",
+            "    }\n",
+            "\n",
+            "    /// Reads an entry.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`load`]'s errors.\n",
+            "    fn read(&self, id: u64) -> Result<Entry, Error> {\n",
+            "        self.store.load(id)\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "19:5: \"[`load`]'s errors\" names a function whose errors `read` never forwards; \
+                 if it documents a call that `read` spells differently, write [`<type>::load`], \
+                 with the method's type or trait in place of `<type>`",
+                "21:20: `read` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`<type>::load`]'s errors.\", with the method's type or \
+                 trait in place of `<type>`",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Store::load`]'s errors.",
+                "/// * [`Cache::load`]'s errors."
+            )),
+            [
+                "19:5: \"[`load`]'s errors\" names a function whose errors `read` never forwards; \
+                 if it documents a call that `read` spells differently, write [`<type>::load`], \
+                 with the method's type or trait in place of `<type>`",
+                "21:20: `read` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`<type>::load`]'s errors.\", with the method's type or \
+                 trait in place of `<type>`",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Store::load`]'s errors.",
+                "/// * [`Self::load`]'s errors."
+            )),
+            [
+                "19:5: \"[`load`]'s errors\" names a function whose errors `read` never forwards; \
+                 if it documents a call that `read` spells differently, write [`<type>::load`], \
+                 with the method's type or trait in place of `<type>`",
+                "21:20: `read` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`<type>::load`]'s errors.\", with the method's type or \
+                 trait in place of `<type>`",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Store::load`]'s errors.",
+                "/// * [`crate::store::Store::load`]'s errors."
+            )),
+            [
+                "19:5: \"[`load`]'s errors\" names a function whose errors `read` never forwards; \
+                 if it documents a call that `read` spells differently, write [`<type>::load`], \
+                 with the method's type or trait in place of `<type>`",
+                "21:20: `read` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`<type>::load`]'s errors.\", with the method's type or \
+                 trait in place of `<type>`",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_method_of_a_chain_needs_a_qualified_bullet() {
+        let source_text = concat!(
+            "/// Finds.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Find::with_options`]'s errors.\n",
+            "async fn find(&self, filter: Filter) -> Result<(), Error> {\n",
+            "    self.collection.find(filter).with_options(None).await?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Find::with_options`]'s errors.",
+                "/// * [`with_options`]'s errors."
+            )),
+            [
+                "7:1: \"[`with_options`]'s errors\" names a function whose errors `find` never \
+                 forwards; if it documents a call that `find` spells differently, write \
+                 [`<type>::with_options`], with the method's type or trait in place of `<type>`",
+                "9:58: `find` forwards errors from `with_options`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`<type>::with_options`]'s errors.\", with the \
+                 method's type or trait in place of `<type>`",
+            ]
+        );
+    }
+
+    #[test]
+    fn globs_prelude_names_and_type_parameters_fall_back_to_qualifier_matching() {
+        let source_text = concat!(
+            "use serde::Deserialize;\n",
+            "\n",
+            "use crate::storage::*;\n",
+            "\n",
+            "/// Decodes a frame.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`serde::de::Error::custom`] if the frame is empty.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`storage::load_all`]'s errors.\n",
+            "/// * [`std::string::String::from_utf8`]'s errors.\n",
+            "/// * [`Parse::parse`]'s errors.\n",
+            "fn decode<'de, D: serde::Deserializer<'de>, T: Parse>(bytes: Vec<u8>) -> Result<T, \
+             D::Error> {\n",
+            "    if bytes.is_empty() {\n",
+            "        return Err(D::Error::custom(\"empty frame\"));\n",
+            "    }\n",
+            "    load_all(&bytes)?;\n",
+            "    let text = String::from_utf8(bytes)?;\n",
+            "    T::parse(&text)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn paths_through_an_associated_type_of_a_type_parameter_fall_back() {
+        let source_text = concat!(
+            "/// Decodes.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`codec::Codec::decode`]'s errors.\n",
+            "fn decode<C: Config>(bytes: &[u8]) -> Result<Frame, Error> {\n",
+            "    let frame = C::Codec::decode(bytes)?;\n",
+            "    Ok(frame)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`codec::Codec::decode`]'s errors.",
+                "/// * [`decode`]'s errors."
+            )),
+            [
+                "7:1: \"[`decode`]'s errors\" names a function whose errors `decode` never \
+                 forwards; if it documents a call that `decode` spells differently, write \
+                 [`C::Codec::decode`]",
+                "9:40: `decode` forwards errors from `C::Codec::decode`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`C::Codec::decode`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_leading_crate_is_dropped_on_both_sides() {
+        let source_text = concat!(
+            "use crate::storage;\n",
+            "\n",
+            "/// Loads an entry.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`crate::storage::load`]'s errors.\n",
+            "/// * [`check`]'s errors.\n",
+            "fn load_checked(id: u64) -> Result<Entry, Error> {\n",
+            "    check(id)?;\n",
+            "    storage::load(id)\n",
+            "}\n",
+            "\n",
+            "/// Checks an id.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Invalid`] if the id is zero.\n",
+            "fn check(id: u64) -> Result<(), Error> {\n",
+            "    if id == 0 {\n",
+            "        return Err(Error::Invalid);\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`crate::storage::load`]'s errors.",
+                "/// * [`storage::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace("storage::load(id)", "crate::storage::load(id)")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_super_import_accepts_the_rooted_absolute_path() {
+        let source_text = concat!(
+            "use super::storage::Storage;\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`crate::db::storage::Storage::load`]'s errors.\n",
+            "fn run(id: u64) -> Result<(), Error> {\n",
+            "    Storage::load(id)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`crate::db::storage::Storage::load`]'s errors.",
+                "/// * [`super::storage::Storage::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`crate::db::storage::Storage::load`]'s errors.",
+                "/// * [`storage::Storage::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`crate::db::storage::Storage::load`]'s errors.",
+                "/// * [`Storage::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`crate::db::storage::Storage::load`]'s errors.",
+                "/// * [`db::Storage::load`]'s errors."
+            )),
+            [
+                "9:1: \"[`db::Storage::load`]'s errors\" names a function whose errors `run` \
+                 never forwards; if it documents a call that `run` spells differently, write \
+                 [`Storage::load`]",
+                "11:22: `run` forwards errors from `Storage::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn use_items_are_resolved_per_inline_module() {
+        let source_text = concat!(
+            "use crate::a::load;\n",
+            "\n",
+            "mod inner {\n",
+            "    use crate::b::load;\n",
+            "\n",
+            "    /// Runs.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`a::load`]'s errors.\n",
+            "    fn run(id: u64) -> Result<(), Error> {\n",
+            "        load(id)?;\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:5: \"[`a::load`]'s errors\" names a function whose errors `run` never \
+                 forwards; if it documents a call that `run` spells differently, write [`load`]",
+                "14:17: `run` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(
+                &source_text.replace("/// * [`a::load`]'s errors.", "/// * [`load`]'s errors.")
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(
+                &source_text.replace("/// * [`a::load`]'s errors.", "/// * [`b::load`]'s errors.")
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`a::load`]'s errors.",
+                "/// * [`crate::b::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn renamed_imports_and_super_globs_resolve_on_both_sides() {
+        let source_text = concat!(
+            "use spider_core::JobState as CoreState;\n",
+            "\n",
+            "/// Converts a raw state.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`spider_core::JobState::try_from`]'s errors.\n",
+            "fn convert(raw: i32) -> Result<CoreState, Error> {\n",
+            "    CoreState::try_from(raw)\n",
+            "}\n",
+            "\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "\n",
+            "    /// Converts a known state.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`CoreState::try_from`]'s errors.\n",
+            "    /// * [`convert`]'s errors.\n",
+            "    fn convert_known() -> Result<CoreState, Error> {\n",
+            "        CoreState::try_from(1)?;\n",
+            "        convert(1)\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`spider_core::JobState::try_from`]'s errors.",
+                "/// * [`other::JobState::try_from`]'s errors."
+            )),
+            [
+                "9:1: \"[`other::JobState::try_from`]'s errors\" names a function whose errors \
+                 `convert` never forwards; if it documents a call that `convert` spells \
+                 differently, write [`CoreState::try_from`]",
+                "11:16: `convert` forwards errors from `CoreState::try_from`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`CoreState::try_from`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_in_passed_closures_and_spawned_tasks_are_resolved_like_any_call() {
+        let source_text = concat!(
+            "use crate::storage::Storage;\n",
+            "\n",
+            "/// Loads an entry with retries.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`retry`]'s errors.\n",
+            "/// * [`load`]'s errors.\n",
+            "fn load_with_retries(id: u64) -> Result<Entry, Error> {\n",
+            "    retry(|| Storage::load(id))\n",
+            "}\n",
+            "\n",
+            "/// Loads an entry in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`tokio::task::JoinError`], as [`Error::TaskJoin`], if the task panics.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "async fn load_in_task(id: u64) -> Result<Entry, Error> {\n",
+            "    let handle = tokio::spawn(async move { Storage::load(id) });\n",
+            "    handle.await.map_err(Error::TaskJoin)?\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:1: \"[`load`]'s errors\" names a function whose errors `load_with_retries` \
+                 never forwards; if it documents a call that `load_with_retries` spells \
+                 differently, write [`Storage::load`]",
+                "12:23: can't tell whether `Storage::load` can fail: add \"* [`Storage::load`]'s \
+                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
+                 }`, if it can't",
+                "25:1: \"[`load`]'s errors\" names a function whose errors `load_in_task` never \
+                 forwards; if it documents a call that `load_in_task` spells differently, write \
+                 [`Storage::load`]",
+                "27:53: `load_in_task` forwards errors from `Storage::load`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`load`]'s errors.",
+                "/// * [`Storage::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`load`]'s errors.",
+                "/// * [`crate::storage::Storage::load`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_second_pass_and_macro_callees_still_match() {
+        let source_text = concat!(
+            "use std::fmt::Write;\n",
+            "\n",
+            "use spider_utils::config::YamlConfig;\n",
+            "\n",
+            "/// Loads the server config.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`YamlConfig::from_yaml_file`]'s errors.\n",
+            "/// * [`write!`]'s errors.\n",
+            "fn load_config(path: &Path, log: &mut String) -> Result<ServerConfig, Error> {\n",
+            "    write!(log, \"loading\")?;\n",
+            "    ServerConfig::from_yaml_file(path)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn query_builder_qualifiers_are_still_checked() {
+        let source_text = concat!(
+            "/// Counts the jobs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`sqlx::query::Query::fetch_one`]'s errors.\n",
+            "async fn count(&self, id: u64) -> Result<i64, Error> {\n",
+            "    let count = sqlx::query_scalar(SQL).bind(id).fetch_one(&self.pool).await?;\n",
+            "    Ok(count)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`sqlx::query::Query::fetch_one`]'s errors\" names a function whose \
+                 errors `count` never forwards; if it documents a call that `count` spells \
+                 differently, write [`QueryScalar::fetch_one`]",
+                "9:77: `count` forwards errors from `QueryScalar::fetch_one`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`QueryScalar::fetch_one`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`sqlx::query::Query::fetch_one`]'s errors.",
+                "/// * [`sqlx::query::QueryScalar::fetch_one`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`sqlx::query::Query::fetch_one`]'s errors.",
+                "/// * [`QueryScalar::fetch_one`]'s errors."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn wrong_qualifiers_on_unresolved_calls_are_missing_and_stale_with_the_hint() {
+        let source_text = concat!(
+            "/// Writes.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write!`]'s errors.\n",
+            "/// * `callback`'s errors.\n",
+            "/// * [`Cache::load`]'s errors.\n",
+            "fn emit(out: &mut String, callback: impl Fn() -> Result<(), Error>) -> Result<(), \
+             Error> {\n",
+            "    write!(out, \"x\")?;\n",
+            "    callback()?;\n",
+            "    Storage::load()?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:1: \"[`Cache::load`]'s errors\" names a function whose errors `emit` never \
+                 forwards; if it documents a call that `emit` spells differently, write \
+                 [`Storage::load`]",
+                "13:20: `emit` forwards errors from `Storage::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&format!("use crate::storage::Storage;\n\n{source_text}")),
+            [
+                "11:1: \"[`Cache::load`]'s errors\" names a function whose errors `emit` never \
+                 forwards; if it documents a call that `emit` spells differently, write \
+                 [`Storage::load`]",
+                "15:20: `emit` forwards errors from `Storage::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stale_bullet_without_a_same_named_call_gets_no_hint() {
+        let source_text = concat!(
+            "impl Runner {\n",
+            "    /// Runs the job.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Self::plan_events`]'s errors.\n",
+            "    fn run(&self, job: Job) -> Result<(), Error> {\n",
+            "        if let Some(events) = self.plan_events(&job) {\n",
+            "            self.queue.push(events);\n",
+            "        }\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:5: \"[`Self::plan_events`]'s errors\" names a function whose errors `run` \
+                 never forwards",
+            ]
+        );
+    }
+
+    #[test]
+    fn function_heads_pair_with_calls_through_resolution() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Storage::load`] if the entry is missing.\n",
+            "fn run(&self) -> Result<(), Error> {\n",
+            "    Storage::load()?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Storage::load`] names a function whose errors `run` forwards rather than \
+                 an error; replace the bullet with \"* [`Storage::load`]'s errors.\" under \
+                 `Forwarded from calls`",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Storage::load`] if the entry is missing.",
+                "/// * [`Cache::load`] if the entry is missing."
+            )),
+            [
+                "7:1: [`Cache::load`] is documented under `Returned directly`, but `run` never \
+                 returns it directly; remove the bullet, or document the call that returns it \
+                 under `Forwarded from calls`",
+                "9:20: `run` forwards errors from `Storage::load`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`Storage::load`] if the entry is missing.",
+                "/// * [`load`] if the entry is missing."
+            )),
+            [
+                "9:20: `run` forwards errors from `Storage::load`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&format!("use crate::storage::Storage;\n\n{source_text}")),
+            [
+                "9:1: [`Storage::load`] names a function whose errors `run` forwards rather than \
+                 an error; replace the bullet with \"* [`Storage::load`]'s errors.\" under \
+                 `Forwarded from calls`",
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_call_bullets_suggest_the_spellings_of_unpaired_same_named_calls() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn run(&self) -> Result<(), Error> {\n",
+            "    let other = async { self.inner.load().await?; Ok::<_, Error>(()) };\n",
+            "    drop(other);\n",
+            "    Storage::load()?;\n",
+            "    Cache::load()?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`load`]'s errors\" names a function whose errors `run` never forwards; \
+                 if it documents a call that `run` spells differently, write [`Storage::load`] or \
+                 [`Cache::load`] or [`<type>::load`], with the method's type or trait in place of \
+                 `<type>`",
+                "11:20: `run` forwards errors from `Storage::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+                "12:18: `run` forwards errors from `Cache::load`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`Cache::load`]'s errors.\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "/// * [`load`]'s errors.",
+                "/// * [`Storage::load`]'s errors."
+            )),
+            [
+                "12:18: `run` forwards errors from `Cache::load`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`Cache::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_callees_are_suggested_after_the_obligations_in_the_order_of_their_spellings() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn run(&self) -> Result<(), Error> {\n",
+            "    let pending = async { Storage::load().await?; Ok::<_, Error>(()) };\n",
+            "    let other = async { self.inner.load().await?; Ok::<_, Error>(()) };\n",
+            "    drop((pending, other));\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`load`]'s errors\" names a function whose errors `run` never forwards; \
+                 if it documents a call that `run` spells differently, write [`<type>::load`] or \
+                 [`Storage::load`], with the method's type or trait in place of `<type>`",
+            ]
+        );
+    }
+
+    #[test]
+    fn spelling_hints_follow_the_opaque_site_advice() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn run(&self, res: Result<(), Error>) -> Result<(), Error> {\n",
+            "    res?;\n",
+            "    Storage::load()?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`load`]'s errors\" names a function whose errors `run` never forwards \
+                 from a call; remove the bullet, or, if a value that `run` forwards carries them, \
+                 move the bullet under `Forwarded from values`; if it documents a call that `run` \
+                 spells differently, write [`Storage::load`]",
+                "10:20: `run` forwards errors from `Storage::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn type_placeholders_come_before_the_as_placeholder_hint() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn run(&self) -> Result<(), Error> {\n",
+            "    self.store.load().map_err(|error| self.wrap(error))?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`load`]'s errors\" names a function whose errors `run` never forwards; \
+                 if it documents a call that `run` spells differently, write [`<type>::load`], \
+                 with the method's type or trait in place of `<type>`",
+                "9:56: `run` maps errors from `load` with a closure, which `errors-doc` can't \
+                 resolve, but `Forwarded from calls` has no bullet for it; add \"* \
+                 [`<type>::load`]'s errors, as [..].\", with the method's type or trait in place \
+                 of `<type>`, naming what the errors become in place of `[..]`",
+            ]
+        );
+    }
 }

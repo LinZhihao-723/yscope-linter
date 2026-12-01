@@ -1917,3 +1917,62 @@ fn confirmations_of_sites_whose_sources_are_now_traced_are_unused() {
         ]
     );
 }
+
+#[test]
+fn call_bullets_are_matched_by_the_paths_that_the_files_imports_resolve() {
+    let directory =
+        test_directory("call_bullets_are_matched_by_the_paths_that_the_files_imports_resolve");
+    let source_text = concat!(
+        "use spider_core::JobState;\n",
+        "\n",
+        "use crate::storage;\n",
+        "\n",
+        "/// Converts a raw state.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`other::JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+        "fn convert(raw: i32) -> Result<JobState, ClientError> {\n",
+        "    let proto_state = storage::JobState::try_from(raw)\n",
+        "        .map_err(|error| ClientError::Transport(error.to_string()))?;\n",
+        "    JobState::try_from(proto_state)\n",
+        "        .map_err(|error| ClientError::Transport(error.to_string()))\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:11:1: DOC002 errors-doc: \"[`other::JobState::try_from`]'s errors\" names a \
+             function whose errors `convert` never forwards; if it documents a call that \
+             `convert` spells differently, write [`storage::JobState::try_from`] or \
+             [`JobState::try_from`]",
+            "a.rs:14:68: DOC002 errors-doc: `convert` maps errors from \
+             `storage::JobState::try_from` into [`ClientError::Transport`], but `Forwarded from \
+             calls` has no bullet for it; add \"* [`storage::JobState::try_from`]'s errors, as \
+             [`ClientError::Transport`].\"",
+            "a.rs:15:15: DOC002 errors-doc: `convert` maps errors from `JobState::try_from` into \
+             [`ClientError::Transport`], but `Forwarded from calls` has no bullet for it; add \"* \
+             [`JobState::try_from`]'s errors, as [`ClientError::Transport`].\"",
+        ]
+    );
+
+    write_file(
+        &directory,
+        "a.rs",
+        &source_text.replace(
+            "/// * [`other::JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+            concat!(
+                "/// * [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+                "/// * [`JobState::try_from`]'s errors, as [`ClientError::Transport`].\n",
+            ),
+        ),
+    );
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+}
