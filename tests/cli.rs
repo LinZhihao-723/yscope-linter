@@ -1854,3 +1854,61 @@ fn suppressions_of_infallible_closure_values_are_unused_and_unresolved_ones_are_
         ]
     );
 }
+
+#[test]
+fn confirmations_of_sites_whose_sources_are_now_traced_are_unused() {
+    let directory =
+        test_directory("confirmations_of_sites_whose_sources_are_now_traced_are_unused");
+    let source_text = concat!(
+        "/// Counts the items.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`check`]'s errors.\n",
+        "///\n",
+        "/// ## Forwarded from values\n",
+        "///\n",
+        "/// * None.\n",
+        "pub fn count(items: &[u8]) -> Result<usize, Outer> {\n",
+        "    check(items)?;\n",
+        "    let len: Result<usize, Inner> = Ok(items.len());\n",
+        "    // yscope-linter: allow(errors-doc-opaque): always `Ok`\n",
+        "    Ok(len?)\n",
+        "}\n",
+        "\n",
+        "/// Runs the work in a task.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Returned directly\n",
+        "///\n",
+        "/// * [`tokio::task::JoinError`] if the task panics.\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`timeout`]'s errors.\n",
+        "/// * [`work`]'s errors.\n",
+        "pub async fn run(d: Duration) -> anyhow::Result<()> {\n",
+        "    let h = tokio::spawn(work());\n",
+        "    timeout(d, h).await???; // yscope-linter: allow(errors-doc-opaque): the task's \
+         errors\n",
+        "    Ok(())\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:9:1: DOC005 errors-doc-opaque: `count` has no opaque site at its own depth, so \
+             `## Forwarded from values` documents no error that leaves it; remove the subsection",
+            "a.rs:15:5: LNT003 unused-suppression: this suppression of errors-doc-opaque covers \
+             no finding on line 16; remove it",
+            "a.rs:33:29: LNT003 unused-suppression: this suppression of errors-doc-opaque covers \
+             no finding on line 33; remove it",
+        ]
+    );
+}
