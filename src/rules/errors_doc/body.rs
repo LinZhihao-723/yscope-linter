@@ -1161,8 +1161,8 @@ struct BodyScanner<'context, 'ast> {
     /// the join errors of the others into some unknown variant of the fn's error type.
     spawned_bindings: HashMap<String, SpawnedTask>,
 
-    /// The results of the traced tasks that run a closure or an async block of the body, bound
-    /// with `let`, by name, such as `r` in `let r = handle.await.expect(..);`. A use of such a
+    /// The results of the traced tasks that run a closure or an async block of the body, which a
+    /// `let` binds, by name, such as `r` in `let r = handle.await.expect(..);`. A use of such a
     /// name in a return position unwraps the scope, as the task's result does.
     scope_result_bindings: HashMap<String, ScopeResult>,
 
@@ -4882,8 +4882,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// Whether the argument `arg` of an `Err(..)` whose value leaves the fn at `site` builds the
     /// fn's own error in place: `arg` is an operator expression, as [`is_operator_expr`] decides,
-    /// or a name bound to one, as [`Self::operator_bindings`] holds them, and the `Err(..)` is in
-    /// a return position of the fn itself, not at a `?` or in a scope being unwrapped, so that no
+    /// or a name bound to one, as [`Self::operator_bindings`] holds them, and the `Err(..)` is in a
+    /// return position of the fn itself, not at a `?` or in a scope being unwrapped, so that no
     /// conversion follows and the compiler fixes the value's type to the fn's error type.
     fn builds_own_error(&self, arg: &syn::Expr, site: Site) -> bool {
         let is_operator = is_operator_expr(arg)
@@ -5349,8 +5349,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// # Returns
     ///
-    /// [`None`] if `pat` is no such pattern or the future isn't traced, or else a tuple
-    /// containing:
+    /// [`None`] if `pat` is no such pattern or the future isn't traced, or else a tuple containing:
     ///
     /// * The bound name.
     /// * What the future runs.
@@ -5390,8 +5389,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Runs `visit` with the earlier bindings of the names of `bound_names` hidden and each name
-    /// bound to a value of its origin, and to the result of what its future runs if it has one,
-    /// as [`Self::bind_task_result`] binds it, and restores the earlier bindings afterwards.
+    /// bound to a value of its origin, and to the result of what its future runs if it has one, as
+    /// [`Self::bind_task_result`] binds it, and restores the earlier bindings afterwards.
     fn with_bound_names(&mut self, bound_names: Vec<BoundName>, visit: impl FnOnce(&mut Self)) {
         let hidden: Vec<(String, NameBindings)> = bound_names
             .into_iter()
@@ -5984,11 +5983,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// # Returns
     ///
-    /// The binding that the initializer `init` of a `let` binds, after peeling references, if it
-    /// is the path of a type's constructor fn, as [`Self::is_type_constructor_path`] decides, such
-    /// as `DecodeError::new`, other than a conversion fn, as [`is_conversion_fn`] matches it, or a
-    /// name bound to such a path. Such a path is followed as the closure `|..| Type::ctor(..)`:
-    /// its errors are those that [`Self::classify_constructor`] builds for the call, and its tail
+    /// The binding that the initializer `init` of a `let` binds, after peeling references, if it is
+    /// the path of a type's constructor fn, as [`Self::is_type_constructor_path`] decides, such as
+    /// `DecodeError::new`, other than a conversion fn, as [`is_conversion_fn`] matches it, or a
+    /// name bound to such a path. Such a path is followed as the closure `|..| Type::ctor(..)`: its
+    /// errors are those that [`Self::classify_constructor`] builds for the call, and its tail
     /// callee is the path. It is [`None`] for any other initializer.
     fn constructor_path_binding(&self, init: &syn::Expr) -> Option<ClosureBinding> {
         let init = peel_references(init);
@@ -6088,13 +6087,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Records the binding of `local` to a closure, also behind the future wrappers that
-    /// [`peel_borrowed_future_wrappers`] peels, as in `let c = Box::new(|| load());`, a spawned
-    /// task, a fn path, as [`Self::fn_path_binding`] finds it, a query builder, an error that a
-    /// constructor or a helper builds, or a call, as [`Self::record_call_binding`] describes, and
-    /// the origin of every name its pattern binds. A call of a `let` binding of a fn path binds the
-    /// name in [`Self::in_place_bindings`]. The `Err(binding)` of a `let`-`else` on a call binds
-    /// the call's error. If `is_in_place` is set, the initializer is an in-place scope that ran at
-    /// its site, so the name is bound in [`Self::in_place_bindings`], and so is a name that such a
+    /// [`peel_borrowed_future_wrappers`] peels, as in `let c = Box::new(|| load());`, a type's
+    /// constructor fn, as [`Self::constructor_path_binding`] finds it, a spawned task, the result
+    /// of a traced task, as [`Self::joined_task`] finds it and [`Self::bind_task_result`] binds it,
+    /// a fn path, as [`Self::fn_path_binding`] finds it, a query builder, an error that a
+    /// constructor or a helper builds, an operator expression, as [`is_operator_expr`] decides, or
+    /// a call, as [`Self::record_call_binding`] describes, and the origin of every name its pattern
+    /// binds. A call of a `let` binding of a fn path, and a value that is always `Ok(..)`, as
+    /// [`is_always_ok`] decides, bind the name in [`Self::in_place_bindings`]. The `Err(binding)`
+    /// of a `let`-`else` on a call binds the call's error, as [`Self::bind_pattern_local`]
+    /// describes. If `is_in_place` is set, the initializer is an in-place scope that ran at its
+    /// site, so the name is bound in [`Self::in_place_bindings`], and so is a name that such a
     /// binding of the name passes on, as [`passes_binding_on`] decides. A spawn call, also behind
     /// future wrappers, as [`peel_future_wrappers`] peels them, binds a spawned task. A call of a
     /// constructor fn such as `T::new(..)`, or of an error factory such as `too_large()` after
@@ -6135,10 +6138,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 .insert(name.clone(), bound_from(&name, &local_init.expr));
             let init = peel_parens(&local_init.expr);
             let awaited_init = peel_await_and_parens(init);
-            let is_always_ok = local_init.diverge.is_none()
-                && is_immutable_ident(&local.pat)
-                && is_always_ok(init);
-            if is_in_place || continues_in_place || is_always_ok {
+            let is_immutable = local_init.diverge.is_none() && is_immutable_ident(&local.pat);
+            if is_in_place || continues_in_place || (is_immutable && is_always_ok(init)) {
                 self.in_place_bindings.insert(name);
             } else if let Some(RewrappedBinding::SpawnedTask(spawned_task)) = rewrapped_binding {
                 self.spawned_bindings.insert(name, spawned_task);
@@ -6180,10 +6181,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     self.call_bindings
                         .insert(name, CallBinding::unadapted(callee));
                 }
-            } else if is_operator_expr(init)
-                && is_immutable_ident(&local.pat)
-                && local_init.diverge.is_none()
-            {
+            } else if is_immutable && is_operator_expr(init) {
                 self.operator_bindings.insert(name);
             } else if let Some(helper) = self.helper_callee(init) {
                 if matches!(
@@ -6198,6 +6196,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             return replaced;
         }
+        self.bind_pattern_local(local)
+    }
+
+    /// Records the origin of every name that the pattern of `local`, which isn't a single name with
+    /// an initializer, binds, as [`Self::pattern_bound_names`] finds it. The `Err(binding)` of a
+    /// `let`-`else` on a call binds the call's error.
+    ///
+    /// # Returns
+    ///
+    /// The names that `local` binds, each with the earlier bindings it replaced.
+    fn bind_pattern_local(&mut self, local: &syn::Local) -> Vec<(String, NameBindings)> {
         let bound_names = local.init.as_ref().map_or_else(
             || {
                 patterns::idents(&local.pat)
@@ -6288,10 +6297,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// binding of an in-place scope, such as `let x = async { .. }.await;` or `let x = inner(1);`
     /// of a `let` closure `inner`, as [`Self::is_in_place_scope`] decides, or of a plain block
     /// bound to a name that can't be assigned again, such as `let x = { .. };`, as
-    /// [`binds_plain_block`] decides, leaves the sequence. The value of a
-    /// `let` closure's call or of a plain block that leaves under `.context(..)` or
-    /// `.with_context(..)` doesn't leave it, as [`Self::binding_exit_site`] describes, so the
-    /// binding stays bound to the call or the block.
+    /// [`binds_plain_block`] decides, leaves the sequence. The value of a `let` closure's call or
+    /// of a plain block that leaves under `.context(..)` or `.with_context(..)` doesn't leave it,
+    /// as [`Self::binding_exit_site`] describes, so the binding stays bound to the call or the
+    /// block.
     fn visit_stmts(&mut self, stmts: &[syn::Stmt]) {
         for (index, stmt) in stmts.iter().enumerate() {
             if let syn::Stmt::Local(local) = stmt
@@ -7154,8 +7163,8 @@ fn is_always_ok(expr: &syn::Expr) -> bool {
 
 /// # Returns
 ///
-/// Whether `local` binds a name that can't be assigned again, as [`is_immutable_ident`] decides,
-/// to a block without a label or an `unsafe` block, after peeling parentheses, without an `else`.
+/// Whether `local` binds a name that can't be assigned again, as [`is_immutable_ident`] decides, to
+/// a block without a label or an `unsafe` block, after peeling parentheses, without an `else`.
 fn binds_plain_block(local: &syn::Local) -> bool {
     let is_plain_block = local.init.as_ref().is_some_and(|local_init| {
         local_init.diverge.is_none()
