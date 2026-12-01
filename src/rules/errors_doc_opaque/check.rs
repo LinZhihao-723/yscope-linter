@@ -978,6 +978,52 @@ mod tests {
     }
 
     #[test]
+    fn uses_of_error_factories_are_no_sites() {
+        for body in
+            [
+                "    let too_large = || Error::TooLarge;\n    \
+                 store.find().ok_or_else(too_large)?;\n    Ok(())\n",
+                "    let too_large = || Error::TooLarge;\n    if store.full() {\n        return \
+                 Err(too_large());\n    }\n    Ok(())\n",
+            ]
+        {
+            assert_eq!(
+                finished(&values_subject(false, body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+        assert_eq!(
+            finished(
+                &values_subject(
+                    false,
+                    "    let invalid = || self.invalid();\n    \
+                     store.find().ok_or_else(invalid)?;\n    Ok(())\n"
+                )
+            ),
+            [
+                "11:37: `store.find().ok_or_else(..)?` forwards an error that `invalid` builds, \
+                 which `errors-doc` can't attribute; confirm that `# Errors` documents its errors \
+                 with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or \
+                 name its source, such as with `.map_err(..)`"
+            ]
+        );
+        let confirmed = format!(
+            "    let too_large = || Error::TooLarge;\n    store.find().ok_or_else(too_large)?; \
+             {ALLOW}\n    Ok(())\n"
+        );
+        assert_eq!(
+            finished(&values_subject(true, &confirmed)),
+            [
+                "9:1: `subject` has no opaque site at its own depth, so `## Forwarded from \
+                 values` documents no error that leaves it; remove the subsection",
+                "15:42: LNT003 this suppression of errors-doc-opaque covers no finding on line \
+                 15; remove it",
+            ]
+        );
+    }
+
+    #[test]
     fn every_section_shape_without_forwarded_from_values_needs_it() {
         for (doc, advice) in [
             (

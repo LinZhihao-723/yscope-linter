@@ -521,7 +521,8 @@ struct ClosureBinding {
     /// The position of the closure's first `|`, which identifies it.
     position: Position,
 
-    /// The errors the closure's body evaluates to, when the closure is used as an error mapper.
+    /// The errors the closure's body evaluates to, with its parameters hiding outer bindings, when
+    /// the closure is used as an error mapper, or as an error factory when all of them are built.
     error_set: ErrorSet,
 
     /// The callee of the closure body's tail, which a call of the closure that isn't unwrapped, as
@@ -916,7 +917,8 @@ enum HelperMode {
     Off,
 
     /// As an error-building helper, which [`BodyScanner::builder_helper`] qualifies, such as
-    /// `invalid(path)` in `Err(invalid(path))`.
+    /// `invalid(path)` in `Err(invalid(path))`, or as an error factory, a `let` closure whose value
+    /// is an error, such as `too_large()` after `let too_large = || Error::TooLarge;`.
     Builder,
 
     /// As a mapper of an error it is given, whose outcomes are the errors it builds, such as the
@@ -4082,8 +4084,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Resolves a helper one level deep, by `mode`:
     ///
     /// * [`HelperMode::Off`] resolves nothing.
-    /// * [`HelperMode::Builder`] resolves an error-building helper, as [`Self::builder_helper`]
-    ///   qualifies it.
+    /// * [`HelperMode::Builder`] resolves a `let` closure binding named `path` whose
+    ///   [`ClosureBinding::error_set`] is built, an error factory, to those errors. Any other `let`
+    ///   closure binding is unknown. Otherwise, it resolves an error-building helper, as
+    ///   [`Self::builder_helper`] qualifies it.
     /// * [`HelperMode::Mapper`] resolves a `let` closure binding named `path`, or else the
     ///   same-file fns that [`Self::helper_fns`] finds, to the errors of their tail and `return`
     ///   expressions. A parameter passed on is a value, and a nested helper call is unknown.
@@ -4095,6 +4099,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
         match mode {
             HelperMode::Off => ErrorSet::unknown(),
             HelperMode::Builder => {
+                if path.len() == 1
+                    && let Some(closure_binding) = self.closure_bindings.get(path.last())
+                {
+                    return if closure_binding.error_set.is_built() {
+                        closure_binding.error_set.clone()
+                    } else {
+                        ErrorSet::unknown()
+                    };
+                }
                 self.builder_helper(path)
                     .map_or_else(ErrorSet::unknown, |errors| ErrorSet {
                         errors,
@@ -4362,8 +4375,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * The errors its argument classifies to are returned directly. They are converted into the
     ///   fn's own error type when the argument is converted, or when `site` is a `?`.
     /// * The errors that an error-building helper call such as `Err(invalid(path))` builds, as
-    ///   [`Self::builder_helper`] qualifies it, are returned directly too. The helper returns an
-    ///   error rather than a `Result`, so it can't fail and is never a callee to forward.
+    ///   [`Self::builder_helper`] qualifies it, or that a call of an error factory such as
+    ///   `Err(too_large())` builds, as [`Self::resolve_helper`] resolves it, are returned directly
+    ///   too. The helper returns an error rather than a `Result`, so it can't fail and is never a
+    ///   callee to forward.
     /// * A value, such as `Err(error)` or `Err(error.into())`, is an opaque site.
     /// * An unknown helper is an opaque site too, unless the helper call's errors are all unknown.
     ///   That call is a `HelperError` instead, of the type that [`Self::helper_error_type`] finds.
@@ -5344,12 +5359,20 @@ impl<'ast> BodyScanner<'_, 'ast> {
         })
     }
 
-    /// Records the binding of `name` to `closure` with `let name = closure;`.
+    /// Records the binding of `name` to `closure` with `let name = closure;`. The errors its body
+    /// evaluates to are classified with its parameters hiding the earlier bindings of their names,
+    /// and with the `let` bindings of the blocks around its value in effect.
     fn record_closure_binding(&mut self, name: String, closure: &syn::ExprClosure) {
         let value_error_set = self.value_errors(closure_result(closure));
+        let mut error_set = ErrorSet::default();
+        self.with_bound_names(closure_bound_names(closure, None), |body_scanner| {
+            body_scanner.with_value_bindings(&closure.body, |body_scanner| {
+                error_set = body_scanner.classify_error(&closure.body, HelperMode::Off);
+            });
+        });
         let closure_binding = ClosureBinding {
             position: closure_position(closure),
-            error_set: self.classify_error(&closure.body, HelperMode::Off),
+            error_set,
             tail_callee: self.callee_of(closure_result(closure)),
             future_tail_callee: self.callee_in(closure_result(closure), true),
             value_errors: (!value_error_set.has_value)
@@ -5415,13 +5438,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Records the binding of `name` to the error that the call `init` of `helper` may build, with
-    /// `let name = init;`: the errors of an error-building helper, as [`Self::builder_helper`]
-    /// qualifies it, or else the helper's error, as [`Self::helper_error_bindings`] holds it.
+    /// `let name = init;`: the errors of an error-building helper or an error factory, as
+    /// [`Self::resolve_helper`] resolves them, or else the helper's error, as
+    /// [`Self::helper_error_bindings`] holds it.
     ///
     /// # Returns
     ///
-    /// Whether the helper is an error-building helper. Any other helper may return a `Result`
-    /// instead, so the caller binds `name` to the call too.
+    /// Whether the helper is an error-building helper. Any other helper, including an error
+    /// factory, whose value may be a constructor call that returns a `Result`, may return a
+    /// `Result` instead, so the caller binds `name` to the call too.
     fn record_helper_binding(&mut self, name: String, init: &syn::Expr, helper: Callee) -> bool {
         if let Some(errors) = self
             .classify_error(init, HelperMode::Builder)
@@ -5432,7 +5457,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 ..ErrorSet::default()
             };
             self.error_bindings.insert(name, error_set);
-            return true;
+            let is_factory_call = matches!(
+                peel_conversions(init),
+                syn::Expr::Call(call) if self.named_closure_binding(&call.func).is_some()
+            );
+            return !is_factory_call;
         }
         let helper_error = HelperErrorBinding {
             helper: helper.spellings,
@@ -5452,7 +5481,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// its site, so the name is bound in [`Self::in_place_bindings`], and so is a name that such a
     /// binding of the name passes on, as [`passes_binding_on`] decides. A spawn call, also behind
     /// future wrappers, as [`peel_future_wrappers`] peels them, binds a spawned task. A call of a
-    /// constructor fn such as `T::new(..)` is bound as both an error and a call, since the scan
+    /// constructor fn such as `T::new(..)`, or of an error factory such as `too_large()` after
+    /// `let too_large = || Error::TooLarge;`, is bound as both an error and a call, since the scan
     /// can't tell whether it returns an error or a `Result`. A future wrapper, as
     /// [`future_wrapper_operand`] matches it, around the name itself, as in
     /// `let fut = std::pin::pin!(fut);`, keeps the task or the call that
@@ -10964,6 +10994,192 @@ mod tests {
     }
 
     #[test]
+    fn let_closures_whose_value_is_an_error_build_it_where_they_are_used() {
+        const FACTORY: &str = "let too_large = || Error::TooLarge { max };\n";
+        for body in [
+            "if a {\nreturn Err(too_large());\n}\nOk(())",
+            "Err(too_large())",
+            "x.ok_or(too_large())?;\nOk(())",
+            "x.ok_or_else(|| too_large())?;\nOk(())",
+            "x.ok_or_else(|| {\nlog();\ntoo_large()\n})?;\nOk(())",
+            "x.ok_or_else(too_large)?;\nOk(())",
+            "let check = |s: u64| {\nif s > 1 {\nreturn \
+             Err(too_large());\n}\nOk(s)\n};\ncheck(2)?;\nOk(())",
+        ] {
+            let source_text = subject(&format!("{FACTORY}{body}"));
+            assert_eq!(
+                obligations_of(&source_text),
+                ["direct Error::TooLarge"],
+                "`{body}`"
+            );
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+        for (body, expected) in [
+            (
+                "let invalid = |p: &str| Error::Invalid(p.to_owned());\nErr(invalid(\"x\"))",
+                &["direct Error::Invalid"][..],
+            ),
+            (
+                "let internal = || Status::internal(\"x\");\nErr(internal())",
+                &["direct Status|Status::Internal|Status::internal"],
+            ),
+            (
+                "let wrapped = || Outer::V(Inner::X);\nErr(wrapped())",
+                &["direct Inner::X|Outer::V"],
+            ),
+            (
+                "let pick = || if c { Error::A } else { Error::B };\nErr(pick())",
+                &["direct Error::A", "direct Error::B"],
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), expected, "`{body}`");
+        }
+        let anyhow_factory = "fn subject() -> anyhow::Result<()> {\nlet failed = || \
+                              anyhow!(\"failed\");\nErr(failed())\n}";
+        assert_eq!(obligations_of(anyhow_factory), ["direct anyhow::Error"]);
+    }
+
+    #[test]
+    fn mapped_calls_of_error_factories_keep_their_as_clause() {
+        for (body, expected) in [
+            (
+                "let too_large = || Error::TooLarge { max };\nread_size().map_err(|_| \
+                 too_large())?;\nOk(())",
+                "either read_size Error::TooLarge",
+            ),
+            (
+                "let too_large = |_| Error::TooLarge { max \
+                 };\nread_size().map_err(too_large)?;\nOk(())",
+                "either read_size Error::TooLarge",
+            ),
+            (
+                "let io = |e| Error::Io(e);\nload().map_err(io)?;\nOk(())",
+                "either load Error::Io",
+            ),
+            (
+                "let too_large = || Error::TooLarge { max };\nread_bounded(max, \
+                 too_large)?;\nOk(())",
+                "forward read_bounded",
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
+    fn error_factory_parameters_hide_outer_bindings() {
+        for (body, expected) in [
+            (
+                "let e = Error::A;\nlet wrap = |e| Error::Wrap(e);\nErr(wrap(x))",
+                "direct Error::Wrap",
+            ),
+            (
+                "let e = Error::A;\nlet wrap = |e| Error::Wrap(e);\nload().map_err(wrap)?;\nOk(())",
+                "either load Error::Wrap",
+            ),
+            (
+                "let e = Error::A;\nlet pass = |e| e;\nErr(pass(x))",
+                "helper-error pass ?",
+            ),
+            (
+                "let wrap = |e| {\nlet e = Error::B;\ne\n};\nErr(wrap(x))",
+                "direct Error::B",
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), [expected], "`{body}`");
+        }
+    }
+
+    #[test]
+    fn shadowed_error_factories_are_no_factories() {
+        const FACTORY: &str = "let too_large = || Error::TooLarge { max };\n";
+        for body in [
+            "{factory}let too_large = other();\nErr(too_large())",
+            "{factory}too_large = other;\nErr(too_large())",
+            "{factory}match x {\nSome(too_large) => Err(too_large()),\nNone => Ok(()),\n}",
+            "{factory}let f = |too_large| Err(too_large());\nf(1)",
+            "{\n{factory}}\nErr(too_large())",
+        ] {
+            let with_factory = subject(&body.replace("{factory}", FACTORY));
+            let without_factory = subject(&body.replace("{factory}", ""));
+            assert_eq!(
+                obligations_of(&with_factory),
+                obligations_of(&without_factory),
+                "`{body}`"
+            );
+            assert_eq!(
+                sites_of(&with_factory),
+                sites_of(&without_factory),
+                "`{body}`"
+            );
+            assert_eq!(
+                obligations_of(&with_factory),
+                ["helper-error too_large ?"],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn closures_that_build_no_error_are_no_factories() {
+        for closure in [
+            "|| make()",
+            "|| self.invalid()",
+            "|e| e",
+            "|| \"msg\"",
+            "|| async { Error::A }",
+            "|| Err(Error::A)",
+        ] {
+            let source_text = subject(&format!("let mk = {closure};\nx.ok_or_else(mk)?;\nOk(())"));
+            assert_eq!(
+                obligations_of(&source_text),
+                Vec::<String>::new(),
+                "`{closure}`"
+            );
+            assert_eq!(
+                descriptions_of(&source_text),
+                ["`x.ok_or_else(..)?` forwards an error that `mk` builds"],
+                "`{closure}`"
+            );
+            if closure.contains("Err(") {
+                continue;
+            }
+            let source_text = subject(&format!("let mk = {closure};\nErr(mk(x))"));
+            assert_eq!(
+                obligations_of(&source_text),
+                ["helper-error mk ?"],
+                "`{closure}`"
+            );
+        }
+        let factory_of_factory = subject("let a = || Error::A;\nlet b = || a();\nErr(b())");
+        assert_eq!(obligations_of(&factory_of_factory), ["helper-error b ?"]);
+    }
+
+    #[test]
+    fn calls_of_error_factories_bound_with_let_return_their_errors() {
+        let source_text = subject(
+            "let too_large = || Error::TooLarge { max };\nlet error = too_large();\nif a \
+             {\nreturn Err(error);\n}\nOk(())",
+        );
+        assert_eq!(obligations_of(&source_text), ["direct Error::TooLarge"]);
+        assert_eq!(sites_of(&source_text), Vec::<String>::new());
+        for body in [
+            "let r = open();\nmatch r {\nErr(e) => return Err(e),\nOk(v) => Ok(v),\n}",
+            "let r = open();\nr?;\nOk(())",
+        ] {
+            let source_text = subject(&format!("let open = || Store::open(p);\n{body}"));
+            assert_eq!(
+                obligations_of(&source_text),
+                ["forward Store::open"],
+                "`{body}`"
+            );
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
     fn try_join_async_operands_run_in_place() {
         let source_text = subject(
             "tokio::try_join!(async { load().await }, async { self.pending?; Ok(()) })?;\nOk(())",
@@ -11978,13 +12194,10 @@ mod tests {
         );
         assert_eq!(sites_of(source_text), Vec::<String>::new());
         let closure = subject(
-            "let invalid = |reason| Error::Invalid { reason };\nif a {\nreturn \
-             Err(invalid(Reason::A));\n}\nparse().map_err(invalid)?;\nOk(())",
+            "let invalid = |reason| self.invalid(reason);\nif a {\nreturn \
+             Err(invalid(Reason::A));\n}\nOk(())",
         );
-        assert_eq!(
-            obligations_of(&closure),
-            ["helper-error invalid ?", "either parse Error::Invalid"]
-        );
+        assert_eq!(obligations_of(&closure), ["helper-error invalid ?"]);
         assert_eq!(sites_of(&closure), Vec::<String>::new());
     }
 
