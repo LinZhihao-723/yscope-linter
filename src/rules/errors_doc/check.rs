@@ -7786,4 +7786,53 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn operator_errors_in_return_positions_are_documented_by_the_fns_error_type() {
+        let source_text = concat!(
+            "/// Reserves the usage.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Usage`] if the total is over the limit.\n",
+            "pub fn reserve(reserved: Usage, usage: Usage, limit: Usage) -> Result<(), Usage> {\n",
+            "    let total = reserved + usage;\n",
+            "    if total > limit {\n",
+            "        return Err(total);\n",
+            "    }\n",
+            "    if usage.is_negative() {\n",
+            "        return Err(-usage);\n",
+            "    }\n",
+            "    Err(limit - reserved)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn operator_error_needs_the_head_of_the_fns_error_type() {
+        let source_text = concat!(
+            "/// Reserves the usage.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn reserve(reserved: Usage, usage: Usage) -> Result<(), Usage> {\n",
+            "    check(usage)?;\n",
+            "    let total = reserved + usage;\n",
+            "    Err(total)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:5: `reserve` returns [`Usage`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Usage`] if ...\"",
+            ]
+        );
+    }
 }

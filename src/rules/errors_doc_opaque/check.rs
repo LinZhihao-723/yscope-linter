@@ -1542,4 +1542,62 @@ mod tests {
         );
         assert_eq!(checked(source_text), Vec::<String>::new());
     }
+
+    #[test]
+    fn operator_errors_in_return_positions_are_no_sites() {
+        let source_text = concat!(
+            "/// Reserves the usage.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Usage`] if the total is over the limit.\n",
+            "pub fn reserve(reserved: Usage, usage: Usage, limit: Usage) -> Result<(), Usage> {\n",
+            "    let total = reserved + usage;\n",
+            "    if total > limit {\n",
+            "        return Err(total);\n",
+            "    }\n",
+            "    if usage.is_negative() {\n",
+            "        return Err(-usage);\n",
+            "    }\n",
+            "    Err(limit - reserved)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn operator_errors_at_question_marks_and_converted_stay_sites() {
+        let source_text = concat!(
+            "/// Reserves the usage.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn reserve(reserved: Usage, usage: Usage) -> Result<(), Error> {\n",
+            "    check(usage)?;\n",
+            "    let total = reserved + usage;\n",
+            "    if total.is_over() {\n",
+            "        Err(reserved + usage)?;\n",
+            "    }\n",
+            "    Err(total.into())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:9: `Err(..)` returns an error whose source can't be traced, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+                "14:5: `Err(total.into())` returns `total`, whose source can't be traced, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+            ]
+        );
+    }
 }

@@ -363,6 +363,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         call_bindings: HashMap::new(),
         spawned_bindings: HashMap::new(),
         scope_result_bindings: HashMap::new(),
+        operator_bindings: HashSet::new(),
         sink_bindings: HashSet::new(),
         builder_bindings: HashMap::new(),
         in_place_bindings: HashSet::new(),
@@ -661,6 +662,7 @@ struct NameBindings {
     call: Option<CallBinding>,
     spawned: Option<SpawnedTask>,
     scope_result: Option<ScopeResult>,
+    is_operator: bool,
     is_sink: bool,
     is_in_place: bool,
     builder: Option<&'static str>,
@@ -1164,6 +1166,11 @@ struct BodyScanner<'context, 'ast> {
     /// name in a return position unwraps the scope, as the task's result does.
     scope_result_bindings: HashMap<String, ScopeResult>,
 
+    /// The names bound with `let name = <operator expression>;`, such as `total` in
+    /// `let total = reserved + usage;`, as [`is_operator_expr`] decides, whose value builds the
+    /// fn's error where `Err(name)` returns it, as [`Self::record_err_call`] describes.
+    operator_bindings: HashSet<String>,
+
     /// The names among [`Self::call_bindings`] bound with `let name = <sink call>;`, such as a
     /// `.collect()`, whose errors come from the items that the sink gathers, not from the sink.
     /// Other names don't take their binding over, as [`Self::forwarding_scrutinee`] and
@@ -1198,8 +1205,9 @@ struct BodyScanner<'context, 'ast> {
     /// closure's first `|`.
     closure_contexts: HashMap<Position, ClosureContext>,
 
-    /// The positions of `Err(..)` calls and anyhow macros that pass on a binding whose forwarding
-    /// is already recorded.
+    /// The positions of `Err(..)` calls and anyhow macros whose errors are already recorded: those
+    /// that pass on a binding whose forwarding is recorded, and those that build the fn's own
+    /// error, as [`Self::builds_own_error`] decides.
     forwarded_sites: HashSet<Position>,
 
     /// The calls whose error the `Err(binding)` pattern of the enclosing `match` arms and `if let`
@@ -2667,8 +2675,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// across `query = query.bind(..)`, and a call binding assigned a call of the same callee with
     /// the same error adaptor, as [`CallBinding::is_same_call`] decides, such as the
     /// `result = attempt();` of a retry loop. A binding assigned another value is untraced from
-    /// then on: it is bound to no closure, fn path, error, call or task result, and a spawned
-    /// task's handle no longer traces to its spawn call.
+    /// then on: it is bound to no closure, fn path, error, call, task result or operator
+    /// expression, and a spawned task's handle no longer traces to its spawn call.
     fn record_assignment(&mut self, expr_assign: &syn::ExprAssign) {
         let syn::Expr::Path(expr_path) = peel_parens(&expr_assign.left) else {
             return;
@@ -2697,6 +2705,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.helper_error_bindings.remove(&name);
         self.call_bindings.remove(&name);
         self.scope_result_bindings.remove(&name);
+        self.operator_bindings.remove(&name);
         self.sink_bindings.remove(&name);
         self.err_binding_calls.remove(&name);
         if let Some(spawned_task) = self.spawned_bindings.get_mut(&name) {
@@ -4831,6 +4840,19 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if self.record_err_helper_call(arg, position, site) {
             return;
         }
+        if self.builds_own_error(arg, site)
+            && let Some(own_error_type) = &self.fn_item.own_error_type
+        {
+            let error = Spellings::of_error(own_error_type.clone(), Some(own_error_type.clone()));
+            let kind = ObligationKind::Direct {
+                error,
+                mapping: Mapping::Unchanged,
+            };
+            self.record(kind, position, false);
+            self.forwarded_sites.insert(position);
+            self.opaque_sites.remove(&position);
+            return;
+        }
         let error_set = self.classify_error(arg, HelperMode::Builder);
         let factory_conversion = self.factory_conversion(arg);
         let converts = is_conversion(arg) || factory_conversion.is_some() || site.is_try();
@@ -4854,6 +4876,28 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let description = format!("{shown} returns {}", self.site_origin(arg));
             self.record_opaque(position, site, true, description);
         }
+    }
+
+    /// # Returns
+    ///
+    /// Whether the argument `arg` of an `Err(..)` whose value leaves the fn at `site` builds the
+    /// fn's own error in place: `arg` is an operator expression, as [`is_operator_expr`] decides,
+    /// or a name bound to one, as [`Self::operator_bindings`] holds them, and the `Err(..)` is in
+    /// a return position of the fn itself, not at a `?` or in a scope being unwrapped, so that no
+    /// conversion follows and the compiler fixes the value's type to the fn's error type.
+    fn builds_own_error(&self, arg: &syn::Expr, site: Site) -> bool {
+        let is_operator = is_operator_expr(arg)
+            || matches!(
+                peel_parens(arg),
+                syn::Expr::Path(expr_path) if expr_path.path.get_ident().is_some_and(
+                    |ident| self.operator_bindings.contains(&ident.to_string())
+                )
+            );
+        is_operator
+            && !site.is_try()
+            && self.nested_scopes.is_empty()
+            && self.unwrapping.is_empty()
+            && self.exit_adaptor == BoundAdaptor::None
     }
 
     /// # Returns
@@ -5399,6 +5443,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             call: self.call_bindings.remove(name),
             spawned: self.spawned_bindings.remove(name),
             scope_result: self.scope_result_bindings.remove(name),
+            is_operator: self.operator_bindings.remove(name),
             is_sink: self.sink_bindings.remove(name),
             is_in_place: self.in_place_bindings.remove(name),
             builder: self.builder_bindings.remove(name),
@@ -5435,6 +5480,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
             self.sink_bindings.insert(name.clone());
         } else {
             self.sink_bindings.remove(&name);
+        }
+        if bindings.is_operator {
+            self.operator_bindings.insert(name.clone());
+        } else {
+            self.operator_bindings.remove(&name);
         }
         if bindings.is_in_place {
             self.in_place_bindings.insert(name);
@@ -6130,6 +6180,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     self.call_bindings
                         .insert(name, CallBinding::unadapted(callee));
                 }
+            } else if is_operator_expr(init)
+                && is_immutable_ident(&local.pat)
+                && local_init.diverge.is_none()
+            {
+                self.operator_bindings.insert(name);
             } else if let Some(helper) = self.helper_callee(init) {
                 if matches!(
                     self.record_helper_binding(name.clone(), init, helper),
@@ -7046,6 +7101,21 @@ fn is_diverging(expr: &syn::Expr) -> bool {
             Some(syn::Stmt::Macro(stmt_macro)) => is_diverging_macro(&stmt_macro.mac),
             _ => false,
         },
+        _ => false,
+    }
+}
+
+/// # Returns
+///
+/// Whether `expr`, after peeling parentheses, is an operator expression: a binary one, such as
+/// `a + b`, or a negation, `-a` or `!a`, of anything but a literal.
+fn is_operator_expr(expr: &syn::Expr) -> bool {
+    match peel_parens(expr) {
+        syn::Expr::Binary(_) => true,
+        syn::Expr::Unary(expr_unary) => {
+            matches!(expr_unary.op, syn::UnOp::Neg(_) | syn::UnOp::Not(_))
+                && !matches!(peel_parens(&expr_unary.expr), syn::Expr::Lit(_))
+        }
         _ => false,
     }
 }
@@ -15357,5 +15427,62 @@ mod tests {
                 "{source_text}"
             );
         }
+    }
+
+    #[test]
+    fn operator_errors_in_return_positions_build_the_fns_own_error() {
+        for (body, expected) in [
+            ("Err(a + b)", vec!["2:1 direct Error"]),
+            (
+                "if a { return Err(-b); }\nErr(!c)",
+                vec!["2:15 direct Error", "3:1 direct Error"],
+            ),
+            (
+                "let total = a + b;\nreturn Err(total);",
+                vec!["3:8 direct Error"],
+            ),
+            ("async { Err(a + b) }.await", vec!["2:9 direct Error"]),
+            (
+                "return async { Err(a + b) }.await;",
+                vec!["2:16 direct Error"],
+            ),
+            (
+                "match x { Some(v) => Ok(v), None => Err(a + b) }",
+                vec!["2:37 direct Error"],
+            ),
+            ("Err(a + b).map(f)", vec!["2:1 direct Error"]),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(positioned_obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
+        for (source_text, expected) in [
+            (subject("Err(a + b)?;\nOk(())"), vec!["2:1"]),
+            (subject("Err((a + b).into())"), vec!["2:1"]),
+            (subject("Err(*e)"), vec!["2:1"]),
+            (subject("let mut total = a + b;\nErr(total)"), vec!["3:1"]),
+            (
+                subject("let total = a + b;\nErr(total)?;\nOk(())"),
+                vec!["3:1"],
+            ),
+            (subject("let f = || Err(a + b);\nf()"), vec!["2:12"]),
+            (subject("run(|| Err(a + b))?;\nOk(())"), vec!["2:8"]),
+            (
+                subject("let h = tokio::spawn(async move { Err(a + b) });\nh.await?"),
+                vec!["2:35"],
+            ),
+            (
+                "fn subject() -> Result<(), impl Debug> {\n    Err(a + b)\n}".to_owned(),
+                vec!["2:5"],
+            ),
+        ] {
+            assert!(
+                !obligations_of(&source_text).contains(&"direct Error".to_owned()),
+                "{source_text}"
+            );
+            assert_eq!(sites_of(&source_text), expected, "{source_text}");
+        }
+        assert_eq!(obligations_of(&subject("Err(-1)")), Vec::<String>::new());
+        assert_eq!(sites_of(&subject("Err(-1)")), Vec::<String>::new());
     }
 }
