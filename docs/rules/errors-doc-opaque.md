@@ -104,17 +104,17 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 | `?` on a variable, a parameter, a field, an index or a dereference, also behind a [future wrapper](errors-doc.md#future-wrappers) | `res?`, `self.pending?`, `Box::pin(self.fut).await?` |
 | A returned variable, field, index or dereference | `result` at the fn's tail |
 | An awaited task that `errors-doc` can't trace to its spawn call, with its join error | `handle.await?` on a parameter, a field or an item of a collection, `Listener::spawn(a, b).await?` |
-| The outer `?` of `x??`, except for `timeout(..)` and a traced task | `handle.await??` on an untraced handle |
+| The outer `?` of `x??`, except for `timeout(..)`, also run by `block_on(..)`, and a traced task, also run by a timeout | `handle.await??` on an untraced handle |
 | The outer `?` of a traced task that runs what `errors-doc` can't name, such as a field, an imported fn named by an unqualified path, a fn of a nested module or a local binding | `tokio::task::spawn_blocking(compute).await??` with a `compute` of `#[cfg(test)] mod tests` |
 | A returned `x?`, whose value is the `Result` inside `x`, except for `timeout(..)`, a traced task and `Err(..)?` | `handle.await.map_err(Error::Join)?` at the fn's tail, on an untraced handle |
 | A call whose callee can't be named | `(self.callback)(..)?` |
 | A `try_join!` future that isn't a call, a macro or an async block | `fut` in `tokio::try_join!(fut, load())?` |
 | `?` on a `select!` or a `try_join!` whose arguments the rule can't parse | `tokio::select! { .. }?` |
 | A `?` in a macro whose arguments the rule can't parse | `tracing::info!(id = ?id, "{}", load()?)` |
-| `Err(..)` of a value, or of a converted value | `Err(e)`, `Err(e.into())` |
+| `Err(..)` of a value, or of a converted value, other than an operator expression returned from the fn | `Err(e)`, `Err(e.into())`, `Err(a + b)?` |
 | An adaptor on a value that the rule can't resolve | `x.map_err(to_status)?`, `value.context("..")?`, `x.ok_or(e)?` |
 | A sink whose items the rule can't trace | `items.collect::<Result<Vec<_>, _>>()?` |
-| A value method that may return the receiver, except `.expect(..)` and `.unwrap()` on a traced join | `cached.clone()?`, `x.unwrap_or(y)?` |
+| A value method that may return the receiver, except `.expect(..)` and `.unwrap()` on a traced join, also bound with `let` | `cached.clone()?`, `x.unwrap_or(y)?` |
 
 Sites are reported at every depth of the fn's body:
 
@@ -130,9 +130,10 @@ Sites are reported at every depth of the fn's body:
   tasks](errors-doc.md#spawned-tasks) describes. Their errors leave the fn, unless the closure
   declares a return type that isn't a `Result`, such as `|| -> Ctx { .. }`. So do the in-place
   scopes bound with `let`, such as `let r = async { .. }.await;`, `let r = (|| { .. })();` or
-  `let r = inner(1);` of a `let` closure `inner`, when a later `r?`, `return r` or tail `r` passes
-  the value on, under error adaptors such as `.context(..)` but not `.map_err(..)`, and for a `let`
-  closure's call, not `.context(..)` or `.with_context(..)` either. The binding itself is then no
+  `let r = inner(1);` of a `let` closure `inner`, and the plain blocks bound with `let` without
+  `mut`, such as `let r = { .. };`, when a later `r?`, `return r` or tail `r` passes the value on,
+  under error adaptors such as `.context(..)` but not `.map_err(..)`, and for a `let` closure's call
+  and a plain block, not `.context(..)` or `.with_context(..)` either. The binding itself is then no
   site. A later `let`, `for`, `if let`, `while let` or `match` arm that binds `r` again hides the
   first binding where its own binding is in scope, except a `let` that passes `r` on under those
   adaptors, such as `let r = r.map(..);`, which keeps it. A value that leaves only through
@@ -203,6 +204,20 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
   `match` on a call that diverges otherwise: `let Err(e) = load() else { return Ok(()) }; Err(e)`,
   `let e = match load() { Ok(v) => return Ok(v), Err(e) => e }; Err(e)`.
 * An awaited callable parameter: `fut.await?` with `fut: impl Future<Output = Result<..>>`.
+* A variable bound with `let` without `mut` to a value that is always `Ok(..)`, also as a block's
+  tail or in every branch of an `if` with an `else` or of a `match` that doesn't diverge:
+  `let len = Ok(items.len()); len?`.
+* An operator expression that `Err(..)` returns from the fn without `?`, also through a `let`
+  binding without `mut`: a tail `Err(limit - reserved)`, `return Err(total);` after
+  `let total = reserved + usage;`.
+* A call of a type's constructor fn bound with `let`:
+  `let to_decode_error = DecodeError::new; Err(to_decode_error(e))`.
+* The result of a traced task, bound with `let` or under a timeout: `let r = h.await.expect(..); r`,
+  `let r = h.await?; r?`, and the third `?` of `timeout(d, h).await???`.
+* The `Ok(r)` of a `match` arm or an `if let` on a timeout of a future that `errors-doc` traces:
+  `match timeout(d, async { .. }).await { Ok(r) => r?, Err(_) => .. }`.
+* A call of `context` or `with_context` with no argument or several, such as a same-file
+  `self.context()?`, which forwards the method.
 * A [future wrapper](errors-doc.md#future-wrappers) around a call, a variable bound to one or a
   callable parameter: `Box::pin(load()).await?`, `let f = std::pin::pin!(load()); f.await?`,
   `let f = load(); Box::pin(f).await?`, `Box::pin(fut).await?`, and the inner `?` of a wrapped
@@ -392,6 +407,13 @@ The rule is new and runs by default. To migrate a workspace:
 7. Remove `## Forwarded from values` where the fn has no confirmed site at its own depth, or
    confirm the sites whose errors it documents.
 
+`errors-doc` traces the sources of more sites than it used to: a task handle run by a timeout, a
+plain block or a value that is always `Ok(..)` bound with `let`, a type's constructor fn bound with
+`let`, an operator expression returned in `Err(..)`, the `Ok(r)` of a timeout, a bound task result
+and a `context()` call that isn't anyhow's. The confirmations of those sites are then reported as
+unused (`LNT003`), and a `## Forwarded from values` subsection that only they needed, such as one
+that said there are none, as unneeded: remove both, and add the bullets that `errors-doc` asks for.
+
 ## Known limits and when to suppress
 
 * Statements inside macro bodies, such as `select!` and `stream!`, aren't statement units for
@@ -424,7 +446,13 @@ The rule is new and runs by default. To migrate a workspace:
 * A call of a callback in a field, such as `(self.on_archive)(..)?`, is an opaque site.
 * A `let` of an `if` or a `match` whose branches are different calls isn't a binding of the calls,
   so `r` after `let r = if c { a() } else { b() };` is an opaque site. Return the calls from the
-  branches, or apply `?` in them.
+  branches, or apply `?` in them. So is `r` after a `let mut` of a plain block or of a value that is
+  always `Ok(..)`, after a `let` of a labeled block, and after a `let` of an `if` with a branch that
+  isn't `Ok(..)`, as in `let r = if c { Ok(1) } else { load() };`.
+* The `Ok(r)` of a `match` or an `if let` on a timeout is an opaque site when the future is a task
+  handle, a field or a parameter, as in
+  `match timeout(d, &mut self.reply).await { Ok(r) => r?, .. }`, and when the pattern is nested, as
+  in `Ok(Ok(v))`, or a `let`-`else`.
 * A method of an error received as a value, such as `Err(error.in_archive(..))` after
   `if let Some(error) = run.error.take()`, is an opaque site.
 * `.ok_or_else(f)` with a `let` closure `f` that isn't an
