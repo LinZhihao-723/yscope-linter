@@ -1227,4 +1227,51 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn let_bound_join_results_of_traced_tasks_are_no_sites() {
+        let source_text = concat!(
+            "/// Loads the record in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_in_task() -> Result<Record, Error> {\n",
+            "    let failure = tokio::spawn(async move { load().await });\n",
+            "    let r = failure.await.expect(\"no panic\");\n",
+            "    r\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn let_bound_join_results_of_untraced_handles_stay_sites() {
+        let source_text = concat!(
+            "/// Waits for the task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub async fn wait(handle: JoinHandle<Result<Record, Error>>) -> Result<Record, \
+             Error> {\n",
+            "    check()?;\n",
+            "    let r = handle.await.expect(\"no panic\");\n",
+            "    r\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:5: `r` returns `r`, bound from `handle.await.expect(..)`, which `errors-doc` \
+                 can't attribute; confirm that `# Errors` documents its errors with `// \
+                 yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its \
+                 source, such as with `.map_err(..)`",
+            ]
+        );
+    }
 }

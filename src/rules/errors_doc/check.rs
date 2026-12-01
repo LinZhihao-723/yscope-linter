@@ -7410,4 +7410,49 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn let_bound_join_result_under_expect_needs_no_other_bullet() {
+        let source_text = concat!(
+            "/// Loads the record in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_in_task() -> Result<Record, Error> {\n",
+            "    let failure = tokio::spawn(async move { load().await });\n",
+            "    let r = failure.await.expect(\"no panic\");\n",
+            "    r\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn let_bound_join_result_needs_the_bullets_of_what_the_task_runs() {
+        let source_text = concat!(
+            "/// Loads the record in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub async fn load_in_task() -> Result<Record, Error> {\n",
+            "    check()?;\n",
+            "    let failure = tokio::spawn(async move { load().await });\n",
+            "    let r = failure.await.unwrap();\n",
+            "    r\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:45: `load_in_task` forwards errors from `load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
 }

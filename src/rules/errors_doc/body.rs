@@ -362,6 +362,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         helper_error_bindings: HashMap::new(),
         call_bindings: HashMap::new(),
         spawned_bindings: HashMap::new(),
+        scope_result_bindings: HashMap::new(),
         sink_bindings: HashSet::new(),
         builder_bindings: HashMap::new(),
         in_place_bindings: HashSet::new(),
@@ -647,6 +648,7 @@ struct NameBindings {
     helper_error: Option<HelperErrorBinding>,
     call: Option<CallBinding>,
     spawned: Option<SpawnedTask>,
+    scope_result: Option<ScopeResult>,
     is_sink: bool,
     is_in_place: bool,
     builder: Option<&'static str>,
@@ -923,6 +925,18 @@ struct SpawnedTask {
     task_source: Option<TaskSource>,
 }
 
+/// The result of a traced task that runs a closure or an async block of the body, bound with `let`,
+/// as [`BodyScanner::scope_result_bindings`] keeps it.
+#[derive(Debug, Clone)]
+struct ScopeResult {
+    /// The position of the closure's first `|` or of the async block's `async`.
+    position: Position,
+
+    /// The error adaptor that maps the scope's error before the name gets it, such as the
+    /// `.map_err(..)` of `let r = handle.await.expect(..).map_err(f);`.
+    adaptor: BoundAdaptor,
+}
+
 /// The binding that `let name = init;` keeps when `init` is a future wrapper around `name` itself,
 /// as [`BodyScanner::rewrapped_binding`] finds it.
 enum RewrappedBinding {
@@ -1130,6 +1144,11 @@ struct BodyScanner<'context, 'ast> {
     /// return position fails with a join error of a fixed head, and with what it runs. `?` turns
     /// the join errors of the others into some unknown variant of the fn's error type.
     spawned_bindings: HashMap<String, SpawnedTask>,
+
+    /// The results of the traced tasks that run a closure or an async block of the body, bound
+    /// with `let`, by name, such as `r` in `let r = handle.await.expect(..);`. A use of such a
+    /// name in a return position unwraps the scope, as the task's result does.
+    scope_result_bindings: HashMap<String, ScopeResult>,
 
     /// The names among [`Self::call_bindings`] bound with `let name = <sink call>;`, such as a
     /// `.collect()`, whose errors come from the items that the sink gathers, not from the sink.
@@ -2276,15 +2295,29 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Finds the result of a traced task in `expr`, after peeling error adaptors: the value of a
     /// traced join, as [`Self::traced_join`] finds it, under `?`, `.expect(..)` or `.unwrap()`,
-    /// such as `handle.await?` in `handle.await??`.
+    /// such as `handle.await?` in `handle.await??`, or a variable bound to the result of a task
+    /// that runs a closure or an async block, as [`Self::scope_result_bindings`] keeps it.
     ///
     /// # Returns
     ///
     /// [`None`] if `expr` isn't such a result, or else a tuple containing:
     ///
     /// * What the task runs.
-    /// * The outermost error adaptor of `expr`, which maps the task's error.
+    /// * The outermost error adaptor of `expr`, which maps the task's error, composed over the
+    ///   adaptor of a bound result.
     fn joined_task(&self, expr: &syn::Expr) -> Option<(TaskSource, BoundAdaptor)> {
+        if let syn::Expr::Path(expr_path) = peel_join_adaptors(expr)
+            && let Some(ident) = expr_path.path.get_ident()
+            && let Some(scope_result) = self.scope_result_bindings.get(&ident.to_string())
+        {
+            let task = TaskSource::Scope {
+                position: scope_result.position,
+            };
+            let adaptor = self
+                .bound_adaptor(expr, false)
+                .compose(scope_result.adaptor.clone());
+            return Some((task, adaptor));
+        }
         let joined = match peel_join_adaptors(expr) {
             syn::Expr::Try(expr_try) => &*expr_try.expr,
             syn::Expr::MethodCall(method_call)
@@ -2610,8 +2643,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// across `query = query.bind(..)`, and a call binding assigned a call of the same callee with
     /// the same error adaptor, as [`CallBinding::is_same_call`] decides, such as the
     /// `result = attempt();` of a retry loop. A binding assigned another value is untraced from
-    /// then on: it is bound to no closure, fn path, error or call, and a spawned task's handle no
-    /// longer traces to its spawn call.
+    /// then on: it is bound to no closure, fn path, error, call or task result, and a spawned
+    /// task's handle no longer traces to its spawn call.
     fn record_assignment(&mut self, expr_assign: &syn::ExprAssign) {
         let syn::Expr::Path(expr_path) = peel_parens(&expr_assign.left) else {
             return;
@@ -2639,6 +2672,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.error_bindings.remove(&name);
         self.helper_error_bindings.remove(&name);
         self.call_bindings.remove(&name);
+        self.scope_result_bindings.remove(&name);
         self.sink_bindings.remove(&name);
         self.err_binding_calls.remove(&name);
         if let Some(spawned_task) = self.spawned_bindings.get_mut(&name) {
@@ -5277,6 +5311,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             helper_error: self.helper_error_bindings.remove(name),
             call: self.call_bindings.remove(name),
             spawned: self.spawned_bindings.remove(name),
+            scope_result: self.scope_result_bindings.remove(name),
             is_sink: self.sink_bindings.remove(name),
             is_in_place: self.in_place_bindings.remove(name),
             builder: self.builder_bindings.remove(name),
@@ -5304,6 +5339,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
             bindings.err_binding_call,
         );
         restore_binding(&mut self.spawned_bindings, &name, bindings.spawned);
+        restore_binding(
+            &mut self.scope_result_bindings,
+            &name,
+            bindings.scope_result,
+        );
         if bindings.is_sink {
             self.sink_bindings.insert(name.clone());
         } else {
@@ -5655,6 +5695,27 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
+    /// Binds `name` to the result of a traced task that runs `task`, mapped by `adaptor`: to the
+    /// closure or the async block in [`Self::scope_result_bindings`], or to the call in
+    /// [`Self::call_bindings`], with `adaptor` composed over the call's own. An unknown task binds
+    /// nothing.
+    fn bind_task_result(&mut self, name: String, task: TaskSource, adaptor: BoundAdaptor) {
+        match task {
+            TaskSource::Scope { position } => {
+                self.scope_result_bindings
+                    .insert(name, ScopeResult { position, adaptor });
+            }
+            TaskSource::Call { call_binding } => {
+                let call_binding = CallBinding {
+                    adaptor: adaptor.compose(call_binding.adaptor.clone()),
+                    ..call_binding
+                };
+                self.call_bindings.insert(name, call_binding);
+            }
+            TaskSource::Unknown => {}
+        }
+    }
+
     /// # Returns
     ///
     /// The binding that the initializer `local_init` keeps for `name` in `let name = init;`, where
@@ -5875,6 +5936,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let is_typed = matches!(local.pat, syn::Pat::Type(_));
             let fn_path_binding = self.fn_path_binding(&local_init.expr);
             let rewrapped_binding = self.rewrapped_binding(&name, local_init);
+            let task_result = local_init
+                .diverge
+                .is_none()
+                .then(|| self.joined_task(&local_init.expr))
+                .flatten();
             let earlier_bindings = self.take_bindings(&name);
             let continues_in_place =
                 earlier_bindings.is_in_place && passes_binding_on(local, &name);
@@ -5889,6 +5955,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 self.spawned_bindings.insert(name, spawned_task);
             } else if let Some(spawned_task) = self.spawned_task(init) {
                 self.spawned_bindings.insert(name, spawned_task);
+            } else if let Some((task, adaptor)) = task_result {
+                self.bind_task_result(name, task, adaptor);
             } else if let syn::Expr::Closure(closure) = peel_borrowed_future_wrappers(init) {
                 self.record_closure_binding(name, closure);
             } else if let Some(RewrappedBinding::Call(call_binding)) = rewrapped_binding {
@@ -14728,6 +14796,72 @@ mod tests {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), ["forward timeout"], "{body}");
             assert_eq!(sites_of(&source_text).len(), 2, "{body}");
+        }
+    }
+
+    #[test]
+    fn let_bound_results_of_traced_joins_forward_what_the_task_runs() {
+        for (body, expected) in [
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet r = h.await.expect(\"no \
+                 panic\");\nr",
+                vec!["2:35 forward load"],
+            ),
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet r = \
+                 h.await.unwrap();\nr?;\nOk(())",
+                vec!["4:2 forward load"],
+            ),
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet r = h.await?;\nr",
+                vec!["3:16 direct tokio::task::JoinError", "2:35 forward load"],
+            ),
+            (
+                "let h = std::thread::spawn(|| load());\nlet r = h.join().expect(\"no panic\");\nr",
+                vec!["2:31 forward load"],
+            ),
+            (
+                "let h = tokio::spawn(work());\nlet r = h.await.expect(\"no panic\");\nr",
+                vec!["2:22 forward work"],
+            ),
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet r = h.await.expect(\"no \
+                 panic\");\nr.map_err(Error::Load)",
+                vec!["2:35 either load Error::Load"],
+            ),
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet r = h.await.expect(\"no \
+                 panic\").map_err(Error::Load);\nr?;\nOk(())",
+                vec!["4:2 either load Error::Load"],
+            ),
+            (
+                "let h = tokio::spawn(work());\nlet h = h.await.unwrap();\nh",
+                vec!["2:22 forward work"],
+            ),
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet r = \
+                 h.await.unwrap();\nlet s = r;\ns",
+                vec!["2:35 forward load"],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(positioned_obligations_of(&source_text), expected, "{body}");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "{body}");
+        }
+        for (body, expected) in [
+            (
+                "let h = tokio::spawn(self.fut);\nlet r = h.await.expect(\"no panic\");\nr",
+                "4:1",
+            ),
+            (
+                "let h = tokio::spawn(async move { load().await });\nlet mut r = \
+                 h.await.unwrap();\nr = other();\nr",
+                "5:1",
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), Vec::<String>::new(), "{body}");
+            assert_eq!(sites_of(&source_text), [expected], "{body}");
         }
     }
 }
