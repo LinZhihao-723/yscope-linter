@@ -2675,6 +2675,25 @@ name, spawned tasks, future wrappers, pass-through helpers and error factories:
   `load().map_err(wrap)?` with `let wrap = |e| Error::Wrap(e);` after `let e = Error::A;`, rewrite
   its `as` clause to the target the finding names.
 
+A section may also get new findings from the attribution of calls to their callees, from the scope
+of unqualified names and from the `as` targets of variant mappers:
+
+* For a fn path or a callable parameter passed by name to a call, as in `helper(a, b).await?`,
+  `retry(3, grpc_call, is_ok)` or `cell.get_or_try_init(Self::init).await?`, replace the
+  argument's bullet, now reported as stale, with a bullet for the callee, such as
+  ``[`OnceCell::get_or_try_init`]'s errors.``. To keep documenting the argument's errors, pass a
+  closure that calls it, as [Closures passed to a call](#closures-passed-to-a-call) describes.
+* Remove a bullet for a callable parameter that the body only mentions, such as one it stores or
+  passes to a call, unless the fn hands it to a spawn fn by name.
+* For a name that a local binding shadows, or a fn of a nested module, such as the `wrap` of
+  `for wrap in mappers { load().map_err(wrap)?; }` or a helper in `#[cfg(test)] mod tests`, write
+  the callee and `as` clause the findings name: a bullet for the binding's name or the nested fn is
+  stale, and a mapper that the rule now can't resolve needs an `as` clause with any target.
+* For a mapper that builds a tuple variant, such as
+  `.map_err(|e| WireError::Overflow(Detail::new(e)))`, replace an `as` target that names something
+  in the variant's arguments, such as ``[`Detail`]``, ``[`String`]`` or an inner variant, with the
+  variant, ``[`WireError::Overflow`]``, as the finding suggests.
+
 ## Known limits and when to suppress
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
