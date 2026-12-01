@@ -538,6 +538,11 @@ struct ClosureBinding {
     /// `|| Err(Error::A)`, which a call of the closure that isn't unwrapped returns, if there are
     /// some and all of them are known.
     value_errors: Option<Vec<Spellings>>,
+
+    /// The explicit conversion that the closure's body is, as [`BodyScanner::explicit_conversion`]
+    /// finds it, which a call of the closure as an error factory makes, such as the conversion of
+    /// `|| Outer::from(Error::A)` into `Outer`.
+    conversion: Option<Mapping>,
 }
 
 /// A `let` closure that a call by name in a return position unwrapped, with how the errors that
@@ -4373,7 +4378,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   call's error into the errors it builds, an `Either`, if they are known.
     /// * A helper given such a binding is classified by [`Self::record_err_helper_call`].
     /// * The errors its argument classifies to are returned directly. They are converted into the
-    ///   fn's own error type when the argument is converted, or when `site` is a `?`.
+    ///   fn's own error type when the argument is converted, or is a call of an error factory whose
+    ///   value is converted, as [`Self::factory_conversion`] finds it, or when `site` is a `?`.
     /// * The errors that an error-building helper call such as `Err(invalid(path))` builds, as
     ///   [`Self::builder_helper`] qualifies it, or that a call of an error factory such as
     ///   `Err(too_large())` builds, as [`Self::resolve_helper`] resolves it, are returned directly
@@ -4432,8 +4438,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         }
         let error_set = self.classify_error(arg, HelperMode::Builder);
-        let explicit = self.explicit_conversion(arg).unwrap_or(Mapping::Unchanged);
-        let converts = is_conversion(arg) || site.is_try();
+        let factory_conversion = self.factory_conversion(arg);
+        let converts = is_conversion(arg) || factory_conversion.is_some() || site.is_try();
+        let explicit = self
+            .explicit_conversion(arg)
+            .or(factory_conversion)
+            .unwrap_or(Mapping::Unchanged);
         let is_converted_value = error_set.errors.is_empty()
             && !error_set.has_unknown
             && error_set.has_value
@@ -4450,6 +4460,30 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let description = format!("{shown} returns {}", self.site_origin(arg));
             self.record_opaque(position, site, true, description);
         }
+    }
+
+    /// # Returns
+    ///
+    /// The explicit conversion of the value of the error factory that `expr` calls after peeling
+    /// `.await` and parentheses, as [`ClosureBinding::conversion`] holds it, such as the conversion
+    /// into `Outer` of `too_large()` after `let too_large = || Outer::from(Error::TooLarge);`, or
+    /// [`None`] if `expr` calls no error factory or the factory's value isn't converted.
+    fn factory_conversion(&self, expr: &syn::Expr) -> Option<Mapping> {
+        let syn::Expr::Call(call) = peel_await_and_parens(expr) else {
+            return None;
+        };
+        let syn::Expr::Path(expr_path) = peel_parens(&call.func) else {
+            return None;
+        };
+        let path = self.symbol(&expr_path.path)?;
+        if path.len() != 1 {
+            return None;
+        }
+        let closure_binding = self.closure_bindings.get(path.last())?;
+        if !closure_binding.error_set.is_built() {
+            return None;
+        }
+        closure_binding.conversion.clone()
     }
 
     /// Classifies `helper_call`, the argument of the `Err(..)` at `position` that leaves the fn at
@@ -5378,6 +5412,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             value_errors: (!value_error_set.has_value)
                 .then(|| value_error_set.into_resolved_errors())
                 .flatten(),
+            conversion: self.explicit_conversion(&closure.body),
         };
         self.facts.closure_names.insert(name.clone());
         self.closure_bindings.insert(name, closure_binding);
@@ -11040,6 +11075,63 @@ mod tests {
     }
 
     #[test]
+    fn error_factories_convert_their_errors_as_their_value_does_in_place() {
+        for (error_type, value, expected) in [
+            (
+                "Outer",
+                "Error::TooLarge.into()",
+                "direct Error::TooLarge as Outer",
+            ),
+            (
+                "Outer",
+                "Outer::from(Error::TooLarge)",
+                "direct Error::TooLarge as Outer",
+            ),
+            (
+                "Box<dyn std::error::Error>",
+                "Box::new(Error::TooLarge)",
+                "direct Error::TooLarge as Box",
+            ),
+        ] {
+            for body in [
+                "if a {\nreturn Err({e});\n}\nOk(())",
+                "Err({e})",
+                "match x {\nSome(_) => Err({e}),\nNone => Ok(()),\n}",
+                "let check = || {\nif a {\nreturn Err({e});\n}\nOk(())\n};\ncheck()",
+                "Err({e})?;\nOk(())",
+                "x.ok_or({e})?;\nOk(())",
+                "x.ok_or_else(|| {e})?;\nOk(())",
+                "let error = {e};\nErr(error)",
+            ] {
+                let in_place = format!(
+                    "fn subject() -> Result<(), {error_type}> {{\n{}\n}}",
+                    body.replace("{e}", value)
+                );
+                let with_factory = format!(
+                    "fn subject() -> Result<(), {error_type}> {{\nlet too_large = || \
+                     {value};\n{}\n}}",
+                    body.replace("{e}", "too_large()")
+                );
+                assert_eq!(
+                    obligations_of(&with_factory),
+                    obligations_of(&in_place),
+                    "`{value}` in `{body}`"
+                );
+                assert_eq!(
+                    sites_of(&with_factory),
+                    sites_of(&in_place),
+                    "`{value}` in `{body}`"
+                );
+            }
+            let source_text = format!(
+                "fn subject() -> Result<(), {error_type}> {{\nlet too_large = || \
+                 {value};\nErr(too_large())\n}}"
+            );
+            assert_eq!(obligations_of(&source_text), [expected], "`{value}`");
+        }
+    }
+
+    #[test]
     fn mapped_calls_of_error_factories_keep_their_as_clause() {
         for (body, expected) in [
             (
@@ -11155,6 +11247,17 @@ mod tests {
         }
         let factory_of_factory = subject("let a = || Error::A;\nlet b = || a();\nErr(b())");
         assert_eq!(obligations_of(&factory_of_factory), ["helper-error b ?"]);
+        for closure in [
+            "|e| if c { Error::A } else { make(e) }",
+            "|e| if c { Error::A } else { e }",
+            "|e| if c { Error::A } else { \"msg\" }",
+        ] {
+            assert_eq!(
+                obligations_of(&subject(&format!("let pick = {closure};\nErr(pick(x))"))),
+                ["helper-error pick ?"],
+                "`{closure}`"
+            );
+        }
     }
 
     #[test]

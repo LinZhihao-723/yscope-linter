@@ -306,7 +306,8 @@ its name or code.
 > * A call of an error factory in `Err(..)`, `.ok_or(..)` or `.ok_or_else(|| ..)`, or bound with
 >   `let` and returned later, as in `let error = too_large(); .. return Err(error);`, returns its
 >   error directly. So `return Err(too_large());` requires ``[`Error::TooLarge`]`` under
->   `## Returned directly`, where any head passed, and `.ok_or_else(|| too_large())?` requires it
+>   `## Returned directly`, with an `as` clause when the factory's value is a conversion, as in
+>   `let too_large = || Outer::from(Error::TooLarge);`, where any head passed, and `.ok_or_else(|| too_large())?` requires it
 >   where a head naming the error type, such as ``[`Error`]``, passed. A head that nothing else
 >   builds is now reported as stale.
 > * A factory named in `.ok_or_else(..)`, as in `x.ok_or_else(too_large)?`, returns its error

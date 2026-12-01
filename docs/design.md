@@ -1408,11 +1408,12 @@ the statement:
 
 * A closure (`let to_status = |e| ..;`), also behind the future wrappers that
   `peel_borrowed_future_wrappers` peels (`let c = Box::new(|| load());`), keeps its position, for
-  unwrapping it when it is called or passed by name to a call, and three summaries: the errors its
+  unwrapping it when it is called or passed by name to a call, and four summaries: the errors its
   body classifies to (`error_set`), with its parameters hidden (`with_bound_names`) and the `let`s
   around its value bound again (`with_value_bindings`), for use as a mapper and, when they are all
   built (`ErrorSet::is_built`), as an error factory; the callee of its value, for a call of the
-  closure; and the errors that its value returns directly (`value_errors`), when they all resolve.
+  closure; the errors that its value returns directly (`value_errors`), when they all resolve; and
+  the explicit conversion that its body is (`conversion`), for a call of it as an error factory.
   The callee comes from `callee_of`, which peels the error adaptors (see [Callees](#callees)), so
   `let create = |d| create_dir_all(d).context(..);` keeps `create_dir_all`. A call of a closure
   without a callee, such as `internal(..)` after
@@ -1561,7 +1562,9 @@ An `Err(arg)` in a return position then records:
   built errors directly, and any other helper maps the call's error, as described next.
 * The errors of a resolved error-building helper (`Err(invalid(path))`) or of an error factory
   (`Err(too_large())`) are `Direct` too. The helper can't fail, so it is never suggested or accepted
-  as a `Forwarded from calls` target.
+  as a `Forwarded from calls` target. A factory whose body is a conversion
+  (`let too_large = || Outer::from(Error::TooLarge);`) converts its errors as the conversion written
+  in place does (`factory_conversion`).
 * An error-shaped site in `opaque_sites` for a value branch, converted or not (`Err(error)`,
   `Err(error.into())`). An unresolved helper, or a variable bound to one, is a
   `HelperError { helper, error_type }` instead, which attributes the error to its helper, so it is

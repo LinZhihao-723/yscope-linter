@@ -628,10 +628,13 @@ fn start(host: &str, port: u16) -> anyhow::Result<()> {
 An error factory's parameters hide the fn's bindings of the same names in its body, so
 `|e| Error::Wrap(e)` after `let e = Error::A;` builds `Error::Wrap` alone. A later `let`, an
 assignment, a pattern or a closure parameter of the factory's name hides the factory. A closure
-whose value is a parameter, a literal, or a call of a fn or a method, such as `|| self.invalid(..)`
-or `|| invalid(..)`, isn't a factory, and its call is a helper's, as [Helpers](#helpers) describes.
-A factory that maps a call's error, as in `.map_err(|_| too_large())` or `.map_err(too_large)`,
-maps it with an `as` clause, as [The `as` clause](#the-as-clause) describes.
+whose value is a parameter, a literal, or a call of a fn or a method that isn't a constructor call
+`Type::ctor(..)`, such as `|| self.invalid(..)` or `|| invalid(..)`, isn't a factory, and its call
+is a helper's, as [Helpers](#helpers) describes. A factory whose value is a conversion, such as
+`|| Error::TooLarge.into()` or `|| Outer::from(Error::TooLarge)`, converts its error in `Err(..)` as
+the conversion written in place does, as [Conversions](#conversions) describes. A factory that maps
+a call's error, as in `.map_err(|_| too_large())` or `.map_err(too_large)`, maps it with an `as`
+clause, as [The `as` clause](#the-as-clause) describes.
 
 ```rust
 /// Checks the decompressed size.
