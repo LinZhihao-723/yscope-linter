@@ -1978,8 +1978,13 @@ wrapper method is a wrapper only around a future that the fn runs. `wrapped_futu
 `is_future` flag, and the scan sets it where it knows the value is such a future: under a `.await`
 (`peel_awaited_error_adaptors` reports one peeled under error adaptors), inside another wrapper, and
 in the future positions, which are the futures of `try_join!` (`classify_future`), `timeout(..)` and
-`block_on(..)` (`callee_in(x, true)`), what a spawned task runs, and the closure values that produce
-the futures of a sink (case 11 of [Values that leave the fn](#values-that-leave-the-fn)).
+`block_on(..)` (`callee_in(x, true)`), what a spawned task runs, the closure values that produce
+the futures of a sink (case 11 of [Values that leave the fn](#values-that-leave-the-fn)), and the
+value of a closure whose call is such a future, as in `c().await` after `let c = || x.boxed();`
+(`classify_in_place_closure` for a closure that runs in place, and `future_tail_callee` beside a
+closure binding's `tail_callee` for one that doesn't). A `match`, `if let` or `let`-`else` on an
+awaited binding, as in `match s.await { Err(e) => Err(e), .. }`, classifies the binding as a future
+too (`classify_scrutinee`).
 Elsewhere, as at a `?` or a tail that nothing awaits, `self.builder().boxed()?` forwards `boxed`. A
 `let` binding can't tell yet how its name is used, so it keeps both bindings
 (`CallBinding::unawaited`, see [Bindings](#bindings)). The fn wrappers and the macro wrapper are
@@ -1994,7 +1999,7 @@ The same peeling is used wherever the scan meets a future:
 * `callee_in`, `bound_call` and `bound_adaptor` see through wrappers, so every caller does: `let`
   bindings, adaptors, `match` and `if let` scrutinees ([Bindings](#bindings)), the futures of
   `try_join!`, `timeout(..)` and `block_on(..)`, the `and_then` and context callees and a closure's
-  `tail_callee`.
+  `tail_callee` and `future_tail_callee`.
 * `passed_async_block` peels them around an async block passed to a call ([Closures passed to
   calls](#closures-passed-to-calls)), run by `block_on(..)` or `timeout(..)` (`run_async_block`),
   or joined by `try_join!`, `passed_scope_position` and `named_closure_binding` around a closure

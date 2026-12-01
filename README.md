@@ -240,7 +240,9 @@ its name or code.
 >   adaptor maps it, so `let f = Box::pin(PreparedChild::create(s)); f.await?` requires
 >   ``[`PreparedChild::create`]'s errors.``, and `Box::pin(load()).await.map_err(Error::Io)?`
 >   requires ``[`load`]'s errors, as [`Error::Io`].``. So does a wrapper that takes its name's own
->   binding, as in `let f = load(); let f = std::pin::pin!(f); f.await?`. A bullet for the wrapper,
+>   binding, as in `let f = load(); let f = std::pin::pin!(f); f.await?`, and a closure whose value
+>   is a wrapped call, when the fn awaits the closure's call, as in
+>   `let c = || load().boxed(); c().await?`. A bullet for the wrapper,
 >   such as ``[`Box::pin`]'s errors.``, ``[`boxed`]'s errors.``, ``[`std::pin::pin!`]'s errors.``
 >   or ``[`instrument`]'s errors.``, is stale, and a finding for a tail wrapped call moves to the
 >   call's name.

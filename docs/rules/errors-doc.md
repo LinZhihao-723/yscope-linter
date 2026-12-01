@@ -1650,10 +1650,14 @@ future:
   `call` as without the wrapper;
 * around an async block that a closure returns, as in `let c = || Box::pin(async { .. });`, so
   `c().await?` is classified as for `|| async { .. }`;
+* as the value of a closure whose call the fn runs in one of these ways, as in
+  `let c = || call().boxed(); c().await?` or `(|| Box::pin(call()))().await?`;
 * in a `match` or an `if let` on the awaited value that passes the error on, as in
   `match Box::pin(call()).await { Err(e) => Err(e), .. }`;
 * among the futures of `try_join!(..)`, `timeout(..)` and `block_on(..)`, and the futures that a
-  closure produces for `try_join_all(..)` or `join_all(..)`;
+  closure produces for `try_join_all(..)` or `join_all(..)`, after `.buffered(..)` or
+  `.buffer_unordered(..)`, or for a stream's `.then(..)`, `.and_then(..)` or
+  `.try_for_each_concurrent(..)`;
 * around an async block passed to a call, as [Closures passed to a
   call](#closures-passed-to-a-call) describes;
 * around what a spawned task runs, and around an awaited task handle, as [Spawned
@@ -2457,8 +2461,9 @@ name, spawned tasks, future wrappers and pass-through helpers:
   wrapper's bullet, such as ``[`Box::pin`]'s errors.``, with a bullet for the wrapped call, with the
   `as` clause of its adaptor. For an async block that the fn awaits behind a wrapper, or passes to a
   call behind `Box::new(..)` or a tracing wrapper such as `.instrument(..)`, and for a closure
-  passed to a call or run by a task behind `Box::new(..)`, add a bullet for each call and error that
-  leaves the block or the closure, and remove a bullet for `Box::new`. For a wrapper around a value
+  passed to a call, run by a task or bound with `let` and called or passed by name behind
+  `Box::new(..)`, add a bullet for each call and error that leaves the block or the closure, and
+  remove a bullet for `Box::new` or for the closure's name. For a wrapper around a value
   that isn't a call, a binding of one or a callable parameter, such as `Box::pin(self.fut).await?`
   or `let f = Box::pin(async { .. }); f.await?`, for the bound awaited value of a wrapped binding,
   as in `let r = Box::pin(f).await; r?`, and for a closure called in place whose value is a wrapped

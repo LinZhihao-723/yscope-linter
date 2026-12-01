@@ -528,6 +528,11 @@ struct ClosureBinding {
     /// [`BodyScanner::classify_let_closure_call`] describes, forwards.
     tail_callee: Option<Callee>,
 
+    /// The callee of the closure body's tail as a future that the fn runs, which such a call
+    /// forwards where the fn runs its value as a future, as in `c().await` after
+    /// `let c = || load().boxed();`, where it is the callee of `load` rather than of `boxed`.
+    future_tail_callee: Option<Callee>,
+
     /// The errors that the closure's value returns directly, such as `Error::A` for
     /// `|| Err(Error::A)`, which a call of the closure that isn't unwrapped returns, if there are
     /// some and all of them are known.
@@ -549,6 +554,9 @@ struct LetClosureExit {
 
     /// Whether the call is the operand of a `?`, which converts the closure's errors.
     converts: bool,
+
+    /// Whether the call's value is a future that the fn runs, so the closure's value is too.
+    is_future: bool,
 
     /// Whether the call's value leaves at [`BodyScanner::unwrapped_value_site`], where a plain
     /// value of the closure is no opaque site.
@@ -821,7 +829,7 @@ struct ErrBinding {
 struct SpawnedTask {
     /// What the task runs, if the handle traces to a spawn call that [`spawn_task_arg`] traces.
     /// Assigning the handle another value ends that.
-    traced_task: Option<TaskSource>,
+    task_source: Option<TaskSource>,
 }
 
 /// The binding that `let name = init;` keeps when `init` is a future wrapper around `name` itself,
@@ -1929,7 +1937,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         }
         match operand {
-            syn::Expr::Call(call) => self.classify_call(expr, call, site),
+            syn::Expr::Call(call) => self.classify_call(expr, call, site, is_future || is_awaited),
             syn::Expr::MethodCall(method_call) => {
                 self.classify_method_call(method_call, operand, site, is_awaited);
             }
@@ -2079,7 +2087,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let spawned_task = self
             .spawned_bindings
             .get(&expr_path.path.get_ident()?.to_string())?;
-        Some((failure, spawned_task.traced_task.clone()?))
+        Some((failure, spawned_task.task_source.clone()?))
     }
 
     /// Finds the result of a traced task in `expr`, after peeling error adaptors: the value of a
@@ -2230,16 +2238,22 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
-    /// Classifies the call `call` of `expr`, whose value leaves the fn at `site`, as
-    /// [`Self::classify_fallible`] describes.
-    fn classify_call(&mut self, expr: &syn::Expr, call: &syn::ExprCall, site: Site) {
+    /// Classifies the call `call` of `expr`, whose value leaves the fn at `site` and is a future
+    /// that the fn runs if `is_future` is set, as [`Self::classify_fallible_value`] describes.
+    fn classify_call(
+        &mut self,
+        expr: &syn::Expr,
+        call: &syn::ExprCall,
+        site: Site,
+        is_future: bool,
+    ) {
         if is_err_call(call) {
             self.record_err_call(call, site);
         } else if is_ok_or_some_call(call) {
         } else if let Some(closure) = in_place_closure(call) {
-            self.classify_in_place_closure(closure, site);
+            self.classify_in_place_closure(closure, site, is_future);
         } else if let Some(closure) = self.called_let_closure(call)
-            && self.classify_let_closure_call(call, closure, site)
+            && self.classify_let_closure_call(call, closure, site, is_future)
         {
         } else if call_path_last(call)
             .is_some_and(|last| known_apis::SINK_FNS.contains(&last.as_str()))
@@ -2251,7 +2265,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             if !is_classified {
                 self.record_opaque_value(expr, site, false);
             }
-        } else if let Some(callee) = self.callee_of(peel_await_and_parens(expr)) {
+        } else if let Some(callee) = self.callee_in(peel_await_and_parens(expr), is_future) {
             self.record_forward(callee, site, Mapping::Unchanged);
         } else if let Some(errors) = self.closure_value_errors(call) {
             let position = site.position_or(span::start_position(call.span()));
@@ -2439,7 +2453,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.sink_bindings.remove(&name);
         self.err_binding_calls.remove(&name);
         if let Some(spawned_task) = self.spawned_bindings.get_mut(&name) {
-            spawned_task.traced_task = None;
+            spawned_task.task_source = None;
         }
     }
 
@@ -2454,13 +2468,24 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Classifies a closure that a call runs in place, whose value is the call's value and leaves
     /// the fn at `site`. The closure's body is visited at the current depth, so its `?`, `return`
     /// and anyhow-macro sites leave the fn too, and its value and `return` values are classified at
-    /// `site`.
-    fn classify_in_place_closure(&mut self, closure: &syn::ExprClosure, site: Site) {
+    /// `site`. The value is a future that the fn runs if `is_future` is set.
+    fn classify_in_place_closure(
+        &mut self,
+        closure: &syn::ExprClosure,
+        site: Site,
+        is_future: bool,
+    ) {
         let bound_names = closure_bound_names(closure, None);
         self.with_bound_names(bound_names, |body_scanner| {
             let outer_return_site = body_scanner.in_place_return_site.replace(site);
             body_scanner.visit_expr(&closure.body);
-            body_scanner.classify_fallible(&closure.body, site);
+            if is_future {
+                body_scanner.with_value_bindings(&closure.body, |body_scanner| {
+                    body_scanner.classify_future(closure_result(closure), site);
+                });
+            } else {
+                body_scanner.classify_fallible(&closure.body, site);
+            }
             body_scanner.in_place_return_site = outer_return_site;
         });
     }
@@ -2487,11 +2512,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Classifies `call`, a call of the `let` closure `closure` by name whose value leaves the fn
-    /// at `site`, as a closure that runs in place, which [`Self::classify_in_place_closure`]
-    /// describes. The closure's obligations are recorded at the call, as [`Self::exit_anchor`]
-    /// describes: at the `?` of a [`Site::Try`], or at the closure's name. The opaque sites that
-    /// nested scopes record at the call don't count, as [`Self::let_closure_call_positions`]
-    /// describes.
+    /// at `site` and is a future that the fn runs if `is_future` is set, as a closure that runs in
+    /// place, which [`Self::classify_in_place_closure`] describes. The closure's obligations are
+    /// recorded at the call, as [`Self::exit_anchor`] describes: at the `?` of a [`Site::Try`], or
+    /// at the closure's name. The opaque sites that nested scopes record at the call don't count,
+    /// as [`Self::let_closure_call_positions`] describes.
     ///
     /// A closure whose exits an earlier call already recorded with an equal [`LetClosureExit`], as
     /// [`Self::unwrapped_let_closures`] describes, records nothing again. A closure being
@@ -2505,6 +2530,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         call: &syn::ExprCall,
         closure: &syn::ExprClosure,
         site: Site,
+        is_future: bool,
     ) -> bool {
         let position = closure_position(closure);
         if self.unwrapping.contains(&position) {
@@ -2524,6 +2550,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             exit_adaptor: self.exit_adaptor.clone(),
             binding_mapping: self.binding_mapping.clone(),
             converts: site.is_try(),
+            is_future,
             is_unwrapped_value_site: self.unwrapped_value_site == Some(site),
         };
         if !self.unwrapped_let_closures.insert(let_closure_exit) {
@@ -2532,7 +2559,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.unwrapping.insert(position);
         let outer_anchor = self.exit_anchor;
         self.exit_anchor = outer_anchor.or(Some(call_position));
-        self.classify_in_place_closure(closure, site);
+        self.classify_in_place_closure(closure, site, is_future);
         self.exit_anchor = outer_anchor;
         self.unwrapping.remove(&position);
         true
@@ -2825,7 +2852,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         }
         let callee = match method_call.args.first().map(peel_references) {
-            Some(syn::Expr::Path(expr_path)) => self.path_callee(&expr_path.path),
+            Some(syn::Expr::Path(expr_path)) => self.path_callee(&expr_path.path, false),
             _ => None,
         };
         if let Some(callee) = callee {
@@ -3199,7 +3226,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let mut callees = self.adapted_callees(&method_call.receiver, false);
         let chained = match method_call.args.first().map(peel_references) {
             Some(syn::Expr::Closure(closure)) => self.callee_of(closure_result(closure)),
-            Some(syn::Expr::Path(expr_path)) => self.path_callee(&expr_path.path),
+            Some(syn::Expr::Path(expr_path)) => self.path_callee(&expr_path.path, false),
             _ => None,
         };
         callees.extend(chained);
@@ -3318,7 +3345,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   pattern binds, so `Err(e).context(..)` in an arm of `match load()` gives the callee of
     ///   `load`.
     /// * A call that runs a closure in place, as [`in_place_closure`] finds it, gives the callee of
-    ///   the closure's value, so `std::thread::scope(|_| load())` gives the callee of `load`.
+    ///   the closure's value, so `std::thread::scope(|_| load())` gives the callee of `load`. The
+    ///   value is a future that the fn runs if the call is.
     /// * A call that passes closures, async blocks or callables is completed by
     ///   [`Self::with_callable_args`], which [`runs_passed_scopes`] tells whether the call runs its
     ///   closures and async blocks.
@@ -3347,7 +3375,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     return self.err_binding_callee_of(call.args.first()?);
                 }
                 if let Some(closure) = in_place_closure(call) {
-                    return self.callee_of(peel_block_tail(&closure.body));
+                    return self.callee_in(peel_block_tail(&closure.body), is_future || is_awaited);
                 }
                 let syn::Expr::Path(expr_path) = peel_parens(&call.func) else {
                     return None;
@@ -3361,7 +3389,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 {
                     return self.callee_in(future, true);
                 }
-                let callee = self.path_callee(&expr_path.path)?;
+                let callee = self.path_callee(&expr_path.path, is_future || is_awaited)?;
                 let runs_scopes = call_path_last(call)
                     .is_some_and(|last| runs_passed_scopes(&last, false, call.args.len()));
                 Some(self.with_callable_args(callee, &call.args, runs_scopes))
@@ -3530,7 +3558,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     .iter()
                     .any(|param| param == name));
         if is_callable {
-            self.path_callee(&expr_path.path)
+            self.path_callee(&expr_path.path, false)
         } else {
             None
         }
@@ -3678,7 +3706,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         !is_upper_camel_case(&segment.ident.to_string())
                     }) =>
                 {
-                    self.path_callee(&expr_path.path)
+                    self.path_callee(&expr_path.path, false)
                 }
                 _ => None,
             };
@@ -3743,7 +3771,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   [`Self::fn_path_bindings`] describes.
     /// * A `let` closure binding gives the callee of the closure body's tail, if it has one, for a
     ///   call of the closure that isn't unwrapped, as [`Self::classify_let_closure_call`]
-    ///   describes.
+    ///   describes. The call is a future that the fn runs if `is_future` is set, so the tail is
+    ///   too, as [`ClosureBinding::future_tail_callee`] describes.
     /// * A call of the scanned fn's own name is recursive if the path is unqualified and the
     ///   scanned fn is a free fn. If the path's qualifier is a name of `Self`,
     ///   [`Self::self_call_recursion`] decides.
@@ -3751,7 +3780,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// # Returns
     ///
     /// The callee, or [`None`] if `path` names no fn the scan can name.
-    fn path_callee(&self, path: &syn::Path) -> Option<Callee> {
+    fn path_callee(&self, path: &syn::Path, is_future: bool) -> Option<Callee> {
         let symbol_path = self.symbol(path)?;
         if matches!(symbol_path.last(), "Ok" | "Some" | "Err") {
             return None;
@@ -3762,7 +3791,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if symbol_path.len() == 1
             && let Some(closure_binding) = self.closure_bindings.get(symbol_path.last())
         {
-            return closure_binding.tail_callee.clone();
+            return if is_future {
+                closure_binding.future_tail_callee.clone()
+            } else {
+                closure_binding.tail_callee.clone()
+            };
         }
         let last_segment = path.segments.last()?;
         let recursion = if symbol_path.last() == self.fn_item.name {
@@ -4624,8 +4657,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
             syn::Expr::Path(expr_path) => {
                 let ident = expr_path.path.get_ident()?;
                 let call_binding = self.call_bindings.get(&ident.to_string())?;
-                let is_awaited = peel_awaited_error_adaptors(peel_references(scrutinee)).1;
-                Some(call_binding.clone().resolve(is_awaited))
+                Some(
+                    call_binding
+                        .clone()
+                        .resolve(is_awaited_scrutinee(scrutinee)),
+                )
             }
             _ => self.call_binding_of(forwarding).or_else(|| {
                 let call_binding = self.bound_call(forwarding, false)?;
@@ -4863,7 +4899,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         passed_scopes: Vec::new(),
                     })
                 }
-                syn::Expr::Path(expr_path) => self.path_callee(&expr_path.path),
+                syn::Expr::Path(expr_path) => self.path_callee(&expr_path.path, false),
                 _ => None,
             },
             syn::Expr::MethodCall(method_call)
@@ -4941,9 +4977,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A catch-all `result => result?` arm forwards a call whose callee the scan can name, and
     ///   its `?` records nothing itself.
     fn match_forwarding(&mut self, expr_match: &syn::ExprMatch) {
-        let Some(scrutinee) = self.forwarding_scrutinee(&expr_match.expr) else {
-            return;
-        };
+        let scrutinee = &*expr_match.expr;
         for arm in &expr_match.arms {
             if let syn::Pat::Ident(pat_ident) = &arm.pat
                 && pat_ident.subpat.is_none()
@@ -4956,7 +4990,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             {
                 self.forwarded_sites
                     .insert(span::start_position(expr_try.question_token.span));
-                self.classify_fallible(scrutinee, self.return_site());
+                self.classify_scrutinee(scrutinee, self.return_site());
             }
             if let Some(binding) = err_binding(&arm.pat) {
                 self.forward_binding(scrutinee, &binding, |binding| {
@@ -4974,9 +5008,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// [`Self::forward_binding`] describes.
     fn if_let_forwarding(&mut self, expr_if: &syn::ExprIf) {
         for expr_let in let_chain(&expr_if.cond) {
-            let Some(scrutinee) = self.forwarding_scrutinee(&expr_let.expr) else {
-                continue;
-            };
+            let scrutinee = &*expr_let.expr;
             let Some(binding) = err_binding(&expr_let.pat) else {
                 continue;
             };
@@ -5023,8 +5055,19 @@ impl<'ast> BodyScanner<'_, 'ast> {
             PassedBinding::Context => Mapping::Context,
         };
         let outer_mapping = std::mem::replace(&mut self.binding_mapping, mapping);
-        self.classify_fallible(scrutinee, self.return_site());
+        self.classify_scrutinee(scrutinee, self.return_site());
         self.binding_mapping = outer_mapping;
+    }
+
+    /// Classifies the expression that [`Self::forwarding_scrutinee`] finds for `scrutinee`, whose
+    /// value leaves the fn at `site`, as [`Self::classify_fallible_value`] describes, where it is a
+    /// future that the fn runs if `scrutinee` awaits it, as in `match f.await` after
+    /// `let f = load().boxed();`.
+    fn classify_scrutinee(&mut self, scrutinee: &syn::Expr, site: Site) {
+        let Some(forwarding) = self.forwarding_scrutinee(scrutinee) else {
+            return;
+        };
+        self.classify_fallible_value(forwarding, site, is_awaited_scrutinee(scrutinee));
     }
 
     /// Records that the `Err(wrapping)` at `position` wraps the error of `scrutinee`'s callee, such
@@ -5224,7 +5267,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return None;
         }
         Some(SpawnedTask {
-            traced_task: spawn_task_arg(&unwrapped).map(|arg| self.task_source(arg)),
+            task_source: spawn_task_arg(&unwrapped).map(|arg| self.task_source(arg)),
         })
     }
 
@@ -5235,6 +5278,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: closure_position(closure),
             error_set: self.classify_error(&closure.body, HelperMode::Off),
             tail_callee: self.callee_of(closure_result(closure)),
+            future_tail_callee: self.callee_in(closure_result(closure), true),
             value_errors: (!value_error_set.has_value)
                 .then(|| value_error_set.into_resolved_errors())
                 .flatten(),
@@ -6051,6 +6095,15 @@ fn peel_await_and_parens(mut expr: &syn::Expr) -> &syn::Expr {
 /// such as `.map(..)` and `.context(..)`.
 fn peel_error_adaptors(expr: &syn::Expr) -> &syn::Expr {
     peel_awaited_error_adaptors(expr).0
+}
+
+/// # Returns
+///
+/// Whether the scrutinee `scrutinee` of a `match`, `if let` or `let`-`else` awaits the future it
+/// matches on, after peeling references and the error adaptors that [`peel_awaited_error_adaptors`]
+/// peels, such as `f.await` or `&f.await`.
+fn is_awaited_scrutinee(scrutinee: &syn::Expr) -> bool {
+    peel_awaited_error_adaptors(peel_references(scrutinee)).1
 }
 
 /// # Returns
@@ -11032,6 +11085,21 @@ mod tests {
                 &[],
                 &["`r` returns an error whose source can't be traced"],
             ),
+            (
+                "let mut f = load().boxed();\nf = load().boxed();\nf.await?;\nOk(())",
+                &["forward load"],
+                &[],
+            ),
+            (
+                "let mut f = load();\nf = load().boxed();\nf?;\nOk(())",
+                &[],
+                &["`f?` forwards an error whose source can't be traced"],
+            ),
+            (
+                "let mut f = load().boxed();\nf = load();\nf?;\nOk(())",
+                &[],
+                &["`f?` forwards an error whose source can't be traced"],
+            ),
         ] {
             let source_text = subject(body);
             assert_eq!(
@@ -11924,6 +11992,29 @@ mod tests {
                 "either load Error::Wrap",
             ),
             ("Box::pin(load()).await.or_else(|e| Err(e))", "forward load"),
+            (
+                "let f = load().boxed();\nmatch f.await {\nErr(e) => Err(e),\nOk(v) => Ok(v),\n}",
+                "forward load",
+            ),
+            (
+                "let f = load().boxed();\nif let Err(e) = f.await {\nreturn \
+                 Err(Error::Wrap(e));\n}\nOk(())",
+                "either load Error::Wrap",
+            ),
+            (
+                "let f = load().instrument(span);\nif let Err(e) = f.await {\nreturn \
+                 Err(e);\n}\nOk(())",
+                "forward load",
+            ),
+            (
+                "let f = load().boxed();\nlet v = match f.await {\nOk(v) => v,\nErr(e) => return \
+                 Err(e),\n};\nOk(())",
+                "forward load",
+            ),
+            (
+                "let f = load().boxed();\nlet v = match f.await {\nr => r?,\n};\nOk(())",
+                "forward load",
+            ),
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
@@ -12044,12 +12135,32 @@ mod tests {
                 "`{boxed}`"
             );
         }
-        let called = subject("let c = Box::new(|| load());\nc()?;\nOk(())");
-        assert_eq!(obligations_of(&called), ["forward load"]);
-        assert_eq!(
-            obligations_of(&called),
-            obligations_of(&subject("let c = || load();\nc()?;\nOk(())"))
-        );
+        for (boxed, unboxed, expected) in [
+            (
+                "let c = Box::new(|| load());\nc()?;\nOk(())",
+                "let c = || load();\nc()?;\nOk(())",
+                "forward load",
+            ),
+            (
+                "let c = Box::new(|| { let r = load(); r });\nc()?;\nOk(())",
+                "let c = || { let r = load(); r };\nc()?;\nOk(())",
+                "forward load",
+            ),
+            (
+                "let wrap = Box::new(|e| { let e = Error::Wrap(e); e \
+                 });\nload().map_err(wrap)?;\nOk(())",
+                "let wrap = |e| { let e = Error::Wrap(e); e };\nload().map_err(wrap)?;\nOk(())",
+                "either load Error::Wrap",
+            ),
+        ] {
+            let source_text = subject(boxed);
+            assert_eq!(obligations_of(&source_text), [expected], "`{boxed}`");
+            assert_eq!(
+                obligations_of(&source_text),
+                obligations_of(&subject(unboxed)),
+                "`{boxed}`"
+            );
+        }
         for body in [
             "let h = tokio::task::spawn_blocking(Box::new(|| compute()));\nh.await??;\nOk(())",
             "let h = std::thread::spawn(Box::new(move || compute()));\nh.join().unwrap()?;\nOk(())",
@@ -12149,6 +12260,8 @@ mod tests {
              Box::pin(handle);\nhandle.await??;\nOk(())",
             "let handle = tokio::spawn(run());\nlet handle = \
              std::pin::pin!(handle);\nhandle.await??;\nOk(())",
+            "let s = run().boxed();\nlet h = tokio::spawn(s);\nh.await??;\nOk(())",
+            "let s = run().boxed();\ntokio::spawn(s).await??;\nOk(())",
         ] {
             let source_text = subject(body);
             let mut obligations = obligations_of(&source_text);
@@ -12273,9 +12386,33 @@ mod tests {
                  load(*id).boxed())).await?;\nOk(())",
                 &["forward load"],
             ),
+            (
+                "stream.try_for_each_concurrent(4, |x| process(x).boxed()).await?;\nOk(())",
+                &["forward process"],
+            ),
+            ("rt.block_on(load().boxed())?;\nOk(())", &["forward load"]),
+            (
+                "futures::executor::block_on(load().instrument(span))?;\nOk(())",
+                &["forward load"],
+            ),
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), expected, "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
+    fn wrapped_items_of_buffered_and_then_streams_forward_the_call() {
+        for body in [
+            "s.map(|id| load(id).boxed()).buffered(4).try_collect::<Vec<_>>().await?;\nOk(())",
+            "s.map(|id| \
+             load(id).boxed()).buffer_unordered(4).try_collect::<Vec<_>>().await?;\nOk(())",
+            "s.then(|id| load(id).boxed()).try_collect::<Vec<_>>().await?;\nOk(())",
+            "s.and_then(|id| load(id).boxed()).try_collect::<Vec<_>>().await?;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), ["forward load"], "`{body}`");
             assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
         }
     }
@@ -12307,6 +12444,21 @@ mod tests {
                 "let s = load().boxed();\ns.map_err(Error::Wrap)?;\nOk(())",
                 "either boxed Error::Wrap",
             ),
+            (
+                "let s = load().boxed();\nmatch s {\nErr(e) => Err(e),\nOk(v) => Ok(v),\n}",
+                "forward boxed",
+            ),
+            ("load().boxed().inspect(|_| ())?;\nOk(())", "forward boxed"),
+            (
+                "iter.try_for_each(|x| process(x).boxed())?;\nOk(())",
+                "forward boxed",
+            ),
+            ("let c = || load().boxed();\nc()?;\nOk(())", "forward boxed"),
+            ("(|| load().boxed())()?;\nOk(())", "forward boxed"),
+            (
+                "ids.iter().map(|id| load(*id).boxed()).collect::<Result<Vec<_>, _>>()?;\nOk(())",
+                "forward boxed",
+            ),
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
@@ -12326,10 +12478,35 @@ mod tests {
                 "load().boxed().map_err(Error::Wrap).await?;\nOk(())",
                 "either load Error::Wrap",
             ),
+            (
+                "load().boxed().inspect(|_| ()).await?;\nOk(())",
+                "forward load",
+            ),
+            (
+                "let s = load().boxed();\nmatch s.await {\nErr(e) => Err(e),\nOk(v) => Ok(v),\n}",
+                "forward load",
+            ),
+            (
+                "let s = load().boxed();\nif let Err(e) = s.await {\nreturn Err(e);\n}\nOk(())",
+                "forward load",
+            ),
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
             assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+        for (body, expected) in [
+            (
+                "load().boxed().context(\"x\")?;\nOk(())",
+                "forward boxed in context",
+            ),
+            (
+                "load().boxed().context(\"x\").await?;\nOk(())",
+                "forward load in context",
+            ),
+        ] {
+            let source_text = format!("fn subject() -> anyhow::Result<()> {{\n{body}\n}}");
+            assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
         }
         let source_text = subject("load().boxed()?.await?;\nOk(())");
         assert_eq!(obligations_of(&source_text), ["forward boxed"]);
@@ -12337,6 +12514,50 @@ mod tests {
             descriptions_of(&source_text),
             ["`load().boxed()?.await?` forwards the error inside the value of `load().boxed()`"]
         );
+    }
+
+    #[test]
+    fn awaited_calls_of_closures_whose_values_are_wrapped_forward_the_wrapped_call() {
+        for (body, expected) in [
+            (
+                "let c = || load().boxed();\nc().await?;\nOk(())",
+                "forward load",
+            ),
+            ("(|| load().boxed())().await?;\nOk(())", "forward load"),
+            (
+                "(|| load().boxed())().map_err(Error::Wrap).await?;\nOk(())",
+                "either load Error::Wrap",
+            ),
+            (
+                "let c = || load().instrument(span);\nc().await?;\nOk(())",
+                "forward load",
+            ),
+            (
+                "let c = || load().boxed();\nc().map_err(Error::Wrap).await?;\nOk(())",
+                "either load Error::Wrap",
+            ),
+            ("let c = |x| load(x).boxed();\nc(1).await", "forward load"),
+            (
+                "let c = || { let r = load(); r.boxed() };\nc().await?;\nOk(())",
+                "forward load",
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+        let both = subject("let c = || load().boxed();\nc()?;\nc().await?;\nOk(())");
+        assert_eq!(obligations_of(&both), ["forward boxed", "forward load"]);
+        let spawned = subject(
+            "let c = || load().boxed();\ntokio::spawn(async move { c().await }).await??;\nOk(())",
+        );
+        let mut obligations = obligations_of(&spawned);
+        obligations.sort();
+        assert_eq!(
+            obligations,
+            ["direct tokio::task::JoinError", "forward load"]
+        );
+        assert_eq!(sites_of(&spawned), Vec::<String>::new());
     }
 
     #[test]
