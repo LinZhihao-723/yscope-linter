@@ -46,6 +46,9 @@ pub struct FnItem<'ast> {
 
     pub scope: SymbolScope,
 
+    /// The names of the inline modules around the fn, outermost first.
+    pub module_path: Vec<String>,
+
     /// Whether the fn is an associated fn of an impl or a trait, so an unqualified call can't call
     /// it.
     pub is_associated: bool,
@@ -85,6 +88,7 @@ pub fn collect(syntax_tree: &syn::File, skip_tests: bool) -> Vec<FnItem<'_>> {
     let mut item_walker = ItemWalker {
         skip_tests,
         module_imports: vec![imports_anyhow_result(&syntax_tree.items)],
+        module_path: Vec::new(),
         context_stack: Vec::new(),
         fn_items: Vec::new(),
     };
@@ -116,6 +120,9 @@ struct ItemWalker<'ast> {
     /// Whether each module around the current item imports `anyhow::Result` with a `use` item,
     /// without renaming it: the file first, then the inline modules, innermost last.
     module_imports: Vec<bool>,
+
+    /// The names of the inline modules around the current item, outermost first.
+    module_path: Vec<String>,
 
     context_stack: Vec<ItemContext>,
     fn_items: Vec<FnItem<'ast>>,
@@ -228,6 +235,7 @@ impl<'ast> ItemWalker<'ast> {
             pattern_param_names,
             callable_params,
             scope: SymbolScope::new(context.self_names, generic_params),
+            module_path: self.module_path.clone(),
             is_associated: context.is_associated,
             trait_impl_self_type: context.trait_impl_self_type,
             own_error_type,
@@ -255,7 +263,9 @@ impl<'ast> Visit<'ast> for ItemWalker<'ast> {
             .as_ref()
             .is_some_and(|(_, items)| imports_anyhow_result(items));
         self.module_imports.push(imports);
+        self.module_path.push(item_mod.ident.to_string());
         syn::visit::visit_item_mod(self, item_mod);
+        self.module_path.pop();
         self.module_imports.pop();
     }
 
@@ -618,6 +628,49 @@ mod tests {
         assert_eq!(
             fn_names(source_text, false),
             ["unit_test", "async_test", "helper", "kept"]
+        );
+    }
+
+    #[test]
+    fn fn_items_record_their_inline_module_path() {
+        let source_text = concat!(
+            "fn root() -> Result<(), E> { Ok(()) }\n",
+            "mod inner {\n",
+            "    impl S { fn method(&self) -> Result<(), E> { fn local() -> Result<(), E> { \n",
+            "        Ok(()) } Ok(()) } }\n",
+            "    mod deeper { fn deep() -> Result<(), E> { Ok(()) } }\n",
+            "    #[cfg(test)]\n",
+            "    mod tests { fn helper() -> Result<(), E> { Ok(()) } }\n",
+            "    fn after() -> Result<(), E> { Ok(()) }\n",
+            "}\n",
+        );
+        let syntax_tree = syn::parse_file(source_text).expect("valid file");
+        let module_paths = |skip_tests: bool| -> Vec<String> {
+            collect(&syntax_tree, skip_tests)
+                .into_iter()
+                .map(|fn_item| format!("{} {}", fn_item.name, fn_item.module_path.join("::")))
+                .collect()
+        };
+        assert_eq!(
+            module_paths(false),
+            [
+                "root ",
+                "method inner",
+                "local inner",
+                "deep inner::deeper",
+                "helper inner::tests",
+                "after inner"
+            ]
+        );
+        assert_eq!(
+            module_paths(true),
+            [
+                "root ",
+                "method inner",
+                "local inner",
+                "deep inner::deeper",
+                "after inner"
+            ]
         );
     }
 

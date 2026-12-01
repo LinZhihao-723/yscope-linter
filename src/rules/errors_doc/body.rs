@@ -3602,24 +3602,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// # Returns
     ///
     /// The callee of `expr` if it is a path to a fn: a qualified path whose last segment isn't in
-    /// upper camel case, such as `Self::init`, or the name of a free fn of the file that no
-    /// parameter or `let` closure binding shadows, or of a callable parameter, unless a `let`
-    /// binding of a fn path shadows the name. A reference to such a path counts too.
+    /// upper camel case, such as `Self::init`, or the name of a free fn of the file that
+    /// [`Self::free_fns`] finds, or of a callable parameter. A reference to such a path counts too.
     fn callable_path(&self, expr: &syn::Expr) -> Option<Callee> {
         let syn::Expr::Path(expr_path) = peel_references(expr) else {
             return None;
         };
         let symbol_path = self.symbol(&expr_path.path)?;
         let name = symbol_path.last();
-        let is_free_fn = !self.fn_item.param_names.iter().any(|param| param == name)
-            && self
-                .file_index
-                .helper_fns(name)
-                .iter()
-                .any(|helper_fn| helper_fn.owner.is_none());
         let is_callable = !is_upper_camel_case(name)
             && (symbol_path.qualifier().is_some()
-                || (is_free_fn && !self.closure_bindings.contains_key(name))
+                || !self.free_fns(name).is_empty()
                 || self
                     .fn_item
                     .callable_params
@@ -4139,25 +4132,26 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Finds the same-file fns that a call to `path` may call:
     ///
-    /// * An unqualified path calls a free fn.
+    /// * An unqualified path calls the free fns that [`Self::free_fns`] finds.
     /// * A path qualified by a name of `Self` calls a fn of the scanned fn's impl or trait.
     /// * A path qualified by another name calls a fn of an impl of that type, or of that trait.
-    /// * When no fn fits, every fn named after `path`'s last segment is a candidate.
+    /// * When no fn fits a qualified path, every fn named after its last segment is a candidate.
     ///
     /// # Returns
     ///
     /// The candidate fns.
     fn helper_fns(&self, path: &SymbolPath) -> Vec<HelperFn<'ast>> {
+        let Some(qualifier) = path.qualifier() else {
+            return self.free_fns(path.last());
+        };
         let helper_fns = self.file_index.helper_fns(path.last());
         let scope = &self.fn_item.scope;
         let fits = |helper_fn: &&HelperFn<'ast>| {
             let owner = helper_fn.owner.map(ToString::to_string);
-            match path.qualifier() {
-                None => owner.is_none(),
-                Some(qualifier) if scope.is_self_name(qualifier) => {
-                    owner.is_some_and(|owner| scope.is_self_name(&owner))
-                }
-                Some(qualifier) => owner.as_deref() == Some(qualifier),
+            if scope.is_self_name(qualifier) {
+                owner.is_some_and(|owner| scope.is_self_name(&owner))
+            } else {
+                owner.as_deref() == Some(qualifier)
             }
         };
         let fitting: Vec<HelperFn<'ast>> = helper_fns.iter().filter(fits).copied().collect();
@@ -4168,11 +4162,39 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
+    /// # Returns
+    ///
+    /// The free fns of the file that an unqualified call to `name` may call, as
+    /// [`FileIndex::free_fns_in_scope`] finds them for the scanned fn's module, or none if a local
+    /// binding shadows `name`, as [`Self::is_local_binding`] decides.
+    fn free_fns(&self, name: &str) -> Vec<HelperFn<'ast>> {
+        if self.is_local_binding(name) {
+            return Vec::new();
+        }
+        self.file_index
+            .free_fns_in_scope(name, &self.fn_item.module_path)
+    }
+
+    /// # Returns
+    ///
+    /// Whether `name` is bound by a parameter of the fn or by a local binding in effect, such as a
+    /// `let`, a `for` pattern, a `match` arm's pattern or a closure's parameter.
+    fn is_local_binding(&self, name: &str) -> bool {
+        self.fn_item.param_names.iter().any(|param| param == name)
+            || self
+                .fn_item
+                .pattern_param_names
+                .iter()
+                .any(|param| param == name)
+            || self.value_origins.contains_key(name)
+            || self.closure_bindings.contains_key(name)
+    }
+
     /// Finds the one same-file fn that a call to the helper `path` calls, if it qualifies by its
     /// location as a pass-through or error-building helper: a free fn called by an unqualified path
-    /// that no parameter, local binding or `let` closure binding shadows, or an inherent fn of the
-    /// scanned fn's own type called as `Self::name`. A trait method, a trait impl method and a
-    /// method called as `self.name(..)` don't qualify.
+    /// that [`Self::free_fns`] finds, or an inherent fn of the scanned fn's own type called as
+    /// `Self::name`. A trait method, a trait impl method and a method called as `self.name(..)`
+    /// don't qualify.
     ///
     /// # Returns
     ///
@@ -4180,23 +4202,24 @@ impl<'ast> BodyScanner<'_, 'ast> {
     fn qualified_helper(&self, path: &SymbolPath) -> Option<HelperFn<'ast>> {
         let scope = &self.fn_item.scope;
         let name = path.last();
-        let is_shadowed = self.fn_item.param_names.iter().any(|param| param == name)
-            || self.value_origins.contains_key(name)
-            || self.closure_bindings.contains_key(name);
-        let mut qualified = self.file_index.helper_fns(name).iter().filter(|helper_fn| {
-            match (path.qualifier(), helper_fn.kind) {
-                (None, HelperKind::Free) => path.len() == 1 && !is_shadowed,
-                (Some(qualifier), HelperKind::Inherent) => {
-                    scope.is_self_name(qualifier)
+        let candidates = match path.qualifier() {
+            None => self.free_fns(name),
+            Some(qualifier) if scope.is_self_name(qualifier) => self
+                .file_index
+                .helper_fns(name)
+                .iter()
+                .filter(|helper_fn| {
+                    helper_fn.kind == HelperKind::Inherent
                         && helper_fn
                             .owner
                             .is_some_and(|owner| scope.is_self_name(&owner.to_string()))
-                }
-                _ => false,
-            }
-        });
-        match (qualified.next(), qualified.next()) {
-            (Some(helper_fn), None) => Some(*helper_fn),
+                })
+                .copied()
+                .collect(),
+            Some(_) => Vec::new(),
+        };
+        match candidates.as_slice() {
+            [helper_fn] => Some(*helper_fn),
             _ => None,
         }
     }
@@ -5436,11 +5459,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return None;
         }
         let is_qualified = expr_path.qself.is_some() || path.segments.len() > 1;
-        let is_local_name = last == "self"
-            || self.fn_item.param_names.contains(&last)
-            || self.fn_item.pattern_param_names.contains(&last)
-            || self.value_origins.contains_key(&last)
-            || self.closure_bindings.contains_key(&last);
+        let is_local_name = last == "self" || self.is_local_binding(&last);
         if !is_qualified && is_local_name {
             return None;
         }
@@ -8583,6 +8602,186 @@ mod tests {
     }
 
     #[test]
+    fn local_bindings_shadow_same_file_fns() {
+        let helpers = concat!(
+            "fn wrap(error: io::Error) -> Error {\n",
+            "    Error::Wrapped(error)\n",
+            "}\n",
+            "fn build(id: u64) -> Error {\n",
+            "    Error::Built\n",
+            "}\n",
+            "fn compute() -> Result<u8, Error> {\n",
+            "    Ok(1)\n",
+            "}\n",
+        );
+        let unknown_mapper = &["either-unknown load"][..];
+        for (params, body, expected) in [
+            (
+                "",
+                "load().map_err(wrap)?;",
+                &["either load Error::Wrapped"][..],
+            ),
+            (
+                "",
+                "load().map_err(|e| wrap(e))?;",
+                &["either load Error::Wrapped"],
+            ),
+            (
+                "",
+                "if bad { return Err(build(1)); }",
+                &["direct Error::Built"],
+            ),
+            (
+                "",
+                "tokio::task::spawn_blocking(compute).await??;",
+                &["forward compute", "direct tokio::task::JoinError"],
+            ),
+            ("wrap: Mapper", "load().map_err(wrap)?;", unknown_mapper),
+            (
+                "(wrap, _): (Mapper, u8)",
+                "load().map_err(wrap)?;",
+                unknown_mapper,
+            ),
+            (
+                "",
+                "let wrap = mapper(); load().map_err(wrap)?;",
+                unknown_mapper,
+            ),
+            (
+                "",
+                "for wrap in mappers { load().map_err(wrap)?; }",
+                unknown_mapper,
+            ),
+            (
+                "",
+                "for wrap in mappers { load().map_err(|e| wrap(e))?; }",
+                unknown_mapper,
+            ),
+            (
+                "",
+                "if let Some(wrap) = mapper { load().map_err(wrap)?; }",
+                unknown_mapper,
+            ),
+            (
+                "",
+                "match mapper { Some(wrap) => load().map_err(wrap)?, None => 0 };",
+                unknown_mapper,
+            ),
+            (
+                "",
+                "with(|wrap| load().map_err(wrap))?;",
+                &["forward with", "either-unknown load"],
+            ),
+            (
+                "",
+                "for build in builders { return Err(build(1)); }",
+                &["helper-error build ?"],
+            ),
+            (
+                "",
+                "for compute in jobs { tokio::task::spawn_blocking(compute).await??; }",
+                &["direct tokio::task::JoinError"],
+            ),
+        ] {
+            let source_text = format!(
+                "{helpers}async fn subject({params}) -> Result<(), Error> {{\n{body}\nOk(())\n}}"
+            );
+            assert_eq!(
+                obligations_of(&source_text),
+                expected,
+                "`{params}` `{body}`"
+            );
+        }
+        let source_text = format!(
+            "{helpers}async fn subject() -> Result<(), Error> {{\nfor compute in jobs {{ \
+             tokio::task::spawn_blocking(compute).await??; }}\nOk(())\n}}"
+        );
+        assert_eq!(sites_of(&source_text), ["11:66"]);
+    }
+
+    #[test]
+    fn bindings_shadow_same_file_fns_only_within_their_scope() {
+        let wrap = "fn wrap(error: io::Error) -> Error {\n    Error::Wrapped(error)\n}\n";
+        for body in [
+            "load().map_err(wrap)?;\nlet wrap = mapper();",
+            "let wrap = load().map_err(wrap)?;",
+            "{\n    let wrap = mapper();\n}\nload().map_err(wrap)?;",
+            "for wrap in mappers {}\nload().map_err(wrap)?;",
+            "if let Some(wrap) = mapper {}\nload().map_err(wrap)?;",
+            "let c = |wrap: Mapper| wrap;\nload().map_err(wrap)?;",
+        ] {
+            let source_text =
+                format!("{wrap}fn subject() -> Result<(), Error> {{\n{body}\nOk(())\n}}");
+            assert_eq!(
+                obligations_of(&source_text),
+                ["either load Error::Wrapped"],
+                "`{body}`"
+            );
+        }
+        let source_text = format!(
+            "{wrap}fn subject() -> Result<(), Error> {{\nlet wrap = mapper();\n{{\n    \
+             load().map_err(wrap)?;\n}}\nOk(())\n}}"
+        );
+        assert_eq!(obligations_of(&source_text), ["either-unknown load"]);
+    }
+
+    #[test]
+    fn fns_of_nested_modules_are_out_of_scope_for_unqualified_calls() {
+        let wrap = |variant: &str| {
+            format!("fn wrap(error: io::Error) -> Error {{\n    Error::{variant}(error)\n}}\n")
+        };
+        let subject =
+            "fn subject() -> Result<(), Error> {\n    load().map_err(wrap)?;\n    Ok(())\n}\n";
+        for (source_text, expected) in [
+            (
+                format!("{}{subject}", wrap("Root")),
+                "either load Error::Root",
+            ),
+            (
+                format!("mod inner {{\n{}{subject}}}\n", wrap("Inner")),
+                "either load Error::Inner",
+            ),
+            (
+                format!("{}mod inner {{\n{subject}}}\n", wrap("Root")),
+                "either load Error::Root",
+            ),
+            (
+                format!(
+                    "{}mod inner {{\n{}mod deeper {{\n{subject}}}\n}}\n",
+                    wrap("Root"),
+                    wrap("Inner")
+                ),
+                "either load Error::Inner",
+            ),
+            (
+                format!(
+                    "{}mod inner {{\n{}{subject}}}\n",
+                    wrap("Root"),
+                    wrap("Inner")
+                ),
+                "either load Error::Inner",
+            ),
+            (
+                format!("mod inner {{\n{}}}\n{subject}", wrap("Inner")),
+                "either-unknown load",
+            ),
+            (
+                format!(
+                    "mod inner {{\n{}}}\nmod other {{\n{subject}}}\n",
+                    wrap("Inner")
+                ),
+                "either-unknown load",
+            ),
+            (
+                format!("{subject}#[cfg(test)]\nmod tests {{\n{}}}\n", wrap("Test")),
+                "either-unknown load",
+            ),
+        ] {
+            assert_eq!(obligations_of(&source_text), [expected], "{source_text}");
+        }
+    }
+
+    #[test]
     fn iterator_sinks_classify_the_items_their_callables_produce() {
         let source_text = subject(
             &[
@@ -8737,7 +8936,7 @@ mod tests {
             (
                 invalid_or("trait Classify { fn classify(e: Error) -> Error", "e\n}"),
                 "classify(e)",
-                "either insert Error::Invalid",
+                "either-unknown insert",
             ),
             (
                 invalid_or(
@@ -8745,7 +8944,7 @@ mod tests {
                     "e\n}",
                 ),
                 "classify(e)",
-                "either insert Error::Invalid",
+                "either-unknown insert",
             ),
             (
                 invalid_or("async fn classify(e: Error) -> Error", "e"),
@@ -8923,7 +9122,7 @@ mod tests {
             (
                 "trait Build { fn invalid(path: &Path) -> Error { Error::Invalid } }",
                 "Err(invalid(p))",
-                "helper-error invalid Error",
+                "helper-error invalid ?",
             ),
             (
                 "fn invalid<E: From<String>>(path: &Path) -> E { E::from(path.to_string()) }",

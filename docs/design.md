@@ -985,6 +985,8 @@ Each `FnItem` records:
   around the fn; a rename, a glob and a type alias don't count.
 * `is_anyhow`: whether `own_error_type` is exactly `anyhow::Error`.
 * `param_names`: the parameters that are plain identifiers.
+* `module_path`: the names of the inline modules around the fn, outermost first, from a stack that
+  `visit_item_mod` pushes and pops. A fn in another fn's body keeps the path of its module.
 * `callable_params`: those whose type is a fn pointer, an `impl` or `dyn` type bounded by a trait of
   `CALLABLE_TRAITS`, a type parameter with such a bound (inline or in the `where` clause), or a
   reference, `Box` or `Pin` of one of these.
@@ -1181,7 +1183,12 @@ call bullets. So the callers never align parallel vectors by index.
   that name, with its signature, its body, its owner (the last segment of its impl's self type, its
   trait's name, or none for a free fn) and its `HelperKind` (`Free`, `Inherent`, `TraitImpl` or
   `Trait`), which the location rule of [pass-through and error-building
-  helpers](#helper-and-pass-through-resolution) reads.
+  helpers](#helper-and-pass-through-resolution) reads, and the index of the inline module it is
+  declared in, among the `module_paths` that `visit_item_mod` records (the root is 0).
+* `free_fns_in_scope(name, module_path)`: the `HelperKind::Free` fns named `name` whose module path
+  is a prefix of `module_path`, only those of the longest such prefix. So a fn of the calling fn's
+  own module wins over one of a module around it, and a fn of a nested or sibling module, such as a
+  `#[cfg(test)] mod tests`, is out of scope. `use` items aren't followed.
 * `identifier_counts`: how often each identifier appears in the file, including inside macro bodies.
   The imported-only trait rule of `QualifierLinks` uses it.
 * `has_inherent_fn(type, name)`: whether an inherent impl of the file whose self type's last
@@ -1590,15 +1597,23 @@ of an error expression is resolved:
   is a value. So `.map_err(to_transport_error)?`, where `to_transport_error`'s body is
   `SchedulerError::Transport(..)`, maps into `SchedulerError::Transport`.
 
-`helper_fns` narrows the candidates by owner: an unqualified path calls a free fn, since an
-associated fn needs `Self::`; a path qualified by a name of `Self` calls a fn of the scanned fn's
-impl or trait; a path qualified by another name calls a fn whose owner is that name; and when no fn
-fits, every fn with that name is a candidate.
+`helper_fns` narrows the candidates by owner: an unqualified path calls the free fns that `free_fns`
+finds, since an associated fn needs `Self::`, and nothing else; a path qualified by a name of `Self`
+calls a fn of the scanned fn's impl or trait; a path qualified by another name calls a fn whose
+owner is that name; and when no fn fits a qualified path, every fn with that name is a candidate.
+
+`free_fns(name)` is empty when `is_local_binding(name)` holds, that is when a parameter, a name a
+parameter's pattern binds (`pattern_param_names`), a `value_origins` entry or a `let` closure has
+that name, and is `FileIndex::free_fns_in_scope(name, &fn_item.module_path)` otherwise. The walk
+binds a `let` from its statement to the end of its block, and a `for`, `match` arm, `if let` or
+closure parameter pattern for its body (`with_bound_names`), so a lookup during the walk sees the
+bindings in effect at the name. `callable_path`, `helper_fns`, `qualified_helper` and
+`fn_path_binding` all read it.
 
 The error-building and pass-through helpers need more, so that the rule never guesses which fn runs.
-`qualified_helper` finds exactly one fn by location: a free fn (`HelperKind::Free`) called by an
-unqualified path that no parameter, local binding (`value_origins`) or `let` closure shadows, or an
-inherent fn (`HelperKind::Inherent`) of the scanned fn's own type called through a name of `Self`.
+`qualified_helper` finds exactly one fn by location: a free fn (`HelperKind::Free`) that `free_fns`
+finds for an unqualified path, or an inherent fn (`HelperKind::Inherent`) of the scanned fn's own
+type called through a name of `Self`.
 Trait methods, trait impl methods, `let` closures and `self.name(..)` calls never qualify. Then:
 
 * `builder_helper`: `pass_through::plain_error_type` holds for the signature (not `async`, no const
@@ -3103,11 +3118,15 @@ Matching:
   trait the file names more than once, give a missing and stale pair.
 * Only the `sqlx` builder fns of `BUILDER_FNS` are known, so a method on another builder matches by
   last segment only.
-* A task that runs a fn named by an unqualified path that the file doesn't declare
+* A task that runs a fn named by an unqualified path that `free_fns` doesn't find
   (`spawn_blocking(imported_fn)`) is `TaskSource::Unknown`, an opaque site. A future or a fn passed
   by name to `timeout(..)` or an in-place fn (`timeout(d, fut).await??`, `block_in_place(compute)`)
   isn't seen through, so the call forwards `timeout` or `block_in_place`, and the outer `?` of
   `timeout(d, fut).await??` is an opaque site.
+* Scope is read from inline modules only: `free_fns_in_scope` takes a fn of an enclosing module
+  without a `use super::*;`, doesn't follow a `use` of a nested module's fn, and takes a fn item in
+  another fn's body as in scope module-wide. `while let` patterns and `select!` arm bindings aren't
+  in `value_origins`, so they don't shadow a same-file fn.
 * A call of a closure's own parameter inside a closure that is part of the fn
   (`let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`) is a forward of `cb`, since
   `path_callee` names any called path, which no bullet can link.
