@@ -245,8 +245,9 @@ its name or code.
 >   or ``[`instrument`]'s errors.``, is stale, and a finding for a tail wrapped call moves to the
 >   call's name.
 > * A task handle awaited behind a wrapper, as in `Box::pin(tokio::spawn(run())).await??`, is a
->   traced task, so it requires the join error and the bullets of what the task runs, and a bullet
->   for the wrapper is stale.
+>   traced task, so it requires the join error and the bullets of what the task runs, a bullet for
+>   the wrapper is stale, and an `allow(errors-doc-opaque)` that confirmed its outer `?` is now
+>   reported as unused.
 > * A `match` or an `if let` on a binding of a call under an error adaptor, also without a wrapper,
 >   as in `let f = load(); match f.map_err(Error::Io) { .. }`, forwards the call, mapped by the
 >   adaptor, so it requires ``[`load`]'s errors, as [`Error::Io`].``, and an
@@ -254,21 +255,32 @@ its name or code.
 > * `Box::pin(..)`, `.boxed()` and the other wrappers around a value that isn't a call, a binding of
 >   one or a callable parameter, such as `Box::pin(self.fut).await?` or
 >   `let f = Box::pin(fut); f.await?` on a parameter that isn't callable, are now `DOC005` opaque
->   sites, where they forwarded the wrapper. So is an async block behind a wrapper bound with `let`,
->   as in `let f = Box::pin(async { .. }); f.await?`.
+>   sites, where they forwarded the wrapper. So are an async block behind a wrapper bound with
+>   `let`, as in `let f = Box::pin(async { .. }); f.await?`, and the bound awaited value of a
+>   wrapped binding, as in `let r = Box::pin(f).await; r?`, as `let r = f.await; r?` is.
 > * An async block awaited behind a wrapper, as in `Box::pin(async { .. }).await?`, runs in place:
 >   its calls and errors need bullets, its opaque sites are at the fn's own depth, and a bullet for
 >   the wrapper is stale. Under an error adaptor, as in
 >   `Box::pin(async { .. }).await.map_err(Error::Io)?`, or as the value of a closure, as in
 >   `let c = || Box::pin(async { .. }); c().await?`, it is classified as the block without the
->   wrapper, so a bullet for the wrapper is stale there too.
+>   wrapper, so a bullet for the wrapper is stale there too. Under the adaptor, the mapped error is
+>   now required under `Returned directly`, as in ``[`Error::Io`] if ..``, where
+>   ``[`load`]'s errors, as [`Error::Io`].`` was, as for a block without the wrapper, which [Known
+>   limits and when to suppress](docs/rules/errors-doc.md#known-limits-and-when-to-suppress)
+>   describes.
+> * A closure called in place whose value is an async block behind a wrapper, as in
+>   `(|| Box::pin(async { .. }))().await?` or `(|| async { .. }.boxed())().await?`, is now async,
+>   so its call is a `DOC005` opaque site, as `(|| async { .. })().await?` is, where it forwarded
+>   the block's calls or the wrapper.
 > * A wrapper around `timeout(..)`, as in `Box::pin(timeout(d, load())).await??`, forwards the
 >   timed-out call at the inner `?`, which was a `DOC005` opaque site, so it requires
 >   ``[`load`]'s errors.`` and an `allow(errors-doc-opaque)` that confirmed it is now reported as
 >   unused.
 > * An async block passed to a call behind `Box::new(..)` or a tracing wrapper, as in
 >   `retry(Box::new(async { .. }))` or `retry(async { .. }.instrument(span))`, is now unwrapped too,
->   so its calls and errors need bullets.
+>   so its calls and errors need bullets. So is a closure behind a wrapper passed to a call, as in
+>   `retry(Box::new(|| ping()))`, or run by a task, as in `spawn_blocking(Box::new(|| compute()))`,
+>   where a bullet for `Box::new` is stale.
 > * A task that runs a closure or an async block inside `pin!(..)`, as in
 >   `tokio::spawn(std::pin::pin!(async { .. })).await??`, is an opaque site, where it forwarded the
 >   macro, such as `std::pin::pin!`.
@@ -276,9 +288,10 @@ its name or code.
 >   recursion, so a bullet for `Box::pin` or for the fn is stale.
 >
 > To migrate: replace each wrapper's bullet with a bullet for the wrapped call, with the `as` clause
-> of its adaptor; add bullets for the calls and errors of the async blocks that are now unwrapped;
-> and confirm the new opaque sites, or await a bound async block in place. See [Future
-> wrappers](docs/rules/errors-doc.md#future-wrappers) and
+> of its adaptor; add bullets for the calls and errors of the async blocks and closures that are now
+> unwrapped; remove the `allow(errors-doc-opaque)` reported as unused; and confirm the new opaque
+> sites, such as `let r = Box::pin(f).await; r?` or `(|| Box::pin(async { .. }))().await?`, or await
+> a bound async block in place. See [Future wrappers](docs/rules/errors-doc.md#future-wrappers) and
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]

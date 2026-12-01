@@ -841,11 +841,11 @@ mapping, and each bullet there must name a function whose errors the body forwar
   does, also when the `match` or the `if let` is on a binding of a call, such as `match &result`
   after `let result = call();`, also under an error adaptor, such as
   `match result.map_err(Error::Io) { .. }`, which maps the call's error as [The `as`
-  clause](#the-as-clause) describes. So do `Err(e @ Error::A(..))`, a guarded arm `Err(e) if c => ..`,
-  `Err(e.clone())` and `Err(e)?`. `Err(e.into())`, `Err(X::from(e))`, `Err(E::V(e))`,
-  `Err(e.context(..))`, `Err(e).with_context(..)` and `Err(e).map_err(f)` map the call's error as
-  [The `as` clause](#the-as-clause) describes. Any other method of the error, such as
-  `Err(e.in_archive(..))`, maps the call's error with a mapper the rule can't resolve. The arm's
+  clause](#the-as-clause) describes. So do `Err(e @ Error::A(..))`, a guarded arm
+  `Err(e) if c => ..`, `Err(e.clone())` and `Err(e)?`. `Err(e.into())`, `Err(X::from(e))`,
+  `Err(E::V(e))`, `Err(e.context(..))`, `Err(e).with_context(..)` and `Err(e).map_err(f)` map the
+  call's error as [The `as` clause](#the-as-clause) describes. Any other method of the error, such
+  as `Err(e.in_archive(..))`, maps the call's error with a mapper the rule can't resolve. The arm's
   `Err(e)` forwards the call anywhere in the arm, also from a nested `if` or `else` branch or an
   inner `match` arm, such as `Err(e) => if eof { Err(e) } else { Ok(0) }` or
   `Err(e) => match e.hint { None => Err(e), .. }`.
@@ -1089,7 +1089,8 @@ A closure that runs in place is part of the fn when the call's value leaves the 
 position. Its value is the call's value, so its `?` sites, `return`s, anyhow macros and value are
 checked as the fn's own. Its value and `return` values leave the fn where the call does, so a `?`
 after the call converts them with `From`, as it converts the call's value. Two kinds of closures run
-in place, unless the closure is `async` or its body is an `async` block:
+in place, unless the closure is `async` or its body is an `async` block, also behind a [future
+wrapper](#future-wrappers), as in `(|| Box::pin(async { .. }))()`:
 
 * The only argument of a fn whose last segment is `scope` or `block_in_place`, such as
   `std::thread::scope(|scope| ..)` and `tokio::task::block_in_place(|| ..)`.
@@ -1310,9 +1311,10 @@ fn sync(&self) -> Result<(), Error> {
 }
 ```
 
-An `async` closure, or one whose body is an async block, doesn't run its body when it is called, so
-its call forwards only the callee of the closure's value, as before. So does a call that the rule
-can't unwrap: a call inside a closure that runs elsewhere, such as
+An `async` closure, or one whose body is an async block, also behind a [future
+wrapper](#future-wrappers), as in `|| Box::pin(async { .. })`, doesn't run its body when it is
+called, so its call forwards only the callee of the closure's value, as before. So does a call that
+the rule can't unwrap: a call inside a closure that runs elsewhere, such as
 `std::thread::spawn(move || inner(1))`, an untraced `tokio::spawn(..)` or `.for_each(|x| inner(x))`,
 and a call of a closure that returns an `Option` or is defined in a macro body.
 
@@ -1410,10 +1412,12 @@ The fix adds ``* [`Error::Closed`] if the client is closed.`` under `Returned di
 ``* [`Client::start_job`]'s errors.`` under `Forwarded from calls`. The same holds for:
 
 * each closure of a call that takes several, such as `with_both(|| load(), |x| store(x))`;
-* a `let` closure passed by name, such as `retry(3, attempt)` or `retry(3, &attempt)`, whose
-  findings are at the call, as for a closure written in it, also under an error adaptor at the call,
-  unlike a `let` closure that the fn calls by name itself, as in `attempt()?`, which [Closures
-  called by name](#closures-called-by-name) describes;
+* a closure behind a [future wrapper](#future-wrappers), such as `retry(Box::new(|| ping()))`,
+  since a boxed closure is called as the closure is;
+* a `let` closure passed by name, such as `retry(3, attempt)`, `retry(3, &attempt)` or
+  `retry(3, Box::new(attempt))`, whose findings are at the call, as for a closure written in it,
+  also under an error adaptor at the call, unlike a `let` closure that the fn calls by name itself,
+  as in `attempt()?`, which [Closures called by name](#closures-called-by-name) describes;
 * an async block written in the call, such as `self.spawn_body(async move { .. })`, also behind a
   [future wrapper](#future-wrappers), such as `Box::pin(..)` or `.boxed()`, and a closure whose body
   is one, but not an async block bound with `let` and passed by name;
@@ -1697,14 +1701,17 @@ What the wrapped future is decides what the wrapper forwards:
   `Box::pin(async { .. }).await?` needs bullets for the block's calls and errors, and none for
   `Box::pin`.
 * Anything else is an [opaque site](#opaque-sites): a parameter that isn't callable, a field or a
-  binding of a value, as in `Box::pin(self.fut).await?` or `let f = Box::pin(fut); f.await?`, and an
+  binding of a value, as in `Box::pin(self.fut).await?` or `let f = Box::pin(fut); f.await?`, an
   async block bound with `let`, as in `let f = Box::pin(async { .. }); f.await?`, as
-  `let f = async { .. }; f.await?` is.
+  `let f = async { .. }; f.await?` is, and the bound awaited value of a wrapped binding, as in
+  `let f = load(); let r = Box::pin(f).await; r?`, as `let r = f.await; r?` is.
 
-`Box::new(..)` around a closure, as in `retry(Box::new(|| ping()))`, boxes a callable, not a future,
-so the closure isn't unwrapped. A boxed call of the fn itself, such as
-`Box::pin(self.walk(child)).await?` in `walk`, is [recursion](#recursion), and needs no bullet.
-`tokio::pin!(f);` is a statement that pins `f` under its own name, so `f` stays the binding it was.
+A wrapper around a closure, as `Box::new(..)` is in `retry(Box::new(|| ping()))` or
+`spawn_blocking(Box::new(|| compute()))`, boxes a callable that runs as the closure does, so the
+closure is unwrapped as without the wrapper, unless the wrapper is `pin!(..)`, whose argument is in
+a macro body. A boxed call of the fn itself, such as `Box::pin(self.walk(child)).await?` in `walk`,
+is [recursion](#recursion), and needs no bullet. `tokio::pin!(f);` is a statement that pins `f`
+under its own name, so `f` stays the binding it was.
 
 ### Opaque sites
 
@@ -2439,11 +2446,14 @@ name, spawned tasks, future wrappers and pass-through helpers:
 * For a [future wrapper](#future-wrappers) around an awaited, bound or matched call, replace the
   wrapper's bullet, such as ``[`Box::pin`]'s errors.``, with a bullet for the wrapped call, with the
   `as` clause of its adaptor. For an async block that the fn awaits behind a wrapper, or passes to a
-  call behind `Box::new(..)` or a tracing wrapper such as `.instrument(..)`, add a bullet for each
-  call and error that leaves the block. For a wrapper around a value that isn't a call, a binding of
-  one or a callable parameter, such as `Box::pin(self.fut).await?` or
-  `let f = Box::pin(async { .. }); f.await?`, confirm the new opaque site, or await the async block
-  in place. For a task handle awaited behind a wrapper, as in
+  call behind `Box::new(..)` or a tracing wrapper such as `.instrument(..)`, and for a closure
+  passed to a call or run by a task behind `Box::new(..)`, add a bullet for each call and error that
+  leaves the block or the closure, and remove a bullet for `Box::new`. For a wrapper around a value
+  that isn't a call, a binding of one or a callable parameter, such as `Box::pin(self.fut).await?`
+  or `let f = Box::pin(async { .. }); f.await?`, for the bound awaited value of a wrapped binding,
+  as in `let r = Box::pin(f).await; r?`, and for a closure called in place whose value is a wrapped
+  async block, as in `(|| Box::pin(async { .. }))().await?`, confirm the new opaque site, or await
+  the async block in place. For a task handle awaited behind a wrapper, as in
   `Box::pin(tokio::spawn(run())).await??`, document the task as a traced one, as above.
 * For a `match` or an `if let` on a binding of a call under an error adaptor, such as
   `match r.map_err(Error::Io) { .. }`, add a bullet for the call with the adaptor's `as` clause, and
@@ -2473,8 +2483,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
     `if let Some(error) = run.error.take()`.
 * A `break Err(..)` value of a loop is neither checked nor an opaque site.
 * An adaptor applied to an awaited async block, as in `async { load().await }.await.map_err(..)`,
-  also behind a [future wrapper](#future-wrappers), is read as building its mapped errors directly, so the fn is told to add
-  ``* [`Error::Io`] if ..`` under `Returned directly` instead of
+  also behind a [future wrapper](#future-wrappers), is read as building its mapped errors
+  directly, so the fn is told to add ``* [`Error::Io`] if ..`` under `Returned directly` instead of
   ``* [`load`]'s errors, as [`Error::Io`].``. Map the call inside the block instead. In the same
   way, `.collect::<Result<..>>().map_err(..)` maps the errors of `collect`, not of the calls whose
   items it collects.
@@ -2568,7 +2578,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   a closure that runs in place or a `let` closure called by name whose result is bound inside it,
   as in `let r = { let s = inner(1); s }; if let Err(e) = r { .. }`, is part of the fn, and its
   errors are required although the fn handles them. Bind the call to `r` directly.
-* An `async` `let` closure, or one whose body is an async block, isn't run by its call, so the call
+* An `async` `let` closure, or one whose body is an async block, also behind a [future
+  wrapper](#future-wrappers), as in `|| async { .. }.boxed()`, isn't run by its call, so the call
   forwards only the callee of the closure's value.
 * Any fn whose last segment is `scope` or `block_in_place` and whose only argument is a closure is
   treated as running it in place.

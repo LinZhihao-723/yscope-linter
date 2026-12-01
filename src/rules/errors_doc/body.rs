@@ -1549,7 +1549,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Traces where the value of `expr` comes from, for messages, after peeling `.await`,
-    /// parentheses, conversions, error adaptors and `.clone()`:
+    /// parentheses, conversions, the future wrappers that [`future_wrapper_operand`] matches, error
+    /// adaptors and `.clone()`:
     ///
     /// * A name gives the origin that its binding records, or names it as a parameter. Otherwise,
     ///   it is [`UNTRACED_ORIGIN`] if `is_site_value` is set, since a message would only repeat the
@@ -1575,6 +1576,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     None => break,
                 },
             };
+        }
+        if let Some(wrapped) = future_wrapper_operand(expr) {
+            return self.origin(&wrapped, is_site_value);
         }
         match expr {
             syn::Expr::Path(expr_path) if let Some(ident) = expr_path.path.get_ident() => {
@@ -3193,7 +3197,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// The callee, or [`None`] if `expr` isn't a call, calls something other than a path (such as a
     /// field), calls a value method such as `.expect(..)`, runs a closure in place whose value has
-    /// no callee, or is a macro that [`Self::macro_callee`] doesn't name.
+    /// no callee, wraps a future that has no callee, such as an async block of the body or a
+    /// variable bound to a call, or is a macro that [`Self::macro_callee`] doesn't name.
     fn callee_of(&self, expr: &syn::Expr) -> Option<Callee> {
         let peeled = peel_error_adaptors(expr);
         if passed_async_block(peeled).is_some() {
@@ -3309,9 +3314,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Completes the callee of a call whose arguments include closures, async blocks and callables:
     ///
-    /// * The closures and async blocks, also behind a future wrapper, as [`passed_async_block`]
-    ///   finds it, and the closures that a `let` closure binding passed by name binds, are the
-    ///   callee's passed scopes if `runs_scopes` is set.
+    /// * The closures and async blocks, also behind a future wrapper, as [`passed_scope_position`]
+    ///   finds them, and the closures that a `let` closure binding passed by name binds, also
+    ///   behind a future wrapper, are the callee's passed scopes if `runs_scopes` is set.
     /// * The paths that [`Self::callable_path`] names become the callee's first spellings, so
     ///   `get_or_try_init(Self::init)` is spelled `Self::init` first and `get_or_try_init` second.
     ///
@@ -3356,10 +3361,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// # Returns
     ///
-    /// The `let` closure binding that `expr` names, after peeling references, or [`None`] if it
-    /// names none.
+    /// The `let` closure binding that `expr` names, after peeling references and the future
+    /// wrappers that [`peel_borrowed_future_wrappers`] peels, or [`None`] if it names none.
     fn named_closure_binding(&self, expr: &syn::Expr) -> Option<&ClosureBinding> {
-        let syn::Expr::Path(expr_path) = peel_references(expr) else {
+        let unwrapped = peel_borrowed_future_wrappers(peel_references(expr));
+        let syn::Expr::Path(expr_path) = unwrapped else {
             return None;
         };
         self.closure_bindings
@@ -6239,14 +6245,27 @@ fn is_path_named(func: &syn::Expr, qualifier: &str, name: &str) -> bool {
 /// # Returns
 ///
 /// The position of the closure or the async block that the argument `arg` of a call passes, which
-/// identifies it in [`BodyScanner::scope_index`], after peeling references and, around an async
-/// block, the future wrappers that [`passed_async_block`] peels, or [`None`] if `arg` is neither.
+/// identifies it in [`BodyScanner::scope_index`], after peeling references and, around a closure,
+/// the future wrappers that [`peel_borrowed_future_wrappers`] peels or, around an async block,
+/// those that [`passed_async_block`] peels, or [`None`] if `arg` is neither.
 fn passed_scope_position(arg: &syn::Expr) -> Option<Position> {
     let arg = peel_references(arg);
-    if let syn::Expr::Closure(closure) = arg {
+    if let syn::Expr::Closure(closure) = peel_borrowed_future_wrappers(arg) {
         return Some(closure_position(closure));
     }
     passed_async_block(arg).map(async_position)
+}
+
+/// # Returns
+///
+/// `expr` without parentheses and the future wrappers around it that [`future_wrapper_operand`]
+/// matches, up to the first macro, whose operand isn't part of the body, so that the result borrows
+/// from `expr`.
+fn peel_borrowed_future_wrappers(expr: &syn::Expr) -> &syn::Expr {
+    match future_wrapper_operand(expr) {
+        Some(Cow::Borrowed(operand)) => peel_borrowed_future_wrappers(operand),
+        _ => peel_parens(expr),
+    }
 }
 
 /// # Returns
@@ -11448,8 +11467,16 @@ mod tests {
             ),
             ("Listener::spawn(a, b).await??;\nOk(())", ["2:28", "2:29"]),
             (
+                "Box::pin(Listener::spawn(a, b)).await??;\nOk(())",
+                ["2:38", "2:39"],
+            ),
+            (
                 "let h = Listener::spawn(a, b);\nh.await??;\nOk(())",
                 ["3:8", "3:9"],
+            ),
+            (
+                "let h = Listener::spawn(a, b);\nlet h = Box::pin(h);\nh.await??;\nOk(())",
+                ["4:8", "4:9"],
             ),
         ] {
             let facts = facts_of(&subject(body));
@@ -11460,6 +11487,15 @@ mod tests {
                          {\n    handle.await??;\n    Ok(())\n}";
         assert_eq!(obligations_of(parameter), Vec::<String>::new());
         assert_eq!(sites_of(parameter), ["2:17", "2:18"]);
+        assert_eq!(
+            descriptions_of(&subject(
+                "let h = Listener::spawn(a, b);\nlet h = Box::pin(h);\nh.await??;\nOk(())"
+            )),
+            [
+                "`h.await?` forwards the join error of `h`, bound from `Box::pin(..)`",
+                "`h.await??` forwards the error that the task itself returns",
+            ]
+        );
         let matched = subject(
             "let h = tokio::spawn(run());\nmatch h.await {\nOk(r) => r,\nErr(e) => \
              Err(Error::Join(e)),\n}",
@@ -11734,6 +11770,24 @@ mod tests {
                 "`{source_text}`"
             );
         }
+        assert_eq!(
+            sites_of("fn subject(&self) -> Result<(), Error> {\nBox::pin(self.fut).await\n}"),
+            ["2:10"]
+        );
+        let rebound = subject("let f = load();\nlet r = Box::pin(f).await;\nr?;\nOk(())");
+        assert_eq!(obligations_of(&rebound), Vec::<String>::new());
+        assert_eq!(
+            descriptions_of(&rebound),
+            ["`r?` forwards `r`, bound from `Box::pin(..)`"]
+        );
+        assert_eq!(
+            sites_of(&rebound),
+            sites_of(&subject("let f = load();\nlet r = f.await;\nr?;\nOk(())"))
+        );
+    }
+
+    #[test]
+    fn wrapped_callable_parameters_forward_the_parameter() {
         for body in [
             "Box::pin(fut).await?;\nOk(())",
             "Box::new(fut).await?;\nOk(())",
@@ -11746,14 +11800,44 @@ mod tests {
             assert_eq!(obligations_of(&source_text), ["forward fut"], "`{body}`");
             assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
         }
-        assert_eq!(
-            obligations_of(&subject("retry(Box::new(|| ping()))")),
-            ["forward retry"]
-        );
-        assert_eq!(
-            sites_of("fn subject(&self) -> Result<(), Error> {\nBox::pin(self.fut).await\n}"),
-            ["2:10"]
-        );
+    }
+
+    #[test]
+    fn boxed_closures_are_the_closures_they_box() {
+        for (boxed, unboxed) in [
+            ("retry(Box::new(|| ping()))", "retry(|| ping())"),
+            (
+                "let c = || ping();\nretry(Box::new(c))",
+                "let c = || ping();\nretry(c)",
+            ),
+        ] {
+            let source_text = subject(boxed);
+            assert_eq!(
+                obligations_of(&source_text),
+                ["forward retry", "forward ping"],
+                "`{boxed}`"
+            );
+            assert_eq!(
+                obligations_of(&source_text),
+                obligations_of(&subject(unboxed)),
+                "`{boxed}`"
+            );
+        }
+        for body in [
+            "let h = tokio::task::spawn_blocking(Box::new(|| compute()));\nh.await??;\nOk(())",
+            "let h = std::thread::spawn(Box::new(move || compute()));\nh.join().unwrap()?;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            let mut obligations = obligations_of(&source_text);
+            obligations.sort();
+            let expected: &[&str] = if body.contains("join()") {
+                &["forward compute"]
+            } else {
+                &["direct tokio::task::JoinError", "forward compute"]
+            };
+            assert_eq!(obligations, expected, "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
     }
 
     #[test]
@@ -11966,6 +12050,8 @@ mod tests {
                 &["forward retry", "forward ping"]
             };
             assert_eq!(obligations_of(&passed), expected_passed, "`{wrap}`");
+            let passed_closure = subject(&format!("retry({})", wrapped("(|| ping())")));
+            assert_eq!(obligations_of(&passed_closure), expected_passed, "`{wrap}`");
             let spawned = subject(&format!(
                 "tokio::spawn({}).await??;\nOk(())",
                 wrapped("run()")
@@ -12070,13 +12156,38 @@ mod tests {
         };
         let closure_value =
             |future: &str| subject(&format!("let c = || {future};\nc().await?;\nOk(())"));
+        let in_place = |future: &str| subject(&format!("(|| {future})().await?;\nOk(())"));
+        let origins_of = |source_text: &str| -> Vec<String> {
+            descriptions_of(source_text)
+                .into_iter()
+                .filter_map(|description| {
+                    description
+                        .split_once(" forwards ")
+                        .map(|(_, origin)| origin.to_owned())
+                })
+                .collect()
+        };
+        let scope_kinds_of = |source_text: &str| -> Vec<Option<String>> {
+            sites_of(source_text)
+                .into_iter()
+                .map(|site| site.split_once(' ').map(|(_, kind)| kind.to_owned()))
+                .collect()
+        };
         assert_eq!(
             obligations_of(&adapted(async_block)),
             ["direct Error::Wrap"]
         );
         assert_eq!(
+            origins_of(&in_context(async_block)),
+            ["an error whose source can't be traced"]
+        );
+        assert_eq!(
             obligations_of(&closure_value(async_block)),
             ["forward load"]
+        );
+        assert_eq!(
+            descriptions_of(&in_place(async_block)),
+            ["`(|| ..)().await?` forwards the result of an unnamed callee"]
         );
         for wrap in [
             "Box::pin({})",
@@ -12098,6 +12209,7 @@ mod tests {
             ];
             if !wrap.contains("pin!") {
                 source_texts.push((closure_value(&wrapped), closure_value(async_block)));
+                source_texts.push((in_place(&wrapped), in_place(async_block)));
             }
             for (source_text, unwrapped) in source_texts {
                 assert_eq!(
@@ -12106,8 +12218,13 @@ mod tests {
                     "`{source_text}`"
                 );
                 assert_eq!(
-                    sites_of(&source_text).len(),
-                    sites_of(&unwrapped).len(),
+                    origins_of(&source_text),
+                    origins_of(&unwrapped),
+                    "`{source_text}`"
+                );
+                assert_eq!(
+                    scope_kinds_of(&source_text),
+                    scope_kinds_of(&unwrapped),
                     "`{source_text}`"
                 );
             }
