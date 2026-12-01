@@ -11127,6 +11127,24 @@ mod tests {
             );
             assert_eq!(obligations_of(&source_text), [expected], "`{value}`");
         }
+        let conversion = concat!(
+            "enum Outer { Inner(Inner) }\n",
+            "impl From<Inner> for Outer {\n",
+            "    fn from(inner: Inner) -> Self { Self::Inner(inner) }\n",
+            "}\n",
+        );
+        let in_place = format!(
+            "{conversion}fn subject() -> Result<(), Outer> {{\nErr(Inner::TooLarge.into())\n}}"
+        );
+        let with_factory = format!(
+            "{conversion}fn subject() -> Result<(), Outer> {{\nlet too_large = || \
+             Inner::TooLarge.into();\nErr(too_large())\n}}"
+        );
+        assert_eq!(
+            obligations_of(&with_factory),
+            ["direct Outer::Inner|Inner::TooLarge"]
+        );
+        assert_eq!(obligations_of(&with_factory), obligations_of(&in_place));
     }
 
     #[test]
@@ -11187,7 +11205,7 @@ mod tests {
     }
 
     #[test]
-    fn shadowed_error_factories_are_no_factories() {
+    fn shadowed_or_out_of_scope_error_factories_are_no_factories() {
         const FACTORY: &str = "let too_large = || Error::TooLarge { max };\n";
         for body in [
             "{factory}let too_large = other();\nErr(too_large())",
@@ -11243,9 +11261,11 @@ mod tests {
     }
 
     #[test]
-    fn closures_that_build_no_error_are_no_factories() {
+    fn closures_whose_values_are_not_all_built_errors_are_no_factories() {
         for closure in [
             "|| make()",
+            "|| Outer::from(make())",
+            "|| make().into()",
             "|| self.invalid()",
             "|e| e",
             "|| \"msg\"",
