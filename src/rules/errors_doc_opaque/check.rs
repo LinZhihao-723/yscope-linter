@@ -492,6 +492,47 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_calls_and_their_bindings_are_no_sites() {
+        for body in [
+            "    Box::pin(load()).await?;\n    todo!()\n",
+            "    let f = std::pin::pin!(load());\n    f.await?;\n    todo!()\n",
+            "    let f = load();\n    Box::pin(f).boxed().await?;\n    todo!()\n",
+        ] {
+            let source_text = subject(&["[`load`]'s errors."], body);
+            assert_eq!(positions(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
+    fn wrapped_values_that_are_not_calls_are_sites() {
+        assert_eq!(
+            checked(&subject(
+                &[],
+                "    Box::pin(store.pending).await?;\n    todo!()\n"
+            )),
+            [
+                "6:34: `Box::pin(..).await?` forwards the field `store.pending`, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`"
+            ]
+        );
+        let body = format!("    Box::pin(store.pending).await?; {ALLOW}\n    Ok(())\n");
+        assert_eq!(
+            finished(&values_subject(false, &body)),
+            [format!(
+                "3:1: {}",
+                missing_message(
+                    "1 confirmed opaque site",
+                    "line 10",
+                    "add it as the last subsection"
+                )
+            )]
+        );
+        assert_eq!(finished(&values_subject(true, &body)), Vec::<String>::new());
+    }
+
+    #[test]
     fn macros_whose_result_leaves_the_fn_are_no_sites() {
         for body in [
             "    write!(f, \"x\")?;\n    Ok(())\n",

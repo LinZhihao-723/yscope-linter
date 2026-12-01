@@ -5582,4 +5582,88 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn wrapped_awaited_futures_need_the_wrapped_calls_bullet() {
+        let prepare = |body: &str, bullet: &str| {
+            format!(
+                "/// Prepares the children.\n///\n/// # Returns\n///\n/// The prepared children \
+                 on success.\n///\n/// # Errors\n///\n/// ## Forwarded from calls\n///\n/// * \
+                 {bullet}\npub async fn prepare(submission: Submission) -> \
+                 Result<Vec<PreparedChild>, Error> {{\n    let mut children = \
+                 Vec::new();\n{body}\n}}\n"
+            )
+        };
+        for (body, position) in [
+            (
+                "    let f = Box::pin(PreparedChild::create(submission));\n    \
+                 children.push(f.await?);\n    Ok(children)",
+                "15:26",
+            ),
+            (
+                "    children.push(Box::pin(PreparedChild::create(submission)).await?);\n    \
+                 Ok(children)",
+                "14:68",
+            ),
+            (
+                "    Box::pin(PreparedChild::create(submission)).await.map(|child| vec![child])",
+                "14:29",
+            ),
+            (
+                "    let f = PreparedChild::create(submission).boxed();\n    \
+                 children.push(f.await?);\n    Ok(children)",
+                "15:26",
+            ),
+            (
+                "    let f = std::pin::pin!(PreparedChild::create(submission));\n    \
+                 children.push(f.await?);\n    Ok(children)",
+                "15:26",
+            ),
+            (
+                "    let f = PreparedChild::create(submission);\n    tokio::pin!(f);\n    \
+                 children.push(f.await?);\n    Ok(children)",
+                "16:26",
+            ),
+        ] {
+            assert_eq!(
+                checked(&prepare(body, "[`PreparedChild::create`]'s errors.")),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+            assert_eq!(
+                checked(&prepare(body, "[`Box::pin`]'s errors.")),
+                [
+                    "11:1: \"[`Box::pin`]'s errors\" names a function whose errors `prepare` \
+                     never forwards"
+                        .to_owned(),
+                    format!(
+                        "{position}: `prepare` forwards errors from `PreparedChild::create`, but \
+                         `Forwarded from calls` has no bullet for it; add \"* \
+                         [`PreparedChild::create`]'s errors.\""
+                    ),
+                ],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptors_on_wrapped_futures_need_the_wrapped_calls_as_clause() {
+        let body = "    Box::pin(load()).await.map_err(Error::Io)?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &["[`load`]'s errors."], body)),
+            [
+                "7:1: `subject` maps errors from `load` into [`Error::Io`], but its bullet has no \
+                 `as` clause; write \"* [`load`]'s errors, as [`Error::Io`].\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`load`]'s errors, as [`Error::Io`]."],
+                body
+            )),
+            Vec::<String>::new()
+        );
+    }
 }

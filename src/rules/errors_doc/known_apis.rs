@@ -1,6 +1,6 @@
-//! The library APIs whose errors `errors-doc` knows how to attribute. Every table is matched by the
-//! last segment of a fn path or by a method name only, so a same-named fn of any type is treated
-//! the same way.
+//! The library APIs whose errors `errors-doc` knows how to attribute. Every table but
+//! [`FUTURE_WRAPPER_FNS`] is matched by the last segment of a fn path, a macro path or by a method
+//! name only, so a same-named fn of any type is treated the same way.
 
 /// Methods whose receiver's error passes through unchanged. A member forwards its receiver's
 /// callee, so `foo().map(..)?` forwards `foo`.
@@ -142,7 +142,8 @@ pub const CLOSURE_ADAPTOR_METHODS: [&str; 10] = [
 ];
 
 /// Methods that wrap a future into one with the same output, such as `.instrument(span)` or
-/// `.boxed()`. A spawned task that runs a wrapped future runs what the wrapper's receiver runs.
+/// `.boxed()`. A future wrapped in a member is the future its receiver is, wherever the scan
+/// awaits, binds, matches, spawns or passes it.
 pub const FUTURE_WRAPPER_METHODS: [&str; 6] = [
     "instrument",
     "in_current_span",
@@ -151,6 +152,17 @@ pub const FUTURE_WRAPPER_METHODS: [&str; 6] = [
     "boxed",
     "boxed_local",
 ];
+
+/// Fns that wrap a future into one with the same output, such as `Box::pin(f)`, each as the last
+/// two segments of its path. A call of a member with exactly one argument is the future its
+/// argument is, as for [`FUTURE_WRAPPER_METHODS`].
+pub const FUTURE_WRAPPER_FNS: [(&str, &str); 2] = [("Box", "pin"), ("Box", "new")];
+
+/// Macros that pin a future in place, such as `std::pin::pin!(f)`, by the last segment of the
+/// macro's path. A member's value is the future its only argument is, as for
+/// [`FUTURE_WRAPPER_METHODS`]. `tokio::pin!(f)` is a statement that pins `f` under its own name, so
+/// it is never a value.
+pub const FUTURE_WRAPPER_MACROS: [&str; 1] = ["pin"];
 
 /// The head of the join error of an awaited tokio task, as [`SPAWN_FNS`] traces it.
 pub const JOIN_ERROR_HEAD: &str = "tokio::task::JoinError";
