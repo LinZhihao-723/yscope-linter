@@ -5393,9 +5393,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         })
     }
 
-    /// Records the binding of `name` to `closure` with `let name = closure;`. The errors its body
-    /// evaluates to are classified with its parameters hiding the earlier bindings of their names,
-    /// and with the `let` bindings of the blocks around its value in effect.
+    /// Records the binding of `name` to `closure` with `let name = closure;`.
     fn record_closure_binding(&mut self, name: String, closure: &syn::ExprClosure) {
         let value_error_set = self.value_errors(closure_result(closure));
         let mut error_set = ErrorSet::default();
@@ -11148,16 +11146,20 @@ mod tests {
                 "let io = |e| Error::Io(e);\nload().map_err(io)?;\nOk(())",
                 "either load Error::Io",
             ),
-            (
-                "let too_large = || Error::TooLarge { max };\nread_bounded(max, \
-                 too_large)?;\nOk(())",
-                "forward read_bounded",
-            ),
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
             assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
         }
+    }
+
+    #[test]
+    fn error_factories_passed_to_calls_forward_the_call() {
+        let source_text = subject(
+            "let too_large = || Error::TooLarge { max };\nread_bounded(max, too_large)?;\nOk(())",
+        );
+        assert_eq!(obligations_of(&source_text), ["forward read_bounded"]);
+        assert_eq!(sites_of(&source_text), Vec::<String>::new());
     }
 
     #[test]
@@ -11215,6 +11217,32 @@ mod tests {
     }
 
     #[test]
+    fn qualified_calls_named_like_error_factories_are_no_factory_calls() {
+        for factory in [
+            "let too_large = || Error::TooLarge { max };\n",
+            "let too_large = || Outer::from(Error::TooLarge);\n",
+        ] {
+            for body in [
+                "Err(errors::too_large())",
+                "x.ok_or_else(|| errors::too_large())?;\nOk(())",
+            ] {
+                let with_factory = subject(&format!("{factory}{body}"));
+                let without_factory = subject(body);
+                assert_eq!(
+                    obligations_of(&with_factory),
+                    obligations_of(&without_factory),
+                    "`{factory}{body}`"
+                );
+                assert_eq!(
+                    sites_of(&with_factory),
+                    sites_of(&without_factory),
+                    "`{factory}{body}`"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn closures_that_build_no_error_are_no_factories() {
         for closure in [
             "|| make()",
@@ -11268,6 +11296,10 @@ mod tests {
         );
         assert_eq!(obligations_of(&source_text), ["direct Error::TooLarge"]);
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn calls_of_closures_of_calls_bound_with_let_forward_their_callee() {
         for body in [
             "let r = open();\nmatch r {\nErr(e) => return Err(e),\nOk(v) => Ok(v),\n}",
             "let r = open();\nr?;\nOk(())",

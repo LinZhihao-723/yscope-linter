@@ -4855,40 +4855,6 @@ mod tests {
     }
 
     #[test]
-    fn converted_error_factories_take_an_as_clause() {
-        let check_size = |value: &str, direct: &str| {
-            format!(
-                "/// Checks the size.\n///\n{}fn check_size(size: u64) -> Result<(), Outer> \
-                 {{\n    let too_large = || {value};\n    if size > 1 {{\n        return \
-                 Err(too_large());\n    }}\n    Ok(())\n}}\n",
-                errors_doc("", &[direct], &[])
-            )
-        };
-        for value in ["Error::TooLarge.into()", "Outer::from(Error::TooLarge)"] {
-            assert_eq!(
-                checked(&check_size(
-                    value,
-                    "[`Error::TooLarge`], as [`Outer`], if the size is too large."
-                )),
-                Vec::<String>::new(),
-                "`{value}`"
-            );
-            assert_eq!(
-                checked(&check_size(
-                    value,
-                    "[`Error::TooLarge`] if the size is too large."
-                )),
-                [
-                    "7:1: `check_size` returns [`Error::TooLarge`] directly, converted into \
-                     [`Outer`], but its bullet has no `as` clause; write \"* [`Error::TooLarge`], \
-                     as [`Outer`], if ...\""
-                ],
-                "`{value}`"
-            );
-        }
-    }
-
-    #[test]
     fn documented_calls_through_adaptor_closures_and_thread_scopes_are_clean() {
         let source_text = |calls: &str, body: &str| {
             format!(

@@ -2661,6 +2661,11 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   aren't targets, so its call's bullet takes exactly the built errors, such as
   ``[`insert`]'s errors, as [`Error::PayloadRejected`].``, although most of `insert`'s errors may
   leave unchanged.
+* A closure written in place in `.map_err(..)` doesn't hide the fn's bindings of its parameters'
+  names, as an [error factory](#what-builds-an-error) does. So `load().map_err(|e| Error::Wrap(e))?`
+  after `let e = Error::A;` maps into `Error::A`, where `load().map_err(wrap)?` with
+  `let wrap = |e| Error::Wrap(e);` maps into `Error::Wrap`. Name the parameter apart from the fn's
+  bindings.
 * Return types are recognized by name only. An alias that doesn't end with `Result` isn't checked.
 * A closure that runs in place, or a `let` closure called by name, keeps its `?` sites and `return`s
   to itself, and their errors aren't required, when its call isn't itself in a return position.
