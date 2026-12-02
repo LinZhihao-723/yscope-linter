@@ -1406,10 +1406,23 @@ names itself through a shadowed `let` binding is visited once.
   parameter that the body hands to a spawn fn by name. They only keep `Forwarded from calls`
   bullets from going stale.
 * `mentions`: every expression path, call path, method path (qualified by its builder type, see
-  [Query builders](#query-builders)) and struct-literal path, at any depth, plus `into_iter` and
-  `next` for every `for` loop, the path of every macro that is a callee (see [Macros](#macros)),
-  such as `write!`, and every identifier of an unparsed macro. Patterns are never mentions
-  (`visit_pat` doesn't recurse), so an `Err(Error::X) =>` arm doesn't count as returning `Error::X`.
+  [Query builders](#query-builders)) and struct-literal path, at any depth, other than the data
+  mentions, plus `into_iter` and `next` for every `for` loop, the path of every macro that is a
+  callee (see [Macros](#macros)), such as `write!`, and every identifier of an unparsed macro.
+  Patterns are never mentions (`visit_pat` doesn't recurse), so an `Err(Error::X) =>` arm doesn't
+  count as returning `Error::X`.
+* `data_mentions`: every expression, call or struct-literal path that is data of a constructor, at
+  any depth, in position order, one per position, as a `DataMention` with the primary spellings of
+  the constructors around it, outermost first. `visit_expr_call` and `visit_expr_struct` start the
+  walk, `record_constructor_data`, at a constructor call (`constructor_call`, which leaves out the
+  conversions `conversion_call_operand` peels, such as `Box::new(x)`) or a struct literal that isn't
+  itself data. The walk follows the value positions of the arguments and fields the way
+  `classify_error` reads an error: conversions, references, `Ok`, `Some` and `Err`, an
+  argument-less `.clone()`, block tails, `if` branches and `match` arms. A nested constructor is
+  data, and its own arguments are data of both. Anything else ends the walk, such as a helper or
+  method call, a macro, a closure, an async block, `?`, `return` or an operator. It marks each data
+  path's position in `data_constructors` with the constructors around it, and `record_path_mention`
+  turns a visited path at a marked position into a data mention, and any other into a mention.
 
 `BodyFacts::is_infallible` is true when the body has no obligation, no literal error
 (`has_literal_error`, an error built in place as a literal or a message, recorded outside the scopes
@@ -1476,7 +1489,9 @@ messages) first, plus the error type of the value when the expression names it.
   `Err(CacheError::Internal(InternalError::X))`, is spelled as itself, `CacheError::Internal`, with
   error type `CacheError`: `classify_constructor` never reads a variant's arguments.
 * A constructor call `T::ctor(..)`, such as `Error::not_found(id)`, is spelled `T`, then `T::Ctor`,
-  then `T::ctor`, with error type `T`. So `` [`serde::de::Error::custom`] `` documents
+  then `T::ctor`, with error type `T`. `constructor_spellings` spells both kinds of call, for
+  `classify_constructor` and for the data walk below, and `struct_literal_spellings` spells a struct
+  literal. So `` [`serde::de::Error::custom`] `` documents
   `D::Error::custom(..)`.
 * A method at the end of a chain, `collection.find(filter).with_options(options).await?`, is spelled
   as the last method first, then the chain's earlier method calls. The call at the chain's root is
@@ -2522,7 +2537,7 @@ The targets of `Into { errors }` and `Either { errors }` are each error's `Spell
 `.map_err(|e| Outer::V(T::new(e)))` are targeted only by `Outer::V`, a `From` respelling still
 counts, and two branches that build `Outer::V(Inner::A)` and `Outer::V(Inner::B)` name one target.
 The messages and suggestions name each target's first path. A head naming `Inner::X` pairs with
-nothing there, so it is stale unless the body mentions it, which it does.
+nothing there, and is reported as data of `Outer::V` (`head_mention`).
 * `EitherUnknown`: `Unchecked`, any `as` clause with a link.
 * `HelperError { error_type }`: a head that names `error_type` or one of its variants, or any head
   when `error_type` is unknown. A call bullet never documents it.
@@ -2559,15 +2574,27 @@ Reverse checks find stale documentation, for placed bullets only:
 
 * A direct bullet that pairs with no `Direct` or `HelperError` error, but pairs with a callee in
   `callee_heads`, names a function: it is reported for removal beside the call's bullet.
-* Any other direct bullet is stale when its head pairs with no `Direct` or `HelperError` error,
-  isn't matched by a mention and doesn't name the fn's own error type (`names_own_error_type`). No
-  opaque site or unresolved mapper keeps a head: what an unresolved mapper builds is documented by
-  the `as` clause of its call's bullet, which the `EitherUnknown` requires, and an error that leaves
-  through an opaque site goes under `Forwarded from values`. A head for a variant that a call's
-  error is mapped into, such as `X::V` for `.map_err(X::from)`, isn't kept: the call's bullet
+* Any other direct bullet is stale when its head pairs with no `Direct` or `HelperError` error and
+  doesn't name the fn's own error type (`names_own_error_type`), unless `head_mention` finds that
+  the body writes what it names where it may be an error. `head_mention` matches the head against
+  the mentions and the data mentions with `matches_mention`, and has three outcomes:
+  * `MayBeError`: a mention matches, or a data mention none of whose constructors is in the
+    `Spellings::paths` of an error the fn builds (`ObligationKind::built_errors`: a `Direct` error,
+    its `Mapping::Into` targets, and an `Either`'s errors). The head is kept, since the path may be
+    an `Err` assigned and returned later, a `break` value, an error handed to a call, a carrier or
+    an unparsed macro, or an error built in a closure that a chain returns.
+  * `ErrorData(error)`: only data mentions of built errors match. The bullet is reported as naming
+    data of `error`, the first built error in obligation order whose paths hold the outermost built
+    constructor of the first matching data mention.
+  * `Unmentioned`: nothing matches, and the bullet gets the stale finding.
+
+  No opaque site or unresolved mapper keeps a head: what an unresolved mapper builds is documented
+  by the `as` clause of its call's bullet, which the `EitherUnknown` requires, and an error that
+  leaves through an opaque site goes under `Forwarded from values`. A head for a variant that a
+  call's error is mapped into, such as `X::V` for `.map_err(X::from)`, isn't kept: the call's bullet
   documents it with `as`. A head that pairs with an `Either`'s error, such as `Error::Sql` for
-  `.map_err(Error::Sql)`, is reported before the mention check, since the mapper mentions it, with
-  the call bullet that documents it (`mapped_call_of`).
+  `.map_err(Error::Sql)`, is reported before `head_mention`, since the mapper mentions it, with the
+  call bullet that documents it (`mapped_call_of`).
 * A call bullet is stale when no callee pairs with it and `is_stale_forward` holds. A callee is
   kept in these cases:
   * A nested callee matches it, exactly or loosely, such as a `?` inside the async block the body
@@ -3375,7 +3402,11 @@ Matching:
   maps, ``[`Inner::X`], as [`Error::A`]`` for
   `retry(|| Err(Outer::V(Inner::X))).map_err(Error::A)?`, names the mapping's target in its `as`
   clause, not the error, so `report_inner_first_bullets` doesn't match it. The error is missing at
-  the closure's `Err`, and the bullet is silent while the body mentions its head.
+  the closure's `Err`, and the bullet is reported as data of `Outer::V`, without the inner-first
+  suggestion.
+* Data is followed only through value positions, so a head for data bound with `let` first, passed
+  through a call, a method or a macro, or written in a constructor that is no error the fn builds is
+  kept as a mention, and isn't reported.
 * A call of a closure's own parameter inside a closure that is part of the fn
   (`let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`) is a forward of `cb`, since
   `path_callee` names any called path, which no bullet can link.

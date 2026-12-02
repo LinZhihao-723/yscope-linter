@@ -497,7 +497,8 @@ its name or code.
 >   asked for.
 > * A bullet that names an inner value with the variant as its `as` target, such as
 >   ``[`Inner::X`], as [`Outer::V`]``, is reported at the bullet, with a message that suggests the
->   outermost constructor. A bare inner head, such as ``[`Inner::X`]``, leaves the variant missing.
+>   outermost constructor. A bare inner head, such as ``[`Inner::X`]``, leaves the variant missing,
+>   and is itself reported for removal as data of the variant.
 > * An `as` clause on `Returned directly` is only for an explicit conversion, `.into()`,
 >   `Into::into`, `From::from`, `Box::new` or anyhow, of the outermost constructor, which isn't
 >   followed into its arguments. So `Err(B::W(C::X).into())` in a fn that returns `E` requires
@@ -506,7 +507,8 @@ its name or code.
 >   converted into `Error::Cache`, the converted variant ``[`Error::Cache`]`` passes. It was asked
 >   for a bogus ``as [`CacheError::Internal`]`` before.
 > * A bare `Returned directly` head that names a value inside a mapper's target, such as
->   ``[`Inner::A`]`` beside `.map_err(|_| Outer::V(Inner::A))`, is no longer reported for removal.
+>   ``[`Inner::A`]`` beside `.map_err(|_| Outer::V(Inner::A))`, is reported for removal as data of
+>   the target, ``[`Outer::V`]``, not as what the call's bullet documents.
 >
 > To migrate, re-spell each bullet by its outermost constructor, as the findings suggest, and name
 > the inner value in the free text after the head if it helps. See

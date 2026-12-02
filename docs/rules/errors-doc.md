@@ -584,8 +584,9 @@ The head of an error built in any of these forms is the outermost constructor wr
 the type of a constructor call or the struct of a struct literal. Its arguments and fields are never
 read as errors, as for the [targets of a mapper](#the-as-clause). So
 `Err(WireError::Overflow(String::new()))` is documented by ``[`WireError::Overflow`]``,
-`Err(Outer::V(Inner::X))` by ``[`Outer::V`]`` and `Err(A::V(B::W(C::X)))` by ``[`A::V`]``, not by
-an inner value with an `as` clause, which is reported. The free text after the head may name the
+`Err(Outer::V(Inner::X))` by ``[`Outer::V`]`` and `Err(A::V(B::W(C::X)))` by ``[`A::V`]``, not by an
+inner value with an `as` clause, which is reported, nor by a bare inner value, which is [reported as
+data](#stale-returned-directly-bullets) of the error. The free text after the head may name the
 inner value, as in ``* [`Outer::V`] if the state is missing, with [`Inner::X`] as its cause.``, and
 isn't checked, and several bullets may share a head.
 
@@ -2815,8 +2816,8 @@ bullet with a format finding, or in the wrong subsection, gets no other finding.
 
 ### Stale `Returned directly` bullets
 
-A bullet under `Returned directly` is stale when its head names no error that the body builds or
-mentions:
+A bullet under `Returned directly` is stale when its head names no error that the body builds, and
+the body writes what it names nowhere that could be the fn's error:
 
 ```rust
 /// Inserts the job.
@@ -2840,6 +2841,53 @@ fn insert(&self, job: Job) -> Result<(), Error> {
 $ yscope-linter example.rs
 example.rs:7:1: DOC002 errors-doc: [`Error::Conflict`] is documented under `Returned directly`, but `insert` never returns it directly; remove the bullet, or document the call that returns it under `Forwarded from calls`
 ```
+
+The rule reads syntax, so it can't follow every error to a return. A path that the body writes
+where its value could still leave the fn as the error keeps a head that names it, such as an `Err`
+that the body assigns and returns later, a `break` value, an error that the body hands to a call, to
+a carrier such as `ControlFlow::Break(..)` or to a macro the rule doesn't parse, and an error built
+in a closure whose result a chain returns. A head that names a type is kept by a path under it, so
+``[`syn::Error`]`` is kept by `syn::Error::new_spanned(..)`.
+
+A path written as data of an error that the fn builds keeps nothing. An error the fn builds is one
+it returns directly, as [What builds an error](#what-builds-an-error) lists them, or one that it
+maps a call's or a join error into. Its head is its outermost constructor, and the values in the
+arguments and fields of that constructor, and of the constructors inside them, are its data, read
+the way the error itself is read: through conversions, references, `Ok`, `Some` and `Err`, an
+argument-less `.clone()`, and the tails of blocks, `if` branches and `match` arms. A head that names
+only such data is reported with the error it is part of:
+
+```rust
+/// Loads the state.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Outer::State`] if the state is missing.
+/// * [`Inner::Missing`] if the state is missing.
+pub fn load(empty: bool) -> Result<(), Outer> {
+    if empty {
+        return Err(Outer::State(Inner::Missing));
+    }
+    Ok(())
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:8:1: DOC002 errors-doc: [`Inner::Missing`] names data of [`Outer::State`], which is the head of the error that `load` builds; remove the bullet
+```
+
+The free text of the error's bullet may name the data instead, as in
+``* [`Outer::State`] if the state is missing, with [`Inner::Missing`] as its cause.``
+
+A path is data only where its value is the constructor's argument or field. A helper or method
+call, a macro, a closure, an async block, `?`, `return`, an operator or a block's statements end the
+data, and a path written there, or anywhere else in the body, still keeps the head, as does data of
+a constructor that isn't an error the fn builds, such as the `Outer::State(..)` of
+`stash(Outer::State(Inner::Missing))` or the `Poll::Ready(..)` of
+`Poll::Ready(Err(Inner::Missing))`.
 
 A head is never stale in these cases:
 
@@ -3102,6 +3150,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | ------- | ----- | --- |
 | `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, or document the call that returns it under `Forwarded from calls` `` | See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Document the call that returns it, or remove the bullet. |
 | `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `f` forwards carries it, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if the error leaves the fn through the site. |
+| `` [`I::X`] names data of [`E::V`], which is the head of the error that `f` builds; remove the bullet `` | A head that names only values inside an error that the fn builds, such as ``[`Inner::X`]`` for `Err(Outer::V(Inner::X))`. See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Remove the bullet, and name the value in the free text of the error's bullet if it helps. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards `` | See [Stale `Forwarded from calls` bullets](#stale-forwarded-from-calls-bullets). The body never calls `g`, or calls it without forwarding its error. | Name the function that is forwarded, or remove the bullet. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards; if it documents a call that `f` spells differently, write [`h`] `` | The same, and the body forwards `h`, of the same last segment, which no bullet documents, such as `Storage::load` for ``[`load`]``. Several spellings are joined with `or`, and a method call on another receiver is ``[`<type>::h`]``. The hint also follows the advice beside an opaque site. | Write the bullet as the file spells the call, or remove it. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards from a call; remove the bullet, or, if a value that `f` forwards carries them, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if `g`'s errors reach the fn in a value, such as a task handle or a `select!` arm's binding. |
@@ -3376,19 +3425,18 @@ constructor](#what-builds-an-error):
   the `From` conversion, as the finding names it.
 * For a bare inner head without an `as` clause, such as ``[`Inner::X`]`` for
   `Err(Outer::V(Inner::X))`, add the bullet for the outer variant that the "no bullet" finding at
-  the site names, and remove the old bullet by hand: the body mentions its head, so it isn't
-  reported as stale.
+  the site names, and remove the old bullet, which is reported as data of the variant.
 * Sites that differ only in their inner values are now one error, reported once. Bullets that now
   share a head may stay, one per condition, or merge into one bullet with condition sub-bullets.
   Name the inner value in the free text if it helps, as in
   ``* [`Outer::V`] if the state is missing, with [`Inner::X`] as its cause.``
 * For an error that a closure passed to a call builds and the call's adaptor maps, add the bullet
   that the "no bullet" finding at the closure's `Err` names, such as
-  ``[`Outer::V`], as [`Error::A`]``, and remove the old inner-first bullet by hand, as [Known
-  limits](#known-limits-and-when-to-suppress) describes.
-* A bare `Returned directly` head that names a value inside a mapper's target, such as
-  ``[`Inner::A`]`` beside `load(n).map_err(|_| Outer::V(Inner::A))`, is no longer reported for
-  removal while the body mentions it. Remove it by hand.
+  ``[`Outer::V`], as [`Error::A`]``, and remove the old inner-first bullet, which is reported as
+  data of the error, as [Known limits](#known-limits-and-when-to-suppress) describes.
+* Remove a bare `Returned directly` head that names a value inside a mapper's target, such as
+  ``[`Inner::A`]`` beside `load(n).map_err(|_| Outer::V(Inner::A))`, now reported as data of the
+  target, ``[`Outer::V`]``, in place of the finding that named the call's bullet.
 
 ## Known limits and when to suppress
 
@@ -3546,8 +3594,15 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   `retry(|| Err(Outer::V(Inner::X))).map_err(Error::A)?`, is named by its outermost constructor
   with the adaptor's `as` clause, ``[`Outer::V`], as [`Error::A`]``. A bullet that names an inner
   value with that `as` clause, such as ``[`Inner::X`], as [`Error::A`]``, isn't recognized as one
-  for the error, so the error is reported as missing at the closure's `Err`, and the bullet is
-  silent while the body mentions its head. Remove it by hand when adding the suggested bullet.
+  for the error, since its `as` clause names the mapping's target, not the error. The error is
+  reported as missing at the closure's `Err`, and the bullet as data of ``[`Outer::V`]``, without
+  the suggestion that an inner-first bullet gets.
+* A head that names data of an error the fn builds is kept, and isn't reported, when the data is
+  bound with `let` first, as in `let cause = Inner::X; Err(Outer::V(cause))`, passed through a
+  call, a method or a macro, as in `Err(Outer::V(pick(Inner::X)))`, or written in a constructor
+  that isn't an error the fn builds, such as one that the body hands to a call. The body writes the
+  path somewhere that could be an error, as [Stale `Returned directly`
+  bullets](#stale-returned-directly-bullets) describes. Remove such a bullet by hand.
 * A call of a closure's own parameter inside a closure that is part of the fn, such as the `cb()` of
   `let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`, forwards `cb`, which no bullet
   can link. Call the fn that the passed closure calls directly, or suppress the statement with an
