@@ -1209,14 +1209,14 @@ written. `CalleePath::display` gives `Self::f` for messages, and `CalleePath::su
 body scope, outside nested items, and resolves the impl's self type and the trait as
 `FnItem::self_type_path` and `trait_path` write them. `resolve(path, is_rooted)` gives a `Target`:
 
-1. `Self::f` in an associated fn is `Own(f)`. Any other path through `Self` is `Unresolved`.
-2. A rooted path is `Full { path, is_rooted: true }`, not looked up.
+1. `Self::f` in an associated fn is `Own`. Any other path through `Self` is `Unresolved`.
+2. A rooted path is `Full { path, anchor: Rooted }`, not looked up.
 3. The first segment is looked up in the body scope, then in the fn's module scope, then in each
    enclosing module's scope while the scope inside it `inherits_parent`. An `Import` gives the
    imported path followed by the rest, rooted or relative as the import is, and also relative when
    the import's first segment is declared in the same scope. `Declared` gives the path, relative.
 4. Not found or `Ambiguous` is `Unresolved(path)`.
-5. A `Full` whose parent equals the resolved self type or trait is `Own(f)`. If those don't
+5. A `Full` whose parent equals the resolved self type or trait is `Own`. If those don't
    resolve, the written parent must equal them, or a rooted parent must be them inside modules.
 
 Two `Full` targets are equal (`full_paths_equal`) when their paths are equal, or when one is rooted,
@@ -1279,9 +1279,10 @@ the nested callees in the order of their spellings, each once.
   around it, which `visit_item` fills outside fn bodies (`fn_depth` is 0). Same-named modules at the
   same path share one. `ModuleScope::add_item` binds each name that an item binds:
   * `use a::b::c;` binds `c`, `use a::{self, d as e};` binds `a` and `e`, as a
-    `Binding::Import { path, is_rooted, is_relative }`: rooted for a tree that starts with `::` or
-    `crate`, relative for one that starts with `self` or `super`. A rename to `_` and a glob bind
-    nothing, except that `use super::*;` sets `inherits_parent`.
+    `Binding::Import { path, anchor }`, whose `PathAnchor` is `Rooted` for a tree that starts with
+    `::` or `crate`, `Relative` for one that starts with `self` or `super`, and `Unanchored`
+    otherwise. A rename to `_` and a glob bind nothing, except that `use super::*;` sets
+    `inherits_parent`.
   * A fn, struct, enum, union, trait, type alias, const, static or module is `Binding::Declared`.
   * A name bound to two different bindings is `Binding::Ambiguous`.
 * `names_same_type(scope, left, right)`: whether two type paths name the same type. A one-segment

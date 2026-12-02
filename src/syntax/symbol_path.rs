@@ -242,7 +242,7 @@ impl fmt::Display for SymbolPath {
 }
 
 /// A symbol path with whether it was written rooted.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenPath {
     pub path: SymbolPath,
 
@@ -291,9 +291,16 @@ pub fn is_rooted_syn_path(path: &syn::Path) -> bool {
 
 /// # Returns
 ///
+/// Whether `name` is in upper camel case: it starts with an uppercase letter and has no underscore.
+pub fn is_upper_camel_case(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase) && !name.contains('_')
+}
+
+/// # Returns
+///
 /// Whether the path written in doc text `text` is rooted: after the disambiguator and the qualified
 /// self that [`SymbolPath::parse`] rewrites, it starts with `::`, `crate` or `super`.
-pub fn is_rooted_text(text: &str) -> bool {
+fn is_rooted_text(text: &str) -> bool {
     let mut text = text.trim();
     if let Some((disambiguator, rest)) = text.split_once('@')
         && is_identifier(disambiguator)
@@ -309,13 +316,6 @@ pub fn is_rooted_text(text: &str) -> bool {
             .split("::")
             .next()
             .is_some_and(|first| matches!(first.trim(), "crate" | "super"))
-}
-
-/// # Returns
-///
-/// Whether `name` is in upper camel case: it starts with an uppercase letter and has no underscore.
-pub fn is_upper_camel_case(name: &str) -> bool {
-    name.chars().next().is_some_and(char::is_uppercase) && !name.contains('_')
 }
 
 /// # Returns

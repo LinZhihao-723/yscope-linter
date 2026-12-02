@@ -8,31 +8,28 @@ use crate::rules::errors_doc::body::CalleePath;
 use crate::rules::errors_doc::file_index::Binding;
 use crate::rules::errors_doc::file_index::FileIndex;
 use crate::rules::errors_doc::file_index::ModuleScope;
+use crate::rules::errors_doc::file_index::PathAnchor;
 use crate::rules::errors_doc::items::FnItem;
 use crate::rules::errors_doc::symbol::QualifierLinks;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::WrittenPath;
 
 /// What a path names once it is resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Target {
-    /// The fn `name` of the scanned fn's own type: `Self::name`, or a path through the impl's self
-    /// type or the implemented or enclosing trait.
-    Own(String),
+    /// A fn of the scanned fn's own type, named by the path's last segment: `Self::name`, or a path
+    /// through the impl's self type or the implemented or enclosing trait.
+    Own,
 
     /// A path through the `use` items and the declared items in scope.
     Full {
         path: SymbolPath,
 
-        /// Whether the path starts at the crate's root or above the module: it is written with
-        /// `::`, `crate` or `super`, or it is imported by a `use` item that starts with `::` or
-        /// `crate`.
-        is_rooted: bool,
-
-        /// Whether the path starts at the module, whose own path the linter doesn't know: it names
-        /// an item the module declares, or it is imported by a `use` item that starts with `self`,
-        /// `super` or a module the module declares.
-        is_relative: bool,
+        /// Where the path starts: [`PathAnchor::Rooted`] if it is written with `::`, `crate` or
+        /// `super`, or imported by a `use` item that starts with `::` or `crate`, and
+        /// [`PathAnchor::Relative`] if it names an item the module declares, or is imported by a
+        /// `use` item that starts with `self`, `super` or a module the module declares.
+        anchor: PathAnchor,
     },
 
     /// A path whose first segment nothing in scope binds, as written, such as one from a glob
@@ -45,7 +42,7 @@ pub enum Target {
 /// # Type Parameters
 ///
 /// * `'callee` - The lifetime of the callee.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ResolvedCallee<'callee> {
     pub callee: &'callee CalleePath,
     pub target: Target,
@@ -56,7 +53,7 @@ pub struct ResolvedCallee<'callee> {
 /// # Type Parameters
 ///
 /// * `'path` - The lifetime of the path.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ResolvedPath<'path> {
     pub path: &'path SymbolPath,
     pub target: Target,
@@ -131,7 +128,7 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
     pub fn resolve(&self, path: &SymbolPath, is_rooted: bool) -> Target {
         let target = self.resolve_in_scope(path, is_rooted);
         if self.names_own_type(path, &target) {
-            Target::Own(path.last().to_owned())
+            Target::Own
         } else {
             target
         }
@@ -176,24 +173,22 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
         match (fact.callee.form, &fact.target) {
             (CallForm::Method | CallForm::SelfMethod, _) => bullet.path.len() > 1,
             (CallForm::OwnMethod, _) => match &bullet.target {
-                Target::Own(_) => true,
+                Target::Own => true,
                 Target::Unresolved(path) => path
                     .qualifier()
                     .is_some_and(|qualifier| self.fn_item.scope.is_self_name(qualifier)),
                 Target::Full { .. } => false,
             },
-            (CallForm::Path, Target::Own(_)) => matches!(bullet.target, Target::Own(_)),
-            (CallForm::Path, Target::Full { .. }) => match &bullet.target {
-                Target::Own(_) => false,
-                Target::Full { .. } => full_paths_equal(&fact.target, &bullet.target),
-                Target::Unresolved(path) => full_paths_equal(
-                    &fact.target,
-                    &Target::Full {
-                        path: path.clone(),
-                        is_rooted: false,
-                        is_relative: false,
-                    },
-                ),
+            (CallForm::Path, Target::Own) => matches!(bullet.target, Target::Own),
+            (CallForm::Path, Target::Full { path, anchor }) => match &bullet.target {
+                Target::Own => false,
+                Target::Full {
+                    path: bullet_path,
+                    anchor: bullet_anchor,
+                } => full_paths_equal((path, *anchor), (bullet_path, *bullet_anchor)),
+                Target::Unresolved(bullet_path) => {
+                    full_paths_equal((path, *anchor), (bullet_path, PathAnchor::Unanchored))
+                }
             },
             _ => self.matches_unresolved(fact.callee, bullet),
         }
@@ -239,7 +234,7 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
         };
         let bullet_path = match &bullet.target {
             Target::Full { path, .. } | Target::Unresolved(path) => path,
-            Target::Own(_) => bullet.path,
+            Target::Own => bullet.path,
         };
         let scope = &self.fn_item.scope;
         bullet_path.qualifier().is_some_and(|doc_qualifier| {
@@ -256,7 +251,7 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
     fn resolve_in_scope(&self, path: &SymbolPath, is_rooted: bool) -> Target {
         if path.first() == "Self" {
             return if path.len() == 2 && self.fn_item.is_associated {
-                Target::Own(path.last().to_owned())
+                Target::Own
             } else {
                 Target::Unresolved(path.clone())
             };
@@ -264,8 +259,7 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
         if is_rooted {
             return Target::Full {
                 path: path.clone(),
-                is_rooted: true,
-                is_relative: false,
+                anchor: PathAnchor::Rooted,
             };
         }
         let Some((scope, binding)) = self.lookup(path.first()) else {
@@ -274,21 +268,22 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
         match binding {
             Binding::Import {
                 path: imported,
-                is_rooted,
-                is_relative,
+                anchor,
             } => {
                 let starts_at_declared =
                     matches!(scope.binding(imported.first()), Some(Binding::Declared));
+                let anchor = match anchor {
+                    PathAnchor::Unanchored if starts_at_declared => PathAnchor::Relative,
+                    _ => *anchor,
+                };
                 Target::Full {
                     path: path.with_first_replaced(imported),
-                    is_rooted: *is_rooted,
-                    is_relative: *is_relative || (!is_rooted && starts_at_declared),
+                    anchor,
                 }
             }
             Binding::Declared => Target::Full {
                 path: path.clone(),
-                is_rooted: false,
-                is_relative: true,
+                anchor: PathAnchor::Relative,
             },
             Binding::Ambiguous => Target::Unresolved(path.clone()),
         }
@@ -339,23 +334,19 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
                 (
                     Target::Full {
                         path: full_path,
-                        is_rooted,
-                        is_relative,
+                        anchor,
                     },
-                    Target::Full { .. },
+                    Target::Full {
+                        path: own_path,
+                        anchor: own_anchor,
+                    },
                 ) => full_path.parent().is_some_and(|full_parent| {
-                    full_paths_equal(
-                        &Target::Full {
-                            path: full_parent,
-                            is_rooted: *is_rooted,
-                            is_relative: *is_relative,
-                        },
-                        &own_type.target,
-                    )
+                    full_paths_equal((&full_parent, *anchor), (own_path, *own_anchor))
                 }),
-                (Target::Full { is_rooted, .. }, Target::Unresolved(_)) => {
+                (Target::Full { anchor, .. }, Target::Unresolved(_)) => {
                     written_parent == own_type.written
-                        || (*is_rooted && written_parent.is_inside_modules(&own_type.written))
+                        || (*anchor == PathAnchor::Rooted
+                            && written_parent.is_inside_modules(&own_type.written))
                 }
                 (Target::Unresolved(_), Target::Unresolved(_)) => {
                     written_parent == own_type.written
@@ -387,32 +378,23 @@ impl<'ast> Visit<'ast> for BodyItems {
     }
 }
 
-/// Two `Full` targets are equal when their paths are equal, or when one is rooted, the other is
-/// relative to the module, and the rooted path is the relative one inside modules, as
+/// Two full paths, each with its anchor, are equal when the paths are equal, or when one is rooted,
+/// the other is relative to the module, and the rooted path is the relative one inside modules, as
 /// [`SymbolPath::is_inside_modules`] decides, since the linter doesn't know the module's own path.
 ///
 /// # Returns
 ///
-/// Whether `left` and `right` are equal `Full` targets.
-fn full_paths_equal(left: &Target, right: &Target) -> bool {
-    let (
-        Target::Full {
-            path: left_path,
-            is_rooted: left_is_rooted,
-            is_relative: left_is_relative,
-        },
-        Target::Full {
-            path: right_path,
-            is_rooted: right_is_rooted,
-            is_relative: right_is_relative,
-        },
-    ) = (left, right)
-    else {
-        return false;
-    };
+/// Whether `left` and `right` are equal.
+fn full_paths_equal(
+    (left_path, left_anchor): (&SymbolPath, PathAnchor),
+    (right_path, right_anchor): (&SymbolPath, PathAnchor),
+) -> bool {
     left_path == right_path
-        || (*left_is_rooted && *right_is_relative && left_path.is_inside_modules(right_path))
-        || (*right_is_rooted && *left_is_relative && right_path.is_inside_modules(left_path))
+        || match (left_anchor, right_anchor) {
+            (PathAnchor::Rooted, PathAnchor::Relative) => left_path.is_inside_modules(right_path),
+            (PathAnchor::Relative, PathAnchor::Rooted) => right_path.is_inside_modules(left_path),
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -449,20 +431,16 @@ mod tests {
 
     /// # Returns
     ///
-    /// `target` as `own <name>`, `full <path>` followed by ` rooted` or ` relative` if it is, or
+    /// `target` as `own`, `full <path>` followed by ` rooted` or ` relative` if it is, or
     /// `unresolved <path>`.
     fn shown(target: &Target) -> String {
         match target {
-            Target::Own(name) => format!("own {name}"),
-            Target::Full {
-                path,
-                is_rooted,
-                is_relative,
-            } => {
-                let anchor = match (is_rooted, is_relative) {
-                    (true, _) => " rooted",
-                    (_, true) => " relative",
-                    _ => "",
+            Target::Own => "own".to_owned(),
+            Target::Full { path, anchor } => {
+                let anchor = match anchor {
+                    PathAnchor::Rooted => " rooted",
+                    PathAnchor::Relative => " relative",
+                    PathAnchor::Unanchored => "",
                 };
                 format!("full {path}{anchor}")
             }
@@ -478,6 +456,13 @@ mod tests {
         shown(&resolver.resolve(&written_path.path, written_path.is_rooted))
     }
 
+    /// # Returns
+    ///
+    /// The callee of the path written `text`, called as `form`, with its rootedness as written.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `text` isn't a valid path.
     fn callee(text: &str, form: CallForm) -> CalleePath {
         let written_path = WrittenPath::parse(text).expect("valid path");
         CalleePath {
@@ -553,10 +538,10 @@ mod tests {
         );
         with_resolver(source_text, |resolver| {
             for (text, expected) in [
-                ("Self::load", "own load"),
-                ("Store::load", "own load"),
-                ("crate::store::Store::load", "own load"),
-                ("Loader::prepare", "own prepare"),
+                ("Self::load", "own"),
+                ("Store::load", "own"),
+                ("crate::store::Store::load", "own"),
+                ("Loader::prepare", "own"),
                 ("store::Store::load", "unresolved store::Store::load"),
                 ("Self::Inner::load", "unresolved Self::Inner::load"),
                 ("Cache::load", "unresolved Cache::load"),
@@ -575,8 +560,8 @@ mod tests {
         );
         with_resolver(unresolved_type, |resolver| {
             for (text, expected) in [
-                ("Store::load", "own load"),
-                ("crate::store::Store::load", "own load"),
+                ("Store::load", "own"),
+                ("crate::store::Store::load", "own"),
                 (
                     "crate::store::Other::load",
                     "full store::Other::load rooted",
@@ -594,8 +579,8 @@ mod tests {
         );
         with_resolver(declared_type, |resolver| {
             for (text, expected) in [
-                ("Store::load", "own load"),
-                ("crate::db::Store::load", "own load"),
+                ("Store::load", "own"),
+                ("crate::db::Store::load", "own"),
                 ("crate::db::Other::load", "full db::Other::load rooted"),
             ] {
                 assert_eq!(resolved(resolver, text), expected, "`{text}`");
@@ -643,41 +628,68 @@ mod tests {
 
     #[test]
     fn full_paths_are_equal_as_written_or_as_a_rooted_suffix_of_a_relative_path() {
-        let full = |path: &str, is_rooted: bool, is_relative: bool| Target::Full {
-            path: SymbolPath::parse(path).expect("valid path"),
-            is_rooted,
-            is_relative,
+        let equal = |left: &str, left_anchor: PathAnchor, right: &str, right_anchor: PathAnchor| {
+            let left = SymbolPath::parse(left).expect("valid path");
+            let right = SymbolPath::parse(right).expect("valid path");
+            full_paths_equal((&left, left_anchor), (&right, right_anchor))
         };
-        assert!(full_paths_equal(
-            &full("a::load", false, false),
-            &full("a::load", true, false)
-        ));
-        assert!(full_paths_equal(
-            &full("db::store::load", true, false),
-            &full("store::load", false, true)
-        ));
-        assert!(full_paths_equal(
-            &full("load", false, true),
-            &full("store::load", true, false)
-        ));
-        assert!(!full_paths_equal(
-            &full("store::load", false, false),
-            &full("load", false, true)
-        ));
-        assert!(!full_paths_equal(
-            &full("store::load", true, false),
-            &full("load", true, false)
-        ));
-        assert!(!full_paths_equal(
-            &full("other::load", true, false),
-            &full("store::load", false, true)
-        ));
-        assert!(!full_paths_equal(
-            &full("storage::Storage::load", true, false),
-            &full("load", false, true)
-        ));
-        let unresolved = Target::Unresolved(SymbolPath::parse("load").expect("valid path"));
-        assert!(!full_paths_equal(&unresolved, &unresolved));
+        for (left, left_anchor, right, right_anchor, expected) in [
+            (
+                "a::load",
+                PathAnchor::Unanchored,
+                "a::load",
+                PathAnchor::Rooted,
+                true,
+            ),
+            (
+                "db::store::load",
+                PathAnchor::Rooted,
+                "store::load",
+                PathAnchor::Relative,
+                true,
+            ),
+            (
+                "load",
+                PathAnchor::Relative,
+                "store::load",
+                PathAnchor::Rooted,
+                true,
+            ),
+            (
+                "store::load",
+                PathAnchor::Unanchored,
+                "load",
+                PathAnchor::Relative,
+                false,
+            ),
+            (
+                "store::load",
+                PathAnchor::Rooted,
+                "load",
+                PathAnchor::Rooted,
+                false,
+            ),
+            (
+                "other::load",
+                PathAnchor::Rooted,
+                "store::load",
+                PathAnchor::Relative,
+                false,
+            ),
+            (
+                "storage::Storage::load",
+                PathAnchor::Rooted,
+                "load",
+                PathAnchor::Relative,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                equal(left, left_anchor, right, right_anchor),
+                expected,
+                "`{left}` ({left_anchor:?}) and `{right}` ({right_anchor:?})"
+            );
+        }
     }
 
     #[test]

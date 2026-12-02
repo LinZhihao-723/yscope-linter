@@ -1300,11 +1300,16 @@ impl FnCheck<'_, '_> {
     /// The finding of `bullet`, whose head names an error that the body maps the errors of
     /// `mapped_call` into, which its call bullet documents, at the bullet.
     fn mapped_head_finding(&self, bullet: &DirectBullet, mapped_call: &MappedCall) -> Finding {
+        let type_hint = if mapped_call.has_type_placeholder {
+            TYPE_PLACEHOLDER_HINT
+        } else {
+            ""
+        };
         Finding {
             position: bullet.position,
             message: format!(
                 "[`{}`] is what `{}` maps `{}`'s errors into, which \"{}\" documents under `{}`; \
-                 remove the bullet",
+                 remove the bullet{type_hint}",
                 bullet.head,
                 self.fn_item.name,
                 mapped_call.callee,
@@ -1317,8 +1322,9 @@ impl FnCheck<'_, '_> {
     /// # Returns
     ///
     /// The first call, in obligation order, whose error an `Either` maps into an error that the
-    /// head of the direct bullet at `bullet_index` names, with the call bullet that documents it,
-    /// or [`None`] if there is none.
+    /// head of the direct bullet at `bullet_index` names, with the call bullet that documents it as
+    /// written, or as suggested if no call bullet pairs with the call, or [`None`] if there is no
+    /// such call.
     fn mapped_call_of(
         &self,
         obligations: &[&Obligation],
@@ -1335,7 +1341,20 @@ impl FnCheck<'_, '_> {
         let kind = &obligations[obligation_index].kind;
         let callee = kind.callee()?.primary();
         let requirement = self.call_requirement(kind)?;
-        Some(self.mapped_call(callee, &requirement))
+        let Some(call_bullet_index) = sorted_docs(&coverage.calls, obligation_index)
+            .first()
+            .copied()
+        else {
+            return Some(self.mapped_call(callee, &requirement));
+        };
+        Some(MappedCall {
+            callee: callee.display(),
+            suggestion: format!(
+                "* {}.",
+                self.section.call_bullets[call_bullet_index].quoted()
+            ),
+            has_type_placeholder: false,
+        })
     }
 
     /// # Returns
@@ -3261,6 +3280,36 @@ mod tests {
         );
         assert_eq!(
             checked(&subject(&[], &[sql_bullet], path_mapped)),
+            Vec::<String>::new()
+        );
+        let method_mapped = "    self.store.load().map_err(Error::Io)?;\n    Ok(())";
+        let store_bullet = "[`Store::load`]'s errors, as [`Error::Io`].";
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Io`] if it fails."],
+                &[store_bullet],
+                method_mapped
+            )),
+            [
+                "7:1: [`Error::Io`] is what `subject` maps `load`'s errors into, which \"* \
+                 [`Store::load`]'s errors, as [`Error::Io`].\" documents under `Forwarded from \
+                 calls`; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`Error::Io`] if it fails.", store_bullet],
+                method_mapped
+            )),
+            [
+                "7:1: [`Error::Io`] is what `subject` maps `load`'s errors into, which \"* \
+                 [`Store::load`]'s errors, as [`Error::Io`].\" documents under `Forwarded from \
+                 calls`; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[store_bullet], method_mapped)),
             Vec::<String>::new()
         );
         let closure_mapped = "    load().map_err(|_| Error::Other)?;\n    Ok(())";

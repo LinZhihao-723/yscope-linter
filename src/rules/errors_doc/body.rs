@@ -8828,6 +8828,9 @@ mod tests {
             .collect()
     }
 
+    /// # Returns
+    ///
+    /// The paths of the spellings of `callee`, joined with `|`.
     fn spelled_callee(callee: &CalleeSpellings) -> String {
         callee
             .paths()

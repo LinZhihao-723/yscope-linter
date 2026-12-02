@@ -677,7 +677,7 @@ pub enum HelperKind {
 }
 
 /// The names that the `use` items and the declared items of one module, or of one fn body, bind.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ModuleScope {
     bindings: HashMap<String, Binding>,
 
@@ -784,17 +784,15 @@ impl ModuleScope {
             return;
         }
         let first = segments.first().map(String::as_str);
-        let is_rooted = has_leading_colon || first == Some("crate");
-        let is_relative = !has_leading_colon && matches!(first, Some("self" | "super"));
+        let anchor = if has_leading_colon || first == Some("crate") {
+            PathAnchor::Rooted
+        } else if matches!(first, Some("self" | "super")) {
+            PathAnchor::Relative
+        } else {
+            PathAnchor::Unanchored
+        };
         if let Some(path) = SymbolPath::parse(&segments.join("::")) {
-            self.bind(
-                name,
-                Binding::Import {
-                    path,
-                    is_rooted,
-                    is_relative,
-                },
-            );
+            self.bind(name, Binding::Import { path, anchor });
         }
     }
 
@@ -817,11 +815,9 @@ pub enum Binding {
     Import {
         path: SymbolPath,
 
-        /// Whether the `use` item starts with `::` or `crate`.
-        is_rooted: bool,
-
-        /// Whether the `use` item starts with `self` or `super`.
-        is_relative: bool,
+        /// Where the `use` item starts: [`PathAnchor::Rooted`] with `::` or `crate`, and
+        /// [`PathAnchor::Relative`] with `self` or `super`.
+        anchor: PathAnchor,
     },
 
     /// The module declares an item of the name.
@@ -829,6 +825,19 @@ pub enum Binding {
 
     /// The name is bound twice, differently, so it is left unresolved.
     Ambiguous,
+}
+
+/// Where a path starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAnchor {
+    /// The path starts at the crate's root or above the module.
+    Rooted,
+
+    /// The path starts at the module, whose own path the linter doesn't know.
+    Relative,
+
+    /// The path starts at what its first segment names, such as an external crate.
+    Unanchored,
 }
 
 /// Collects the expressions through which an error may leave a fn body or a closure: the values of
@@ -1116,6 +1125,29 @@ mod tests {
     }
 
     #[test]
+    fn call_qualifier_links_hold_traits_imported_only_names_and_type_aliases() {
+        let syntax_tree = syn::parse_file(
+            "use config::YamlConfig;\nuse crate::Error as CacheError;\ntype Db = \
+             sqlx::Pool;\ntrait Local {}\nimpl Display for S {}\nfn f() -> Result<(), CacheError> \
+             { Ok(()) }",
+        )
+        .expect("valid file");
+        let call_qualifier_links = FileIndex::build(&syntax_tree).call_qualifier_links();
+        for (left, right) in [
+            ("ServerConfig", "YamlConfig"),
+            ("S", "Local"),
+            ("S", "Display"),
+            ("Db", "Pool"),
+        ] {
+            assert!(
+                call_qualifier_links.are_linked(left, right),
+                "`{left}` and `{right}`"
+            );
+        }
+        assert!(!call_qualifier_links.are_linked("Error", "CacheError"));
+    }
+
+    #[test]
     fn conversions_come_from_from_impls_and_from_fields() {
         let syntax_tree = syn::parse_file(concat!(
             "enum DecodeError { Incomplete, Invalid(ProtocolError) }\n",
@@ -1306,15 +1338,11 @@ mod tests {
             .module_scope(&module_path)
             .and_then(|scope| scope.binding(name))
         {
-            Some(Binding::Import {
-                path,
-                is_rooted,
-                is_relative,
-            }) => {
-                let anchor = match (is_rooted, is_relative) {
-                    (true, _) => " rooted",
-                    (_, true) => " relative",
-                    _ => "",
+            Some(Binding::Import { path, anchor }) => {
+                let anchor = match anchor {
+                    PathAnchor::Rooted => " rooted",
+                    PathAnchor::Relative => " relative",
+                    PathAnchor::Unanchored => "",
                 };
                 format!("import {path}{anchor}")
             }
