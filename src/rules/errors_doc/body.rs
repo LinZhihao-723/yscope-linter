@@ -15,12 +15,14 @@ use crate::rules::errors_doc::file_index::ExitCollector;
 use crate::rules::errors_doc::file_index::FileIndex;
 use crate::rules::errors_doc::file_index::HelperFn;
 use crate::rules::errors_doc::file_index::HelperKind;
+use crate::rules::errors_doc::file_index::closure_outcome_leaves;
 use crate::rules::errors_doc::items::CallableOutput;
 use crate::rules::errors_doc::items::FnItem;
 use crate::rules::errors_doc::known_apis;
 use crate::rules::errors_doc::macros;
 use crate::rules::errors_doc::macros::MacroKind;
 use crate::rules::errors_doc::pass_through;
+use crate::rules::errors_doc::pass_through::OutcomeLeaf;
 use crate::rules::errors_doc::pass_through::PassThrough;
 use crate::syntax::blocks;
 use crate::syntax::expr_text;
@@ -227,16 +229,36 @@ impl ObligationKind {
     /// # Returns
     ///
     /// The errors that the fn builds for the obligation: the error of a `Direct` and the errors it
-    /// is mapped [`Mapping::Into`], and the errors of an `Either`.
+    /// is mapped [`Mapping::Into`], the errors of an `Either`, and the errors that a `Direct` or a
+    /// `Forward` mapped [`Mapping::Several`] ways builds.
     pub fn built_errors(&self) -> impl Iterator<Item = &Spellings> {
         let mapped_errors: &[Spellings] = match self {
             Self::Direct {
-                mapping: Mapping::Into { errors },
+                mapping: Mapping::Into { errors } | Mapping::Several { built: errors, .. },
+                ..
+            }
+            | Self::Forward {
+                mapping: Mapping::Several { built: errors, .. },
                 ..
             } => errors,
             _ => &[],
         };
         self.errors().iter().chain(mapped_errors)
+    }
+
+    /// # Returns
+    ///
+    /// The errors that the fn maps a callee's error into: the errors of an `Either`, and the errors
+    /// that a `Forward` mapped [`Mapping::Several`] ways builds. Any other obligation has none.
+    pub fn mapped_errors(&self) -> &[Spellings] {
+        match self {
+            Self::Either { errors, .. }
+            | Self::Forward {
+                mapping: Mapping::Several { built: errors, .. },
+                ..
+            } => errors,
+            _ => &[],
+        }
     }
 
     /// # Returns
@@ -249,6 +271,27 @@ impl ObligationKind {
             | Self::Either { callee, .. }
             | Self::EitherUnknown { callee, .. } => Some(callee),
             Self::Direct { .. } | Self::HelperError { .. } => None,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// `self` with its error mapped anew: a callee's error as a `Forward` mapped as
+    /// `callee_mapping` tells, and a `Direct` error mapped as `direct_mapping` tells. A
+    /// `HelperError` is left as it is.
+    fn remapped(self, callee_mapping: Mapping, direct_mapping: Mapping) -> Self {
+        match self {
+            Self::Forward { callee, .. }
+            | Self::Either { callee, .. }
+            | Self::EitherUnknown { callee, .. } => Self::Forward {
+                callee,
+                mapping: callee_mapping,
+            },
+            Self::Direct { error, .. } => Self::Direct {
+                error,
+                mapping: direct_mapping,
+            },
+            Self::HelperError { .. } => self,
         }
     }
 }
@@ -272,6 +315,15 @@ pub enum Mapping {
     /// `handle.await.map_err(Error::TaskJoin)`. Only a `Direct` error is mapped so: a callee's
     /// error mapped into errors is an `Either`.
     Into { errors: Vec<Spellings> },
+
+    /// The error is mapped explicitly by a mapper with more than one target, as
+    /// [`ErrorSet::target_count`] counts them, such as `|e| if c { Error::A } else { Error::B }`:
+    /// into the errors of `built`, and also into errors that the scan can't name, such as the error
+    /// passed on or converted, if `has_unnamed` is set.
+    Several {
+        built: Vec<Spellings>,
+        has_unnamed: bool,
+    },
 }
 
 /// The paths that may document one error or callee.
@@ -642,9 +694,42 @@ impl ErrorSet {
 
     /// # Returns
     ///
+    /// Whether some branch is unknown, a value or a literal, which the set can't name as an error.
+    const fn has_unnamed(&self) -> bool {
+        self.has_unknown || self.has_value || self.has_literal
+    }
+
+    /// # Returns
+    ///
+    /// The number of targets of a mapper whose outcomes the set holds: one for each error, and one
+    /// for all the branches that the set can't name together, as [`Self::has_unnamed`] tells.
+    fn target_count(&self) -> usize {
+        self.errors.len() + usize::from(self.has_unnamed())
+    }
+
+    /// # Returns
+    ///
     /// The errors, or [`None`] if there are none or some branch is unknown.
     fn into_resolved_errors(self) -> Option<Vec<Spellings>> {
         (!self.has_unknown && !self.errors.is_empty()).then_some(self.errors)
+    }
+
+    /// # Returns
+    ///
+    /// The mapper whose outcomes the set holds: in [`HelperMode::Mapper`], one with more than one
+    /// target, as [`Self::target_count`] counts them, maps in [`Mapper::Several`] ways. Otherwise,
+    /// it builds the set's errors, or is [`None`] if they aren't resolved, as
+    /// [`Self::into_resolved_errors`] decides.
+    fn into_mapper(self, mode: HelperMode) -> Option<Mapper> {
+        if mode == HelperMode::Mapper && self.target_count() > 1 {
+            let has_unnamed = self.has_unnamed();
+            return Some(Mapper::Several {
+                built: self.errors,
+                has_unnamed,
+            });
+        }
+        self.into_resolved_errors()
+            .map(|errors| Mapper::Errors { errors })
     }
 }
 
@@ -704,8 +789,13 @@ struct ClosureBinding {
     kind: ClosureBindingKind,
 
     /// The errors the closure's body evaluates to, with its parameters hiding outer bindings, when
-    /// the closure is used as an error mapper, or as an error factory when all of them are built.
+    /// the closure is used as an error factory and all of them are built.
     error_set: ErrorSet,
+
+    /// The errors the closure's body and its `return` values evaluate to, as
+    /// [`BodyScanner::outcome_errors`] finds them with its parameters hiding outer bindings, when
+    /// the closure is used as an error mapper.
+    mapper_error_set: ErrorSet,
 
     /// The callee of the closure body's tail, which a call of the closure that isn't unwrapped, as
     /// [`BodyScanner::classify_let_closure_call`] describes, forwards.
@@ -898,6 +988,14 @@ enum Mapper {
     /// A constructor or a resolved helper that builds `errors`.
     Errors { errors: Vec<Spellings> },
 
+    /// A closure or a resolved helper with more than one target, as [`ErrorSet::target_count`]
+    /// counts them, which builds `built`, and also passes on, converts or builds errors that the
+    /// scan can't name if `has_unnamed` is set.
+    Several {
+        built: Vec<Spellings>,
+        has_unnamed: bool,
+    },
+
     /// A pass-through helper, as [`BodyScanner::pass_through_helper`] decides, that hands the error
     /// back unchanged or builds `built`.
     PassThrough { built: Vec<Spellings> },
@@ -986,9 +1084,9 @@ enum BoundAdaptor {
 
 impl BoundAdaptor {
     /// Composes `self`, the adaptor of an enclosing unwrapped scope, with `inner`, the adaptor of a
-    /// scope unwrapped inside it: an outer adaptor that builds errors, is unknown or adds a context
-    /// replaces the inner one, and an outer conversion keeps an inner adaptor that maps the error
-    /// itself.
+    /// scope unwrapped inside it: an outer adaptor that builds errors, maps them in several ways,
+    /// is unknown or adds a context replaces the inner one, and an outer conversion keeps an inner
+    /// adaptor that maps the error itself.
     ///
     /// # Returns
     ///
@@ -1006,7 +1104,7 @@ impl BoundAdaptor {
         match self {
             Self::Context
             | Self::MapErr {
-                mapper: Mapper::Errors { .. } | Mapper::Unknown { .. },
+                mapper: Mapper::Errors { .. } | Mapper::Several { .. } | Mapper::Unknown { .. },
             } => self.clone(),
             Self::MapErr {
                 mapper: Mapper::Conversion { .. },
@@ -1030,6 +1128,12 @@ impl From<&Mapping> for BoundAdaptor {
             Mapping::Into { errors } => Self::MapErr {
                 mapper: Mapper::Errors {
                     errors: errors.clone(),
+                },
+            },
+            Mapping::Several { built, has_unnamed } => Self::MapErr {
+                mapper: Mapper::Several {
+                    built: built.clone(),
+                    has_unnamed: *has_unnamed,
                 },
             },
         }
@@ -1475,6 +1579,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A conversion converts a callee's error or a `Direct` error that leaves unchanged, unless
     ///   the error is of the conversion's target type already.
     /// * Built errors map a callee's error into them, an `Either`, and a `Direct` error into them.
+    /// * A mapper with more than one target maps a callee's error and a `Direct` error in
+    ///   [`Mapping::Several`] ways.
     /// * An unknown mapper maps a callee's error into something unknown, an `EitherUnknown`, and a
     ///   `Direct` error into a type the scan can't name.
     /// * A context wraps a callee's error in an anyhow context, and a `Direct` error as
@@ -1489,19 +1595,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let mapper = match &self.exit_adaptor {
             BoundAdaptor::None => return kind,
             BoundAdaptor::Context => {
-                return match kind {
-                    ObligationKind::Forward { callee, .. }
-                    | ObligationKind::Either { callee, .. }
-                    | ObligationKind::EitherUnknown { callee, .. } => ObligationKind::Forward {
-                        callee,
-                        mapping: Mapping::Context,
-                    },
-                    ObligationKind::Direct { error, .. } => ObligationKind::Direct {
-                        error,
-                        mapping: self.context_mapping(),
-                    },
-                    ObligationKind::HelperError { .. } => kind,
-                };
+                return kind.remapped(Mapping::Context, self.context_mapping());
             }
             BoundAdaptor::MapErr { mapper } => mapper,
         };
@@ -1556,6 +1650,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         errors: errors.clone(),
                     },
                 }
+            }
+            (Mapper::Several { built, has_unnamed }, kind) => {
+                let mapping = Mapping::Several {
+                    built: built.clone(),
+                    has_unnamed: *has_unnamed,
+                };
+                kind.remapped(mapping.clone(), mapping)
             }
             (
                 Mapper::Unknown { description },
@@ -2617,6 +2718,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 errors: self.convert_mapped(errors.clone(), site.is_try()),
             },
             BoundAdaptor::MapErr {
+                mapper: Mapper::Several { built, has_unnamed },
+            } => Mapping::Several {
+                built: self.convert_mapped(built.clone(), site.is_try()),
+                has_unnamed: *has_unnamed,
+            },
+            BoundAdaptor::MapErr {
                 mapper: Mapper::Unknown { .. },
             } => Mapping::Converted { target: None },
             BoundAdaptor::Context => self.context_mapping(),
@@ -3415,7 +3522,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * Without a callee (the receiver is any other variable), constructed errors are returned
     ///   directly, and a conversion or an unknown mapper is an opaque site of the method call
     ///   `operand`. A pass-through helper returns the errors it builds directly, and its error
-    ///   parameter passed on is an opaque site too. A conversion of an `Err(..)` value, as in
+    ///   parameter passed on is an opaque site too. So does a mapper with more than one target, for
+    ///   its errors that the scan can't name. A conversion of an `Err(..)` value, as in
     ///   `Err(e).map_err(Into::into)?`, returns the errors of the `Err(..)` as
     ///   [`Self::classify_fallible`] finds them.
     fn classify_map_err(
@@ -3466,6 +3574,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 self.record_built_errors(built, site.position_or(method_position), site);
                 self.record_opaque_value(operand, site, true);
             }
+            (None, Mapper::Several { built, has_unnamed }) => {
+                self.record_built_errors(built, site.position_or(method_position), site);
+                if has_unnamed {
+                    self.record_opaque_value(operand, site, true);
+                }
+            }
         }
     }
 
@@ -3475,6 +3589,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * An identity forwards the callee, and a conversion forwards it converted into the type it
     ///   converts into.
     /// * A constructor maps the callee's error into the errors it builds, an `Either`.
+    /// * A mapper with more than one target forwards the callee mapped in [`Mapping::Several`]
+    ///   ways.
     /// * A pass-through helper forwards the callee, and returns the errors it builds directly.
     /// * An unknown mapper maps it into something unknown, an `EitherUnknown`, as
     ///   [`Self::record_either_unknown`] records it.
@@ -3488,6 +3604,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 let kind = ObligationKind::Either {
                     callee: callee.spellings,
                     errors: self.convert_mapped(errors, site.is_try()),
+                };
+                let position = site.position_or(callee.position);
+                self.record_call(kind, position, &callee.passed_scopes, site, false);
+            }
+            Mapper::Several { built, has_unnamed } => {
+                let kind = ObligationKind::Forward {
+                    callee: callee.spellings,
+                    mapping: Mapping::Several {
+                        built: self.convert_mapped(built, site.is_try()),
+                        has_unnamed,
+                    },
                 };
                 let position = site.position_or(callee.position);
                 self.record_call(kind, position, &callee.passed_scopes, site, false);
@@ -4124,6 +4251,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         errors,
                         ..ErrorSet::default()
                     },
+                    Mapper::Several { built, has_unnamed } => ErrorSet {
+                        errors: built,
+                        has_unknown: has_unnamed,
+                        ..ErrorSet::default()
+                    },
                     Mapper::Identity | Mapper::Conversion { .. } => ErrorSet::default(),
                     Mapper::Unknown { .. } => ErrorSet::unknown(),
                 }
@@ -4643,6 +4775,20 @@ impl<'ast> BodyScanner<'_, 'ast> {
         blocks::tail(block).map_or_else(ErrorSet::default, |tail| self.classify_error(tail, mode))
     }
 
+    /// # Returns
+    ///
+    /// The errors that the values of `leaves` evaluate to, as [`Self::classify_error`] finds them
+    /// with `mode`, leaving out the values that never produce one, as [`is_diverging`] decides.
+    fn outcome_errors(&self, leaves: Vec<OutcomeLeaf<'_>>, mode: HelperMode) -> ErrorSet {
+        let mut error_set = ErrorSet::default();
+        for leaf in leaves {
+            if !is_diverging(leaf.expr) {
+                error_set.union(self.classify_error(leaf.expr, mode));
+            }
+        }
+        error_set
+    }
+
     /// Classifies a call to `path`, an error constructor or a helper:
     ///
     /// * A constructor, as [`Self::constructor_spellings`] decides, is the error it spells,
@@ -4868,9 +5014,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   [`ClosureBinding::error_set`] is built, an error factory, to those errors. Any other `let`
     ///   closure binding is unknown. Otherwise, it resolves an error-building helper, as
     ///   [`Self::builder_helper`] qualifies it.
-    /// * [`HelperMode::Mapper`] resolves a `let` closure binding named `path`, or else the
-    ///   same-file fns that [`Self::helper_fns`] finds, to the errors of their tail and `return`
-    ///   expressions. A parameter passed on is a value, and a nested helper call is unknown.
+    /// * [`HelperMode::Mapper`] resolves a `let` closure binding named `path` to its
+    ///   [`ClosureBinding::mapper_error_set`], or else the same-file fns that [`Self::helper_fns`]
+    ///   finds to the errors of their tail and `return` expressions, as [`Self::outcome_errors`]
+    ///   finds them. A parameter passed on is a value, and a nested helper call is unknown.
     ///
     /// # Returns
     ///
@@ -4898,7 +5045,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 if path.len() == 1
                     && let Some(closure_binding) = self.closure_bindings.get(path.last())
                 {
-                    return closure_binding.error_set.clone();
+                    return closure_binding.mapper_error_set.clone();
                 }
                 let helper_fns = self.helper_fns(path);
                 if helper_fns.is_empty() {
@@ -4906,9 +5053,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 }
                 let mut error_set = ErrorSet::default();
                 for helper_fn in helper_fns {
-                    for leaf in helper_fn.outcome_leaves() {
-                        error_set.union(self.classify_error(leaf.expr, HelperMode::Off));
-                    }
+                    error_set
+                        .union(self.outcome_errors(helper_fn.outcome_leaves(), HelperMode::Off));
                 }
                 error_set
             }
@@ -5066,8 +5212,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Classifies the argument of `.map_err(..)`, with `mode` [`HelperMode::Mapper`], or of
     /// `.ok_or_else(..)`, with `mode` [`HelperMode::Builder`]:
     ///
-    /// * A conversion fn, such as `Into::into`, and a closure returning its parameter, converted or
-    ///   not, convert or pass the error on.
+    /// * A conversion fn, such as `Into::into`, and a closure whose one value is its parameter,
+    ///   converted or not, convert or pass the error on.
     /// * In [`HelperMode::Mapper`], a pass-through helper, as [`Self::pass_through_helper`]
     ///   qualifies it, passed by name with no other parameter, or called by a closure with the
     ///   closure's parameter as its error parameter, such as `|e| classify(e, &row)`, passes the
@@ -5075,8 +5221,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A closure's parameter is the error only as [`closure_error_parameter`] decides.
     /// * A fn path qualified by a module, such as `other::helper`, is a mapper the scan can't
     ///   resolve.
-    /// * Any other path or closure value builds the errors that [`Self::classify_error`] finds with
-    ///   `mode`.
+    /// * Any other path builds the errors that [`Self::classify_error`] finds with `mode`, and so
+    ///   does a closure, with the errors of its values that [`Self::outcome_errors`] finds. In
+    ///   [`HelperMode::Mapper`], a closure's values are its tail and its `return` values, and a
+    ///   mapper with more than one target maps in [`Mapper::Several`] ways, as
+    ///   [`ErrorSet::into_mapper`] decides. In [`HelperMode::Builder`], a closure's values are
+    ///   those of its tail.
     ///
     /// # Returns
     ///
@@ -5109,38 +5259,43 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     return Mapper::Unknown { description };
                 }
                 self.classify_constructor(&path, mode)
-                    .into_resolved_errors()
-                    .map_or(Mapper::Unknown { description }, |errors| Mapper::Errors {
-                        errors,
-                    })
+                    .into_mapper(mode)
+                    .unwrap_or(Mapper::Unknown { description })
             }
             syn::Expr::Closure(closure) => {
-                let body = peel_block_tail(&closure.body);
-                let parameter = closure_error_parameter(closure);
-                if let Some(parameter) = &parameter
-                    && is_conversion_of(body, parameter)
+                let leaves = match mode {
+                    HelperMode::Mapper => closure_outcome_leaves(closure),
+                    HelperMode::Off | HelperMode::Builder => {
+                        pass_through::outcome_leaves(peel_block_tail(&closure.body))
+                    }
+                };
+                let leaves: Vec<OutcomeLeaf<'_>> = leaves
+                    .into_iter()
+                    .filter(|leaf| !is_diverging(leaf.expr))
+                    .collect();
+                if let [leaf] = leaves.as_slice()
+                    && let Some(parameter) = closure_error_parameter(closure)
+                    && !leaf.is_rebound(&parameter)
                 {
-                    return match self.explicit_conversion(body) {
-                        Some(Mapping::Converted { target }) => Mapper::Conversion { target },
-                        _ => Mapper::Identity,
-                    };
+                    if is_conversion_of(leaf.expr, &parameter) {
+                        return match self.explicit_conversion(leaf.expr) {
+                            Some(Mapping::Converted { target }) => Mapper::Conversion { target },
+                            _ => Mapper::Identity,
+                        };
+                    }
+                    if mode == HelperMode::Mapper
+                        && let Some(helper) = self.passing_helper_call(leaf.expr, &parameter)
+                    {
+                        return Mapper::PassThrough {
+                            built: helper.built,
+                        };
+                    }
                 }
-                if mode == HelperMode::Mapper
-                    && let Some(parameter) = &parameter
-                    && let Some(helper) = self.passing_helper_call(body, parameter)
-                {
-                    return Mapper::PassThrough {
-                        built: helper.built,
-                    };
-                }
-                self.classify_error(body, mode)
-                    .into_resolved_errors()
-                    .map_or_else(
-                        || Mapper::Unknown {
-                            description: "a closure".to_owned(),
-                        },
-                        |errors| Mapper::Errors { errors },
-                    )
+                self.outcome_errors(leaves, mode)
+                    .into_mapper(mode)
+                    .unwrap_or_else(|| Mapper::Unknown {
+                        description: "a closure".to_owned(),
+                    })
             }
             _ => Mapper::Unknown {
                 description: "an expression".to_owned(),
@@ -5180,7 +5335,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   context, and any other method of it, such as `Err(e.in_archive(..))`, maps it into
     ///   something unknown, an `EitherUnknown`.
     /// * A variant or struct built from such a binding, such as `Err(Error::Load(e))`, maps the
-    ///   call's error into the errors it builds, an `Either`, if they are known.
+    ///   call's error into the errors it builds, if they are known, as
+    ///   [`Self::mapped_err_obligation`] describes.
     /// * A helper given such a binding is classified by [`Self::record_err_helper_call`].
     /// * The errors its argument classifies to are returned directly. They are converted into the
     ///   fn's own error type when the argument is converted, or is a call of an error factory whose
@@ -5227,21 +5383,16 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             return;
         }
-        if let Some(callee) = self.wrapped_err_binding_callee(arg) {
-            let errors = self
-                .classify_error(arg, HelperMode::Mapper)
-                .into_resolved_errors()
-                .unwrap_or_default();
-            if !errors.is_empty() {
-                let errors = self.convert_mapped(errors, is_conversion(arg) || site.is_try());
-                let kind = ObligationKind::Either {
-                    callee: callee.spellings,
-                    errors,
-                };
-                let call_position = site.position_or(callee.position);
-                self.record_call(kind, call_position, &callee.passed_scopes, site, false);
-                return;
-            }
+        if let Some(callee) = self.wrapped_err_binding_callee(arg)
+            && let Some(kind) = self.mapped_err_obligation(
+                callee.spellings.clone(),
+                self.classify_error(arg, HelperMode::Mapper),
+                is_conversion(arg) || site.is_try(),
+            )
+        {
+            let call_position = site.position_or(callee.position);
+            self.record_call(kind, call_position, &callee.passed_scopes, site, false);
+            return;
         }
         if self.record_err_helper_call(arg, position, site) {
             return;
@@ -5341,9 +5492,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A pass-through helper, as [`Self::pass_through_helper`] qualifies it, given the binding
     ///   itself as its error parameter in an `Err(binding)` arm of a `match` or an `if let` on the
     ///   call, unconverted, forwards the call and returns the errors it builds directly.
-    /// * Any other helper maps the call's error: into the errors that it builds, an `Either`, if
-    ///   [`Self::resolve_helper`] resolves it as a mapper, or into something unknown, an
-    ///   `EitherUnknown`, otherwise.
+    /// * Any other helper maps the call's error: into the errors that it builds, as
+    ///   [`Self::mapped_err_obligation`] describes, if [`Self::resolve_helper`] resolves it as a
+    ///   mapper, or into something unknown, an `EitherUnknown`, otherwise.
     ///
     /// # Returns
     ///
@@ -5396,17 +5547,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return true;
         }
         let callee = err_binding.call_binding.callee;
-        match self
-            .resolve_helper(&path, HelperMode::Mapper)
-            .into_resolved_errors()
-        {
-            Some(errors) => {
-                let errors =
-                    self.convert_mapped(errors, is_conversion(helper_call) || site.is_try());
-                let kind = ObligationKind::Either {
-                    callee: callee.spellings,
-                    errors,
-                };
+        match self.mapped_err_obligation(
+            callee.spellings.clone(),
+            self.resolve_helper(&path, HelperMode::Mapper),
+            is_conversion(helper_call) || site.is_try(),
+        ) {
+            Some(kind) => {
                 let call_position = site.position_or(callee.position);
                 self.record_call(kind, call_position, &callee.passed_scopes, site, false);
             }
@@ -6144,24 +6290,54 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Records that the `Err(wrapping)` at `position` wraps the error of `scrutinee`'s callee, such
     /// as `Err(error) => Err(Error::Cache(error))`. The callee's error is mapped into the errors of
-    /// `wrapping`, so either may be documented, and the `Err(..)` records nothing itself.
+    /// `wrapping`, as [`Self::mapped_err_obligation`] describes, and the `Err(..)` records nothing
+    /// itself.
     fn wrap_binding(&mut self, scrutinee: &syn::Expr, position: Position, wrapping: &syn::Expr) {
         let Some(callee) = self.scrutinee_callee(scrutinee) else {
             return;
         };
-        let Some(errors) = self
-            .classify_error(wrapping, HelperMode::Mapper)
-            .into_resolved_errors()
-        else {
+        let site = self.return_site();
+        let Some(kind) = self.mapped_err_obligation(
+            callee.spellings.clone(),
+            self.classify_error(wrapping, HelperMode::Mapper),
+            is_conversion(wrapping) || site.is_try(),
+        ) else {
             return;
         };
         self.forwarded_sites.insert(position);
-        let site = self.return_site();
-        let kind = ObligationKind::Either {
-            callee: callee.spellings,
-            errors: self.convert_mapped(errors, is_conversion(wrapping) || site.is_try()),
-        };
         self.record_call(kind, position, &callee.passed_scopes, site, false);
+    }
+
+    /// # Returns
+    ///
+    /// The obligation of `callee`'s error, which an `Err(..)` maps with a mapper whose outcomes
+    /// `error_set` holds, with the errors it builds converted into the fn's own error type if
+    /// `converts` is set: a `Forward` mapped in [`Mapping::Several`] ways for a mapper with more
+    /// than one target, or an `Either` of the errors it builds, as [`ErrorSet::into_mapper`]
+    /// decides, or [`None`] if the errors aren't resolved.
+    fn mapped_err_obligation(
+        &self,
+        callee: CalleeSpellings,
+        error_set: ErrorSet,
+        converts: bool,
+    ) -> Option<ObligationKind> {
+        match error_set.into_mapper(HelperMode::Mapper)? {
+            Mapper::Several { built, has_unnamed } => Some(ObligationKind::Forward {
+                callee,
+                mapping: Mapping::Several {
+                    built: self.convert_mapped(built, converts),
+                    has_unnamed,
+                },
+            }),
+            Mapper::Errors { errors } => Some(ObligationKind::Either {
+                callee,
+                errors: self.convert_mapped(errors, converts),
+            }),
+            Mapper::Identity
+            | Mapper::Conversion { .. }
+            | Mapper::PassThrough { .. }
+            | Mapper::Unknown { .. } => None,
+        }
     }
 
     /// Finds where the value of the binding `name` leaves its scope in `stmts`, the statements
@@ -6370,9 +6546,12 @@ impl<'ast> BodyScanner<'_, 'ast> {
     fn record_closure_binding(&mut self, name: String, closure: &syn::ExprClosure) {
         let value_error_set = self.value_errors(closure_result(closure));
         let mut error_set = ErrorSet::default();
+        let mut mapper_error_set = ErrorSet::default();
         self.with_bound_names(closure_bound_names(closure, None), |body_scanner| {
             body_scanner.with_value_bindings(&closure.body, |body_scanner| {
                 error_set = body_scanner.classify_error(&closure.body, HelperMode::Off);
+                mapper_error_set =
+                    body_scanner.outcome_errors(closure_outcome_leaves(closure), HelperMode::Off);
             });
         });
         let declares_no_result = self.closure_declares_no_result(closure);
@@ -6395,6 +6574,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 conversion: self.explicit_conversion(&closure.body),
             },
             error_set,
+            mapper_error_set,
             tail_callee: tail_callee(self.callee_of(closure_result(closure))),
             future_tail_callee: tail_callee(self.callee_in(closure_result(closure), true)),
         };
@@ -6469,9 +6649,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if !self.is_type_constructor_path(&path) {
             return None;
         }
+        let error_set = self.classify_constructor(&path, HelperMode::Off);
         Some(ClosureBinding {
             kind: ClosureBindingKind::ConstructorPath,
-            error_set: self.classify_constructor(&path, HelperMode::Off),
+            mapper_error_set: error_set.clone(),
+            error_set,
             tail_callee: self.path_callee(&expr_path.path, false),
             future_tail_callee: self.path_callee(&expr_path.path, true),
         })
@@ -9155,13 +9337,19 @@ mod tests {
     /// # Returns
     ///
     /// `mapping` as a suffix of an obligation: nothing if the error is unchanged, ` as <target>`
-    /// for a conversion, with `?` for an unknown target, ` in context` for an anyhow context, and
-    /// ` into <errors>` for a mapping into errors.
+    /// for a conversion, with `?` for an unknown target, ` in context` for an anyhow context,
+    /// ` into <errors>` for a mapping into errors, and ` several <errors>` for a mapping in several
+    /// ways, with `+?` if some are unnamed.
     fn mapped(mapping: &Mapping) -> String {
         match mapping {
             Mapping::Into { errors } => format!(
                 " into {}",
                 errors.iter().map(spelled).collect::<Vec<_>>().join(",")
+            ),
+            Mapping::Several { built, has_unnamed } => format!(
+                " several {}{}",
+                built.iter().map(spelled).collect::<Vec<_>>().join(","),
+                if *has_unnamed { "+?" } else { "" }
             ),
             Mapping::Unchanged => String::new(),
             Mapping::Converted { target } => format!(
@@ -10608,47 +10796,47 @@ mod tests {
             (
                 invalid_or("async fn classify(e: Error) -> Error", "e"),
                 "classify(e).await",
-                "either insert Error::Invalid",
+                "forward insert several Error::Invalid+?",
             ),
             (
                 invalid_or("fn classify<E: Into<Error>>(e: E) -> Error", "e.into()"),
                 "classify(e)",
-                "either insert Error::Invalid",
+                "forward insert several Error::Invalid+?",
             ),
             (
                 invalid_or("fn classify<const N: usize>(e: Error) -> Error", "e"),
                 "classify(e)",
-                "either insert Error::Invalid",
+                "forward insert several Error::Invalid+?",
             ),
             (
                 invalid_or("fn classify(e: sqlx::Error) -> Error", "e.into()"),
                 "classify(e)",
-                "either insert Error::Invalid",
+                "forward insert several Error::Invalid+?",
             ),
             (
                 invalid_or("fn classify(a: Error, b: Error) -> Error", "a"),
                 "classify(e, f)",
-                "either insert Error::Invalid",
+                "forward insert several Error::Invalid+?",
             ),
             (
                 invalid_or("fn classify(e: Box<Error>) -> Box<Error>", "e"),
                 "classify(e)",
-                "either insert Error::Invalid",
+                "forward insert several Error::Invalid+?",
             ),
             (
                 invalid_or("fn classify(e: Error) -> Error", "e.into()"),
                 "classify(e)",
-                "either insert Error::Invalid",
+                "forward insert several Error::Invalid+?",
             ),
             (
                 invalid_or("fn classify(e: Error) -> Error", "other_helper(e)"),
                 "classify(e)",
-                "either-unknown insert",
+                "forward insert several Error::Invalid+?",
             ),
             (
                 invalid_or("fn classify(e: Error) -> Error", "e"),
                 "classify(e.into())",
-                "either insert Error::Invalid",
+                "forward insert several Error::Invalid+?",
             ),
         ];
         for (helper, call, expected) in cases {
@@ -10678,7 +10866,7 @@ mod tests {
             );
             assert_eq!(
                 obligations_of(&source_text),
-                ["either insert Error::Invalid"],
+                ["forward insert several Error::Invalid+?"],
                 "`{passed}`"
             );
         }
@@ -10706,20 +10894,26 @@ mod tests {
         );
         assert_eq!(
             obligations_of(self_method),
-            ["either insert Error::Invalid"]
+            ["forward insert several Error::Invalid+?"]
         );
         let closure = subject(
             "let classify = |e: Error| if bad() { Error::Invalid } else { e };\nmatch insert(row) \
              {\nOk(()) => Ok(()),\nErr(e) => Err(classify(e)),\n}",
         );
-        assert_eq!(obligations_of(&closure), ["either insert Error::Invalid"]);
+        assert_eq!(
+            obligations_of(&closure),
+            ["forward insert several Error::Invalid+?"]
+        );
         let module_qualified = subject("insert(row).map_err(other::classify)");
         assert_eq!(obligations_of(&module_qualified), ["either-unknown insert"]);
         let let_else = format!(
             "{invalid_or_e}\n{}",
             subject("let Err(e) = insert(row) else {\nreturn Ok(());\n};\nErr(classify(e))")
         );
-        assert_eq!(obligations_of(&let_else), ["either insert Error::Invalid"]);
+        assert_eq!(
+            obligations_of(&let_else),
+            ["forward insert several Error::Invalid+?"]
+        );
         let converting = concat!(
             "impl S {\n",
             "    fn resolve(&self, error: sqlx::Error) -> Error {\n",
@@ -10736,7 +10930,10 @@ mod tests {
             "    }\n",
             "}\n",
         );
-        assert_eq!(obligations_of(converting), ["either fetch Error::NotFound"]);
+        assert_eq!(
+            obligations_of(converting),
+            ["forward fetch several Error::NotFound+?"]
+        );
         let unbound = concat!(
             "impl S {\n",
             "    async fn classify(&self, chunk: &[u8], error: DbError) -> DbError {\n",

@@ -157,6 +157,21 @@ pub struct OutcomeLeaf<'ast> {
     arm_bindings: Vec<ArmBinding>,
 }
 
+impl OutcomeLeaf<'_> {
+    /// # Returns
+    ///
+    /// Whether the pattern of an enclosing `match` arm binds `name`, which then names another value
+    /// in the leaf than outside the `match`.
+    pub fn is_rebound(&self, name: &str) -> bool {
+        self.arm_bindings
+            .iter()
+            .any(|arm_binding| match arm_binding {
+                ArmBinding::Alias { binding, .. } => binding == name,
+                ArmBinding::Other { names } => names.iter().any(|bound| bound == name),
+            })
+    }
+}
+
 /// # Returns
 ///
 /// The values that `expr` may evaluate to, looking through parentheses, blocks, `if` and `match`. A

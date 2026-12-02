@@ -122,8 +122,8 @@ pub struct SourceFile {
 /// ## Forwarded from calls
 ///
 /// * [`walk_directory`]'s errors.
-/// * [`fs::metadata`]'s errors, as [`Error::TargetNotFound`] or [`Error::Io`], when a target
-///   doesn't exist or its metadata can't be read.
+/// * [`fs::metadata`]'s errors, mapped into [`Error::TargetNotFound`] when a target doesn't exist,
+///   and into [`Error::Io`] when its metadata can't be read.
 pub fn discover(
     targets: Vec<TargetSpec>,
     diff_ranges: BTreeMap<PathBuf, LineRanges>,
