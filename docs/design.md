@@ -2601,9 +2601,9 @@ are in one group when they pair with a common call bullet, when their primaries 
 `CalleePath::suggested`, or when one primary is a `Path` call and `documents_callee` holds for a
 bullet with its path and the other. A group's requirement is its members' common `call_requirement`.
 Outside an `anyhow` fn, members that differ, or a member whose mapping has more than one target
-(`has_several_targets`: a `Forward` mapped `Several` ways, or an `Either` or `Into` with more than
-one target), make the group mixed, which requires `Absent` and records each member's ways for
-messages (`ways_of`, `mapping_ways`): unmapped, mapped into each target, mapped another way for a
+(`ObligationKind::has_several_targets`: a `Forward` mapped `Several` ways, or an `Either` or
+`Into` with more than one target), make the group mixed, which requires `Absent` and records each
+member's ways for messages (`ObligationKind::ways`, `Mapping::ways`): unmapped, mapped into each target, mapped another way for a
 `Several` mapping's unnamed targets, converted into, wrapped in an `anyhow::Error`, mapped with an
 unresolved mapper. In an `anyhow` fn, every group is `Uniform(Absent)`.
 

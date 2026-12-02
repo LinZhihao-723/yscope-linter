@@ -248,21 +248,6 @@ impl ObligationKind {
 
     /// # Returns
     ///
-    /// The errors that the fn maps a callee's error into: the errors of an `Either`, and the errors
-    /// that a `Forward` mapped [`Mapping::Several`] ways builds. Any other obligation has none.
-    pub fn mapped_errors(&self) -> &[Spellings] {
-        match self {
-            Self::Either { errors, .. }
-            | Self::Forward {
-                mapping: Mapping::Several { built: errors, .. },
-                ..
-            } => errors,
-            _ => &[],
-        }
-    }
-
-    /// # Returns
-    ///
     /// The callee of any kind but a `Direct` or a `HelperError`, or [`None`] for those, whose
     /// helpers can't fail.
     pub const fn callee(&self) -> Option<&CalleeSpellings> {
@@ -271,6 +256,21 @@ impl ObligationKind {
             | Self::Either { callee, .. }
             | Self::EitherUnknown { callee, .. } => Some(callee),
             Self::Direct { .. } | Self::HelperError { .. } => None,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The errors that the fn maps a callee's error into: the errors of an `Either`, and the errors
+    /// that a `Forward` mapped [`Mapping::Several`] ways builds. Any other obligation has none.
+    pub(super) fn mapped_errors(&self) -> &[Spellings] {
+        match self {
+            Self::Either { errors, .. }
+            | Self::Forward {
+                mapping: Mapping::Several { built: errors, .. },
+                ..
+            } => errors,
+            _ => &[],
         }
     }
 
@@ -5385,7 +5385,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         if let Some(callee) = self.wrapped_err_binding_callee(arg)
             && let Some(kind) = self.mapped_err_obligation(
-                callee.spellings.clone(),
+                callee.spellings,
                 self.classify_error(arg, HelperMode::Mapper),
                 is_conversion(arg) || site.is_try(),
             )
@@ -6298,7 +6298,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         };
         let site = self.return_site();
         let Some(kind) = self.mapped_err_obligation(
-            callee.spellings.clone(),
+            callee.spellings,
             self.classify_error(wrapping, HelperMode::Mapper),
             is_conversion(wrapping) || site.is_try(),
         ) else {
@@ -17002,6 +17002,47 @@ mod tests {
         let value_passed_on = subject("x.map_err(|e| if e.a() { Error::A } else { e })?;\nOk(())");
         assert_eq!(obligations_of(&value_passed_on), ["direct Error::A"]);
         assert_ne!(sites_of(&value_passed_on), Vec::<String>::new());
+    }
+
+    #[test]
+    fn errors_mapped_by_a_multi_target_mapper_convert_where_the_fn_converts_them() {
+        let conversion =
+            "impl From<Inner> for Error {\n    fn from(error: Inner) -> Self {\n        \
+             Self::Inner(error)\n    }\n}\n";
+        let classify =
+            "fn classify(e: Raw) -> Inner {\n    if c(&e) { Inner::A } else { Inner::B }\n}\n";
+        let converted = "several Inner::A|Error::Inner,Inner::B|Error::Inner";
+        let forwarded =
+            subject("load().map_err(|e| if c(&e) { Inner::A } else { Inner::B })?;\nOk(())");
+        assert_eq!(
+            obligations_of(&format!("{conversion}{forwarded}")),
+            [format!("forward load {converted}")]
+        );
+        let joined = subject(
+            "let handle = tokio::spawn(async { work() });\nhandle.await.map_err(|e| if c(&e) { \
+             Inner::A } else { Inner::B })?;\nOk(())",
+        );
+        assert_eq!(
+            obligations_of(&format!("{conversion}{joined}")),
+            [format!("direct tokio::task::JoinError {converted}")]
+        );
+        let arm =
+            subject("match load() {\nOk(()) => Ok(()),\nErr(e) => Err(classify(e).into()),\n}");
+        assert_eq!(
+            obligations_of(&format!("{conversion}{classify}{arm}")),
+            [format!("forward load {converted}")]
+        );
+        let tail = subject("load().map_err(|e| if c(&e) { Inner::A } else { Inner::B })");
+        assert_eq!(
+            obligations_of(&format!("{conversion}{tail}")),
+            ["forward load several Inner::A,Inner::B"]
+        );
+        let anyhow_fn = "fn subject() -> anyhow::Result<()> {\nload().map_err(|e| if c(&e) { \
+                         Inner::A } else { Inner::B })?;\nOk(())\n}\n";
+        assert_eq!(
+            obligations_of(&format!("{conversion}{anyhow_fn}")),
+            ["forward load several Inner::A,Inner::B"]
+        );
     }
 
     #[test]

@@ -404,7 +404,7 @@ impl FnCheck<'_, '_> {
             .flatten()
             .collect();
         for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
-            let Some(as_targets) = &bullet.as_targets else {
+            let Some(as_targets) = bullet.as_targets.as_deref() else {
                 continue;
             };
             if bullet.status != BulletStatus::Placed
@@ -767,8 +767,8 @@ impl FnCheck<'_, '_> {
     ///
     /// A group's requirement is its members' common one, as [`Self::call_requirement`] decides
     /// them. Outside an `anyhow` fn, a group whose members differ, or with a member whose mapping
-    /// has more than one target, as [`has_several_targets`] decides, is mixed, and its bullet takes
-    /// no `as` clause.
+    /// has more than one target, as [`ObligationKind::has_several_targets`] decides, is mixed, and
+    /// its bullet takes no `as` clause.
     ///
     /// # Returns
     ///
@@ -835,13 +835,13 @@ impl FnCheck<'_, '_> {
                 continue;
             };
             let has_several_targets =
-                !self.fn_item.is_anyhow && kinds.iter().any(|kind| has_several_targets(kind));
+                !self.fn_item.is_anyhow && kinds.iter().any(|kind| kind.has_several_targets());
             if !has_several_targets && requirements.all(|requirement| requirement == first) {
                 group.mode = CallGroupMode::Uniform(first);
                 continue;
             }
             let mut ways = Vec::new();
-            for way in kinds.into_iter().flat_map(ways_of) {
+            for way in kinds.into_iter().flat_map(ObligationKind::ways) {
                 if !ways.contains(&way) {
                     ways.push(way);
                 }
@@ -1236,7 +1236,7 @@ impl FnCheck<'_, '_> {
                     message: format!(
                         "{}, but its bullet {}; write \"{}\"{}",
                         self.describe_direct(error, mapping, &requirement, true),
-                        describe_mismatched_as_clause(bullet.as_targets.as_ref(), &requirement),
+                        describe_mismatched_as_clause(bullet.as_targets.as_deref(), &requirement),
                         direct_suggestion(suggested_head, &requirement),
                         placeholder_hint(&requirement)
                     ),
@@ -1272,7 +1272,7 @@ impl FnCheck<'_, '_> {
                     message: format!(
                         "{description}, but its bullet {}; write \"{}\"{}",
                         describe_mismatched_as_clause(
-                            bullet.as_targets.as_ref(),
+                            bullet.as_targets.as_deref(),
                             group.requirement()
                         ),
                         self.call_suggestion(&callee, group.requirement()),
@@ -2058,7 +2058,7 @@ impl FnCheck<'_, '_> {
     ///
     /// The description of the `Direct` error `error`, mapped by `mapping`, whose bullet must fit
     /// `requirement`, for messages. Outside an `anyhow` fn, an error mapped in more than one way
-    /// lists the ways, as [`mapping_ways`] words them. If `is_mismatch` is set outside an `anyhow`
+    /// lists the ways, as [`Mapping::ways`] words them. If `is_mismatch` is set outside an `anyhow`
     /// fn, such an error says that it takes no `as` clause, an error without a conversion says so,
     /// and so does an error that a `From` conversion of the file respelled, with the error it was
     /// converted from.
@@ -2080,7 +2080,7 @@ impl FnCheck<'_, '_> {
                 };
                 format!(
                     ", mapped in more than one way ({}){takes_no_as}",
-                    join_words(&mapping_ways(mapping))
+                    join_words(&mapping.ways())
                 )
             }
             (AsRequirement::Absent, _) if is_mismatch && !self.fn_item.is_anyhow => {
@@ -2162,7 +2162,7 @@ impl FnCheck<'_, '_> {
                 "`{fn_name}` maps errors from `{callee}` into {}",
                 join_links(&mapped_primaries(errors), " or ")
             ),
-            Mapping::Several { .. } => self.describe_mixed(&mapping_ways(mapping), callee),
+            Mapping::Several { .. } => self.describe_mixed(&mapping.ways(), callee),
         }
     }
 
@@ -2397,7 +2397,7 @@ enum CallGroupMode {
     /// One way, which the members' common requirement describes.
     Uniform(AsRequirement),
 
-    /// More than one way, each once, for messages, as [`ways_of`] words them.
+    /// More than one way, each once, for messages, as [`ObligationKind::ways`] words them.
     Mixed { ways: Vec<String> },
 }
 
@@ -2645,66 +2645,70 @@ fn unique_obligations(obligations: &[Obligation]) -> Vec<&Obligation> {
         .collect()
 }
 
-/// # Returns
-///
-/// Whether the mapping of the call obligation of `kind` has more than one target: a `Forward`
-/// mapped in [`Mapping::Several`] ways, or a mapping into errors that name more than one target.
-fn has_several_targets(kind: &ObligationKind) -> bool {
-    match kind {
-        ObligationKind::Forward {
-            mapping: Mapping::Several { .. },
-            ..
-        } => true,
-        ObligationKind::Forward {
-            mapping: Mapping::Into { errors },
-            ..
-        }
-        | ObligationKind::Either { errors, .. } => mapped_targets(errors).len() > 1,
-        ObligationKind::Forward { .. }
-        | ObligationKind::EitherUnknown { .. }
-        | ObligationKind::Direct { .. }
-        | ObligationKind::HelperError { .. } => false,
-    }
-}
-
-/// # Returns
-///
-/// The ways in which a call obligation of `kind` maps its callee's errors on their way out of the
-/// fn, as [`mapping_ways`] words them, for the messages of a callee whose errors leave in more than
-/// one way.
-fn ways_of(kind: &ObligationKind) -> Vec<String> {
-    match kind {
-        ObligationKind::Forward { mapping, .. } => mapping_ways(mapping),
-        ObligationKind::Either { errors, .. } => mapped_ways(errors),
-        ObligationKind::EitherUnknown { mapper, .. } => vec![format!("mapped with {mapper}")],
-        ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => {
-            vec!["returned directly".to_owned()]
-        }
-    }
-}
-
-/// # Returns
-///
-/// The ways in which `mapping` maps an error, for messages, such as "unmapped" or
-/// ``"mapped into [`Error::Io`]"``: one for each error that it maps into, and "mapped another way"
-/// for the errors of a mapping in [`Mapping::Several`] ways that the scan can't name.
-fn mapping_ways(mapping: &Mapping) -> Vec<String> {
-    match mapping {
-        Mapping::Unchanged => vec!["unmapped".to_owned()],
-        Mapping::Context => vec![format!("wrapped in an [`{}`]", SymbolPath::anyhow_error())],
-        Mapping::Converted {
-            target: Some(target),
-        } => vec![format!("converted into [`{target}`]")],
-        Mapping::Converted { target: None } => {
-            vec!["converted into an error type that `errors-doc` can't name".to_owned()]
-        }
-        Mapping::Into { errors } => mapped_ways(errors),
-        Mapping::Several { built, has_unnamed } => {
-            let mut ways = mapped_ways(built);
-            if *has_unnamed {
-                ways.push("mapped another way".to_owned());
+impl ObligationKind {
+    /// # Returns
+    ///
+    /// Whether the mapping of this call obligation has more than one target: a `Forward` mapped in
+    /// [`Mapping::Several`] ways, or a mapping into errors that name more than one target.
+    fn has_several_targets(&self) -> bool {
+        match self {
+            Self::Forward {
+                mapping: Mapping::Several { .. },
+                ..
+            } => true,
+            Self::Forward {
+                mapping: Mapping::Into { errors },
+                ..
             }
-            ways
+            | Self::Either { errors, .. } => mapped_targets(errors).len() > 1,
+            Self::Forward { .. }
+            | Self::EitherUnknown { .. }
+            | Self::Direct { .. }
+            | Self::HelperError { .. } => false,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The ways in which this call obligation maps its callee's errors on their way out of the fn,
+    /// as [`Mapping::ways`] words them, for the messages of a callee whose errors leave in more
+    /// than one way.
+    fn ways(&self) -> Vec<String> {
+        match self {
+            Self::Forward { mapping, .. } => mapping.ways(),
+            Self::Either { errors, .. } => mapped_ways(errors),
+            Self::EitherUnknown { mapper, .. } => vec![format!("mapped with {mapper}")],
+            Self::Direct { .. } | Self::HelperError { .. } => {
+                vec!["returned directly".to_owned()]
+            }
+        }
+    }
+}
+
+impl Mapping {
+    /// # Returns
+    ///
+    /// The ways in which this mapping maps an error, for messages, such as "unmapped" or
+    /// ``"mapped into [`Error::Io`]"``: one for each error that it maps into, and "mapped another
+    /// way" for the errors of a mapping in [`Mapping::Several`] ways that the scan can't name.
+    fn ways(&self) -> Vec<String> {
+        match self {
+            Self::Unchanged => vec!["unmapped".to_owned()],
+            Self::Context => vec![format!("wrapped in an [`{}`]", SymbolPath::anyhow_error())],
+            Self::Converted {
+                target: Some(target),
+            } => vec![format!("converted into [`{target}`]")],
+            Self::Converted { target: None } => {
+                vec!["converted into an error type that `errors-doc` can't name".to_owned()]
+            }
+            Self::Into { errors } => mapped_ways(errors),
+            Self::Several { built, has_unnamed } => {
+                let mut ways = mapped_ways(built);
+                if *has_unnamed {
+                    ways.push("mapped another way".to_owned());
+                }
+                ways
+            }
         }
     }
 }
@@ -2788,11 +2792,9 @@ fn mapped_primaries(errors: &[Spellings]) -> Vec<SymbolPath> {
 /// What the `as` clause must say for an error mapped into `errors`: their one target, as
 /// [`mapped_targets`] gives it, or no `as` clause if they name more than one.
 fn target_requirement(errors: &[Spellings]) -> AsRequirement {
-    match mapped_targets(errors).as_slice() {
-        [spellings] => AsRequirement::Target {
-            spellings: spellings.clone(),
-        },
-        _ => AsRequirement::Absent,
+    match <[_; 1]>::try_from(mapped_targets(errors)) {
+        Ok([spellings]) => AsRequirement::Target { spellings },
+        Err(_) => AsRequirement::Absent,
     }
 }
 
@@ -2828,7 +2830,7 @@ const fn placeholder_hint(requirement: &AsRequirement) -> &'static str {
 ///
 /// How a bullet's `as` clause with `as_targets`, or none if [`None`], reads in a message, such as
 /// ``says ", as [`E::A`]"``.
-fn describe_as_clause(as_targets: Option<&Vec<SymbolPath>>) -> String {
+fn describe_as_clause(as_targets: Option<&[SymbolPath]>) -> String {
     as_targets.map_or_else(
         || "has no `as` clause".to_owned(),
         |targets| format!("says \", as {}\"", join_links(targets, " or ")),
@@ -2841,7 +2843,7 @@ fn describe_as_clause(as_targets: Option<&Vec<SymbolPath>>) -> String {
 /// message, as [`describe_as_clause`] words it. A clause that names more than one target, while
 /// `requirement` asks for one, says so.
 fn describe_mismatched_as_clause(
-    as_targets: Option<&Vec<SymbolPath>>,
+    as_targets: Option<&[SymbolPath]>,
     requirement: &AsRequirement,
 ) -> String {
     let description = describe_as_clause(as_targets);
