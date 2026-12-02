@@ -9336,6 +9336,83 @@ mod tests {
     }
 
     #[test]
+    fn built_errors_are_spelled_by_their_outermost_constructor() {
+        let sites: [(&str, &[&str]); 13] = [
+            ("if c {{ return Err({}); }}\nOk(())", &[]),
+            ("Err({})", &[]),
+            ("if c {{ Err({})?; }}\nOk(())", &[]),
+            (
+                "match load() {{\nOk(()) => Ok(()),\nErr(_) => Err({}),\n}}",
+                &[],
+            ),
+            ("x.ok_or({})?;\nOk(())", &[]),
+            ("x.ok_or_else(|| {})?;\nOk(())", &[]),
+            ("let make = || {};\nx.ok_or_else(make)?;\nOk(())", &[]),
+            ("let make = || {};\nErr(make())", &[]),
+            ("let error = {};\nErr(error)", &[]),
+            ("{}\nErr(invalid())", &[]),
+            ("retry(|| Err({}))?;\nOk(())", &["forward retry"]),
+            ("async {{ Err({}) }}.await?;\nOk(())", &[]),
+            (
+                "tokio::spawn(async move {{ Err({}) }}).await??;\nOk(())",
+                &["direct tokio::task::JoinError"],
+            ),
+        ];
+        let arguments = [
+            "Inner::X",
+            "B::W(C::X)",
+            "Detail::new(1)",
+            "String::new()",
+            "format!(\"x\")",
+            "cause",
+            "if c { Inner::X } else { Inner::Y }",
+            "match k { Kind::A => Inner::X, _ => Inner::Y }",
+            "Inner::X.into()",
+            "Box::new(Inner::X)",
+        ];
+        for (site, others) in sites {
+            for argument in arguments {
+                let error = format!("Outer::V({argument})");
+                let source_text = if site.starts_with("{}") {
+                    format!(
+                        "fn invalid() -> Outer {{\n{error}\n}}\n{}",
+                        subject(&site.replace("{}", "let cause = Inner::X;"))
+                    )
+                } else {
+                    subject(&format!(
+                        "let cause = Inner::X;\n{}",
+                        site.replace("{}", &error)
+                            .replace("{{", "{")
+                            .replace("}}", "}")
+                    ))
+                };
+                let mut obligations = obligations_of(&source_text);
+                obligations.sort();
+                let mut expected: Vec<String> = others
+                    .iter()
+                    .map(ToString::to_string)
+                    .chain(["direct Outer::V".to_owned()])
+                    .collect();
+                expected.sort();
+                assert_eq!(obligations, expected, "{source_text}");
+            }
+        }
+        for (error, expected) in [
+            ("Self::V(Inner::X)", "direct Self::V"),
+            ("Wrapper(Inner::X)", "direct Wrapper"),
+            ("Outer::S { cause: Inner::X }", "direct Outer::S"),
+            ("Outer::S { cause: Outer::V(Inner::X) }", "direct Outer::S"),
+            ("Mid::W(Inner::X).into()", "direct Mid::W as Error"),
+            ("Into::into(Mid::W(Inner::X))", "direct Mid::W as Error"),
+            ("Error::from(Mid::W(Inner::X))", "direct Mid::W as Error"),
+            ("Box::new(Mid::W(Inner::X))", "direct Mid::W as Error"),
+        ] {
+            let source_text = subject(&format!("Err({error})"));
+            assert_eq!(obligations_of(&source_text), [expected], "{error}");
+        }
+    }
+
+    #[test]
     fn err_values_that_do_not_leave_the_fn_are_not_direct() {
         let source_text = subject(
             "tx.send(Err(Error::Cancelled));\nresults.push(Err(Error::Timeout));\nif value == \
