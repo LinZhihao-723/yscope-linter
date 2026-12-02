@@ -792,6 +792,10 @@ struct BoundName {
     /// What the future runs whose result the name is bound to, such as the `r` of an `Ok(r)`
     /// pattern on a timeout, as [`BodyScanner::timed_out_result`] finds it.
     task_result: Option<TaskSource>,
+
+    /// The call whose `Result` the name is bound to, such as the `r` of an `r => ..` arm of a
+    /// `match` on a call, as [`BodyScanner::arm_bound_names`] finds it.
+    call_binding: Option<CallBinding>,
 }
 
 /// The bindings of one name, as [`BodyScanner`] keeps them.
@@ -2400,26 +2404,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Classifies the arm bodies of `expr_match`, whose value leaves the fn at `site`, with the
-    /// names that each arm's pattern binds. In a `match` on a call or on a variable bound to one,
-    /// the binding of a catch-all arm such as `r => r` is bound to the call, unless an earlier arm
-    /// catches every error, as [`catches_every_error`] decides.
+    /// names that each arm's pattern binds, as [`Self::arm_bound_names`] finds them.
     fn classify_match_value(&mut self, expr_match: &syn::ExprMatch, site: Site) {
-        let scrutinee_binding = self.scrutinee_binding(&expr_match.expr);
         for (arm_index, arm) in expr_match.arms.iter().enumerate() {
-            let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
+            let bound_names = self.arm_bound_names(expr_match, arm_index);
             let err_bindings = self
                 .err_binding_call(&arm.pat, &expr_match.expr)
                 .into_iter()
                 .collect();
-            let is_reached_by_errors =
-                !expr_match.arms[..arm_index].iter().any(catches_every_error);
-            let kept_binding = catch_all_binding(&arm.pat)
-                .filter(|_| is_reached_by_errors)
-                .zip(scrutinee_binding.clone());
             self.with_bound_names(bound_names, |body_scanner| {
-                if let Some((binding, call_binding)) = kept_binding {
-                    body_scanner.call_bindings.insert(binding, call_binding);
-                }
                 body_scanner.with_err_bindings(err_bindings, true, |body_scanner| {
                     body_scanner.classify_fallible(&arm.body, site);
                 });
@@ -3345,6 +3338,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                             name: bound_name.name,
                             origin: UNTRACED_ORIGIN.to_owned(),
                             task_result: None,
+                            call_binding: None,
                         }
                     } else {
                         bound_name
@@ -5545,7 +5539,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// diverges. Examples:
     ///
     /// * `match load() { Err(e @ Error::Fatal) => return Err(e), r => r }` keeps the `Result`, with
-    ///   [`catch_all_binding`] as `kept_binding`.
+    ///   [`whole_value_binding`] as `kept_binding`.
     /// * `match load() { Ok(v) => return Ok(v), Err(e) => e }` keeps the error, with
     ///   [`err_binding`] as `kept_binding`.
     ///
@@ -5754,9 +5748,41 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     name,
                     origin: origin.clone(),
                     task_result,
+                    call_binding: None,
                 }
             })
             .collect()
+    }
+
+    /// Finds the names that the pattern of the arm of `expr_match` at `arm_index` binds, as
+    /// [`Self::pattern_bound_names`] finds them. In a `match` on a call or on a variable bound to
+    /// one, as [`Self::scrutinee_binding`] finds it, the name that binds the whole value, as
+    /// [`whole_value_binding`] finds it, is bound to the call too, unless an earlier arm catches
+    /// every error, as [`catches_every_error`] decides.
+    ///
+    /// # Returns
+    ///
+    /// The names, or none if `expr_match` has no arm at `arm_index`.
+    fn arm_bound_names(&self, expr_match: &syn::ExprMatch, arm_index: usize) -> Vec<BoundName> {
+        let Some((arm, earlier_arms)) = expr_match
+            .arms
+            .get(..=arm_index)
+            .and_then(<[syn::Arm]>::split_last)
+        else {
+            return Vec::new();
+        };
+        let mut bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
+        if earlier_arms.iter().any(catches_every_error) {
+            return bound_names;
+        }
+        if let Some(binding) = whole_value_binding(&arm.pat)
+            && let Some(bound_name) = bound_names
+                .iter_mut()
+                .find(|bound_name| bound_name.name == binding)
+        {
+            bound_name.call_binding = self.scrutinee_binding(&expr_match.expr);
+        }
+        bound_names
     }
 
     /// Finds the name that the `Ok(name)` pattern `pat` binds to the result of the future that the
@@ -5808,8 +5834,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Runs `visit` with the earlier bindings of the names of `bound_names` hidden and each name
-    /// bound to a value of its origin, and to the result of what its future runs if it has one, as
-    /// [`Self::bind_task_result`] binds it, and restores the earlier bindings afterwards.
+    /// bound to a value of its origin, to the result of what its future runs if it has one, as
+    /// [`Self::bind_task_result`] binds it, and to its call if it has one, like a `let` binding of
+    /// the call, and restores the earlier bindings afterwards.
     fn with_bound_names(&mut self, bound_names: Vec<BoundName>, visit: impl FnOnce(&mut Self)) {
         let hidden: Vec<(String, NameBindings)> = bound_names
             .into_iter()
@@ -5819,6 +5846,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     .insert(bound_name.name.clone(), bound_name.origin);
                 if let Some(task) = bound_name.task_result {
                     self.bind_task_result(bound_name.name.clone(), task, BoundAdaptor::None);
+                }
+                if let Some(call_binding) = bound_name.call_binding {
+                    self.call_bindings
+                        .insert(bound_name.name.clone(), call_binding);
                 }
                 (bound_name.name, bindings)
             })
@@ -6014,8 +6045,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// * An `Err(binding)` arm, also with a guard, forwards the call as [`Self::forward_binding`]
     ///   describes, or maps its error as [`Self::wrap_binding`] describes.
-    /// * A catch-all `result => result?` arm forwards a call whose callee the scan can name, and
-    ///   its `?` records nothing itself.
+    /// * A catch-all `result => result?` arm forwards a call whose callee the scan can name, also
+    ///   after an arm that catches every error, and its `?` records nothing itself, though
+    ///   [`Self::arm_bound_names`] binds `result` to the call.
     fn match_forwarding(&mut self, expr_match: &syn::ExprMatch) {
         let scrutinee = &*expr_match.expr;
         for arm in &expr_match.arms {
@@ -6243,7 +6275,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 call_binding
             };
             self.call_bindings.insert(name, call_binding);
-        } else if let Some(call_binding) = self.kept_binding_match_call(init, catch_all_binding) {
+        } else if let Some(call_binding) = self.kept_binding_match_call(init, whole_value_binding) {
             self.call_bindings.insert(name, call_binding);
         } else if let Some(call_binding) = self.kept_binding_match_call(init, err_binding) {
             let err_binding = ErrBinding {
@@ -6634,6 +6666,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         name,
                         origin: UNTRACED_ORIGIN.to_owned(),
                         task_result: None,
+                        call_binding: None,
                     })
                     .collect()
             },
@@ -6906,6 +6939,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
                 name,
                 origin: origin.clone(),
                 task_result: None,
+                call_binding: None,
             })
             .collect();
         self.with_bound_names(bound_names, |body_scanner| {
@@ -6920,7 +6954,9 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         {
             self.try_operand_texts.insert(question_position, text);
         }
-        self.classify_fallible(&expr_try.expr, Site::Try { question_position });
+        if !self.forwarded_sites.contains(&question_position) {
+            self.classify_fallible(&expr_try.expr, Site::Try { question_position });
+        }
         syn::visit::visit_expr_try(self, expr_try);
     }
 
@@ -6948,15 +6984,16 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         syn::visit::visit_expr_return(self, expr_return);
     }
 
-    /// Visits each arm with the callee that its `Err(binding)` pattern binds, if any.
+    /// Visits each arm with the names that its pattern binds, as [`Self::arm_bound_names`] finds
+    /// them, and with the callee that its `Err(binding)` pattern binds, if any.
     fn visit_expr_match(&mut self, expr_match: &'node syn::ExprMatch) {
         self.match_forwarding(expr_match);
         for attr in &expr_match.attrs {
             self.visit_attribute(attr);
         }
         self.visit_expr(&expr_match.expr);
-        for arm in &expr_match.arms {
-            let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
+        for (arm_index, arm) in expr_match.arms.iter().enumerate() {
+            let bound_names = self.arm_bound_names(expr_match, arm_index);
             let err_bindings = self
                 .err_binding_call(&arm.pat, &expr_match.expr)
                 .into_iter()
@@ -8249,6 +8286,7 @@ fn closure_bound_names(closure: &syn::ExprClosure, param_origin: Option<&str>) -
                 name,
                 origin,
                 task_result: None,
+                call_binding: None,
             }
         })
         .collect()
@@ -8835,14 +8873,39 @@ fn peel_pat_type(pat: &syn::Pat) -> &syn::Pat {
 
 /// # Returns
 ///
-/// The name bound by a catch-all `binding` pattern, without a subpattern or a guard, or [`None`]
-/// for any other pattern.
-fn catch_all_binding(pat: &syn::Pat) -> Option<String> {
+/// The name that `pat` binds to the whole matched value, also under a match guard: `binding`, also
+/// `mut` or `ref`, or `binding @ subpattern` unless the subpattern matches only `Ok` values, as
+/// [`is_ok_only_pattern`] decides. [`None`] for any other pattern.
+fn whole_value_binding(pat: &syn::Pat) -> Option<String> {
     match pat {
-        syn::Pat::Ident(pat_ident) if pat_ident.subpat.is_none() => {
+        syn::Pat::Guard(pat_guard) => whole_value_binding(&pat_guard.pat),
+        syn::Pat::Paren(pat_paren) => whole_value_binding(&pat_paren.pat),
+        syn::Pat::Ident(pat_ident)
+            if pat_ident
+                .subpat
+                .as_ref()
+                .is_none_or(|(_, subpat)| !is_ok_only_pattern(subpat)) =>
+        {
             Some(pat_ident.ident.to_string())
         }
         _ => None,
+    }
+}
+
+/// # Returns
+///
+/// Whether `pat` matches only `Ok` values: an `Ok(..)` pattern, also in parentheses, or an
+/// or-pattern of only those.
+fn is_ok_only_pattern(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Paren(pat_paren) => is_ok_only_pattern(&pat_paren.pat),
+        syn::Pat::Or(pat_or) => pat_or.cases.iter().all(is_ok_only_pattern),
+        syn::Pat::TupleStruct(pat_tuple_struct) => pat_tuple_struct
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Ok"),
+        _ => false,
     }
 }
 
