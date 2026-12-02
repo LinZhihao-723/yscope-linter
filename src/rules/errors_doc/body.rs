@@ -250,7 +250,7 @@ impl ObligationKind {
     ///
     /// The callee of any kind but a `Direct` or a `HelperError`, or [`None`] for those, whose
     /// helpers can't fail.
-    pub const fn callee(&self) -> Option<&CalleeSpellings> {
+    pub(super) const fn callee(&self) -> Option<&CalleeSpellings> {
         match self {
             Self::Forward { callee, .. }
             | Self::Either { callee, .. }
@@ -271,6 +271,44 @@ impl ObligationKind {
                 ..
             } => errors,
             _ => &[],
+        }
+    }
+
+    /// # Returns
+    ///
+    /// Whether the mapping of this call obligation has more than one target: a `Forward` mapped in
+    /// [`Mapping::Several`] ways, or a mapping into errors that name more than one target.
+    pub(super) fn has_several_targets(&self) -> bool {
+        match self {
+            Self::Forward {
+                mapping: Mapping::Several { .. },
+                ..
+            } => true,
+            Self::Forward {
+                mapping: Mapping::Into { errors },
+                ..
+            }
+            | Self::Either { errors, .. } => mapped_targets(errors).len() > 1,
+            Self::Forward { .. }
+            | Self::EitherUnknown { .. }
+            | Self::Direct { .. }
+            | Self::HelperError { .. } => false,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The ways in which this call obligation maps its callee's errors on their way out of the fn,
+    /// as [`Mapping::ways`] words them, for the messages of a callee whose errors leave in more
+    /// than one way.
+    pub(super) fn ways(&self) -> Vec<String> {
+        match self {
+            Self::Forward { mapping, .. } => mapping.ways(),
+            Self::Either { errors, .. } => mapped_ways(errors),
+            Self::EitherUnknown { mapper, .. } => vec![format!("mapped with {mapper}")],
+            Self::Direct { .. } | Self::HelperError { .. } => {
+                vec!["returned directly".to_owned()]
+            }
         }
     }
 
@@ -324,6 +362,34 @@ pub enum Mapping {
         built: Vec<Spellings>,
         has_unnamed: bool,
     },
+}
+
+impl Mapping {
+    /// # Returns
+    ///
+    /// The ways in which this mapping maps an error, for messages, such as "unmapped" or
+    /// ``"mapped into [`Error::Io`]"``: one for each error that it maps into, and "mapped another
+    /// way" for the errors of a mapping in [`Mapping::Several`] ways that the scan can't name.
+    pub(super) fn ways(&self) -> Vec<String> {
+        match self {
+            Self::Unchanged => vec!["unmapped".to_owned()],
+            Self::Context => vec![format!("wrapped in an [`{}`]", SymbolPath::anyhow_error())],
+            Self::Converted {
+                target: Some(target),
+            } => vec![format!("converted into [`{target}`]")],
+            Self::Converted { target: None } => {
+                vec!["converted into an error type that `errors-doc` can't name".to_owned()]
+            }
+            Self::Into { errors } => mapped_ways(errors),
+            Self::Several { built, has_unnamed } => {
+                let mut ways = mapped_ways(built);
+                if *has_unnamed {
+                    ways.push("mapped another way".to_owned());
+                }
+                ways
+            }
+        }
+    }
 }
 
 /// The paths that may document one error or callee.
@@ -602,6 +668,43 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
     facts.fn_path_binding_calls = body_scanner.fn_path_binding_calls.into_values().collect();
     facts.data_mentions = body_scanner.data_mentions.into_values().collect();
     facts
+}
+
+/// # Returns
+///
+/// ``"mapped into [`X`]"`` for each target that a mapper maps errors into, as [`mapped_primaries`]
+/// names them.
+pub(super) fn mapped_ways(errors: &[Spellings]) -> Vec<String> {
+    mapped_primaries(errors)
+        .into_iter()
+        .map(|primary| format!("mapped into [`{primary}`]"))
+        .collect()
+}
+
+/// # Returns
+///
+/// The spellings of each target that a mapper maps errors into, as [`Spellings::paths`] gives them,
+/// once each.
+pub(super) fn mapped_targets(errors: &[Spellings]) -> Vec<Vec<SymbolPath>> {
+    let mut targets: Vec<Vec<SymbolPath>> = Vec::new();
+    for error in errors {
+        let target = error.paths().to_vec();
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// # Returns
+///
+/// The primary spelling of each target that a mapper maps errors into, as [`mapped_targets`] gives
+/// them.
+pub(super) fn mapped_primaries(errors: &[Spellings]) -> Vec<SymbolPath> {
+    mapped_targets(errors)
+        .into_iter()
+        .filter_map(|target| target.into_iter().next())
+        .collect()
 }
 
 /// The origin that messages give a value whose source the scan can't trace.
