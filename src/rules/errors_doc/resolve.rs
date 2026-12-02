@@ -819,4 +819,46 @@ mod tests {
         assert!(!linked("load", CallForm::Method, "Loader::load"));
         assert!(!linked("Loader::load", CallForm::Local, "Cache::load"));
     }
+
+    #[test]
+    fn bullets_name_the_same_callee_by_their_resolved_paths() {
+        let source_text = concat!(
+            "use crate::storage::Storage;\n",
+            "use store::load;\n",
+            "mod cache;\n",
+            "impl Client {\n",
+            "    fn subject(&self) -> Result<(), E> { Ok(()) }\n",
+            "}\n",
+        );
+        with_resolver(source_text, |resolver| {
+            let same = |left: &str, right: &str| {
+                let left = WrittenPath::parse(left).expect("valid path");
+                let right = WrittenPath::parse(right).expect("valid path");
+                names_same_callee(
+                    &ResolvedPath {
+                        path: &left.path,
+                        target: resolver.resolve(&left.path, left.is_rooted),
+                    },
+                    &ResolvedPath {
+                        path: &right.path,
+                        target: resolver.resolve(&right.path, right.is_rooted),
+                    },
+                )
+            };
+            for (left, right, expected) in [
+                ("Self::send", "Client::send", true),
+                ("Self::send", "Self::load", false),
+                ("load", "store::load", true),
+                ("load", "load", true),
+                ("Storage::load", "crate::storage::Storage::load", true),
+                ("cache::load", "crate::cache::load", true),
+                ("Store::insert", "Cache::insert", false),
+                ("load", "other::load", false),
+                ("Self::load", "load", false),
+            ] {
+                assert_eq!(same(left, right), expected, "`{left}` and `{right}`");
+                assert_eq!(same(right, left), expected, "`{right}` and `{left}`");
+            }
+        });
+    }
 }
