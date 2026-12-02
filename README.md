@@ -443,6 +443,47 @@ its name or code.
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#37](https://github.com/y-scope/yscope-linter/issues/37) matches each call bullet to its call by
+> the full paths that the file's `use` items and declared items resolve. A run that passed before
+> may fail:
+>
+> * A bullet must name the fn the code calls, spelled through the file's imports. Under
+>   `use spider_core::JobState;` and `use crate::storage;`, `JobState::try_from(raw)` requires
+>   ``[`JobState::try_from`]`` or ``[`spider_core::JobState::try_from`]``, and
+>   `storage::JobState::try_from(raw)` requires ``[`storage::JobState::try_from`]``. A bullet that
+>   names an unrelated path, such as ``[`other::JobState::try_from`]``, or another path to a
+>   re-exported item, such as ``[`spider_core::types::JobState::try_from`]``, is reported as stale,
+>   and the call as missing.
+> * A one-segment bullet such as ``[`load`]`` documents only a free fn `load`, one that the module
+>   declares or a `use` item imports, a callable parameter or local binding, or an unresolved
+>   one-segment call. It no longer documents `Storage::load(id)`, `Self::load(id)`,
+>   `self.load(id)` or `self.store.load(id)`, also when nothing resolves the call, as for
+>   `String::from_utf8(bytes)`.
+> * `Self::load(id)`, a path through the fn's own type or trait, and `self.load(id)` of a method
+>   that the file defines for the fn's own type require ``[`Self::load`]``, or the path of the type
+>   or the implemented trait, such as ``[`Store::load`]``. `self.load(id)` of a method that the file
+>   doesn't define, and a method call on another receiver, such as `self.store.load(id)` or the
+>   last method of a chain, require a qualified bullet, whose qualifier isn't checked.
+> * A qualified bullet no longer documents a same-file free fn, so ``[`Cache::load`]`` is stale for
+>   `load(id)` of a same-file `fn load`, where ``[`load`]`` or a rooted path such as
+>   ``[`crate::cache::load`]`` documents it.
+> * A `use .. as ..` rename no longer links two qualifiers of a call in the second pass, since the
+>   call's path is resolved through it, so ``[`other::JobState::try_from`]`` doesn't document
+>   `CoreState::try_from(raw)` under `use spider_core::JobState as CoreState;`.
+> * The message of a missing call names `self.f()` as `Self::f`, and suggests ``[`<type>::f`]``,
+>   with the method's type or trait in place of `<type>`, for a method call on another receiver.
+>   The message of a stale call bullet suggests the spellings of the same-named calls that no
+>   bullet documents, as "; if it documents a call that `f` spells differently, write [`g`]".
+>
+> Paths that no `use` item or declared item resolves, such as names from a glob import, the prelude,
+> a type parameter or an associated type, are matched as before. To migrate: qualify the bullets of
+> method calls, write ``[`Self::f`]`` for the fn's own calls, and spell each path call's bullet as
+> the file names the call or with the full path that its imports resolve to, as the findings
+> suggest. See
+> [How calls and errors are matched to bullets](docs/rules/errors-doc.md#how-calls-and-errors-are-matched-to-bullets)
+> and [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >

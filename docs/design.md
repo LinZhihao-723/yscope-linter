@@ -987,6 +987,10 @@ Each `FnItem` records:
 * `param_names`: the parameters that are plain identifiers.
 * `module_path`: the names of the inline modules around the fn, outermost first, from a stack that
   `visit_item_mod` pushes and pops. A fn in another fn's body keeps the path of its module.
+* `self_type_path` and `trait_path`: the impl's self type and the implemented trait as written,
+  each a `WrittenPath`, or the enclosing trait's name inside a `trait` block, which
+  [`PathResolver`](#symbol-paths-and-matching) resolves. A self type that is a type parameter of
+  the impl has none.
 * `callable_params`: those whose type is a fn pointer, an `impl` or `dyn` type bounded by a trait of
   `CALLABLE_TRAITS`, a type parameter with such a bound (inline or in the `where` clause), or a
   reference, `Box` or `Pin` of one of these.
@@ -1137,13 +1141,16 @@ Every name on either side becomes a `SymbolPath`, a list of identifier segments
 * Generic arguments are stripped (`Foo::<T>::bar` is `Foo::bar`), and so is a trailing `()`. A
   trailing `!` stays on the last segment, so a macro's path never equals a fn's (`write!` isn't
   `write`).
-* A leading `::`, `crate`, `self` or `super` is stripped, repeatedly.
+* A leading `::`, `crate`, `self` or `super` is stripped, repeatedly. `WrittenPath` keeps beside
+  the path whether it was rooted: written with a leading `::`, `crate` or `super`
+  (`is_rooted_text` for doc text, `is_rooted_syn_path` for `syn` paths). Call bullets and direct
+  bullets carry it as `is_rooted`.
 * `<T as Trait>::f` becomes `Trait::f`.
 * `SymbolScope::normalize` drops a qualifier that is a generic type parameter of the fn or its impl
   or trait, so `T::new` becomes `new`.
 
-The qualifier is the second-to-last segment. `SymbolScope` decides when two paths name the same
-symbol:
+The qualifier is the second-to-last segment. `SymbolScope` decides when two paths of errors, `as`
+targets and mentions name the same symbol:
 
 * Two qualifiers are equal when they are the same identifier, or when both are in the `Self` set:
   `Self`, the impl's self type, the implemented trait in `impl Trait for X`, and the trait's name
@@ -1163,21 +1170,86 @@ of the other:
   that the file never names again. A trait imported only to call its methods looks like that.
 * An alias is a `use X as Y` rename or a `type Y = X` alias.
 
-`SymbolScope::pair` pairs body facts with documented paths in two passes:
+`pair_by(facts, documented, matches_first, matches_second)` pairs body facts with documented paths
+in two passes:
 
-1. Pair every fact and documented path that match exactly.
-2. Pair the facts left without an exact match with the documented paths left without one, by loose
-   match.
+1. Pair every fact and documented path that `matches_first` matches.
+2. Pair the facts left without a pair with the documented paths left without one that
+   `matches_second` matches.
+
+Each fact and documented path is a `Keyed { key, item }`, and `pair_by` returns the set of paired
+documented keys and the set of paired (fact, documented) key pairs. A fact's key names its
+obligation and error, or its obligation for a callee. A documented path's key is its bullet's index
+among the direct or the call bullets. So the callers never align parallel vectors by index.
+
+`SymbolScope::pair` pairs errors with the heads of direct bullets with `pair_by`: exactly first,
+then loosely. A fn that returns both `A::X` and `B::X` and documents both still has each paired with
+its own bullet.
+
+Callees are paired by the paths that the file resolves (`src/rules/errors_doc/resolve.rs`). Each
+spelling of a callee is a `CalleePath { path, form, is_rooted }`, whose `CallForm` the scan sets:
+
+* `Path`: a call written as a path, a macro, a fn path that a `let` binds, or a query builder's
+  method that `method_path` qualifies, such as `QueryAs::fetch_all`.
+* `Generic`: a path whose first segment is a type parameter in scope, or `<T>::f`.
+* `Method`: a method call on a receiver other than `self`, and the earlier methods of a chain.
+* `SelfMethod`: `self.f()` of a method that the file doesn't define for the fn's own type, as
+  `is_own_method_call` decides.
+* `OwnMethod`: `self.f()` of a method that the file defines for the fn's own type, and the
+  `Self::f` spelling of a possibly recursive `self.f()`.
+* `Local`: a callable parameter or a local binding, including a `let` closure called by name.
+
+The path of `self.f()` stays `f`, so helper lookup and the recursion checks read the path as
+written. `CalleePath::display` gives `Self::f` for messages, and `CalleePath::suggested` gives
+`<type>::f` for a `Method`. `CalleeSpellings` holds a callee's spellings, the primary one first, in
+`ObligationKind::{Forward, Either, EitherUnknown}`, and `BodyFacts::nested_callees` holds
+`CalleePath`s.
+
+`PathResolver::new(file_index, fn_item)` collects the `use` items and items of the fn's body into a
+body scope, outside nested items, and resolves the impl's self type and the trait as
+`FnItem::self_type_path` and `trait_path` write them. `resolve(path, is_rooted)` gives a `Target`:
+
+1. `Self::f` in an associated fn is `Own(f)`. Any other path through `Self` is `Unresolved`.
+2. A rooted path is `Full { path, is_rooted: true }`, not looked up.
+3. The first segment is looked up in the body scope, then in the fn's module scope, then in each
+   enclosing module's scope while the scope inside it `inherits_parent`. An `Import` gives the
+   imported path followed by the rest, rooted or relative as the import is, and also relative when
+   the import's first segment is declared in the same scope. `Declared` gives the path, relative.
+4. Not found or `Ambiguous` is `Unresolved(path)`.
+5. A `Full` whose parent equals the resolved self type or trait is `Own(f)`. If those don't
+   resolve, the written parent must equal them, or a rooted parent must be them inside modules.
+
+Two `Full` targets are equal (`full_paths_equal`) when their paths are equal, or when one is rooted,
+the other relative, and the rooted path is the relative one inside modules
+(`SymbolPath::is_inside_modules`: the segments before it start with a lowercase letter or `_`).
+
+`matches_call(fact, bullet)` is the first pass. The last segments must be equal, then:
+
+* `Method` and `SelfMethod`: the bullet is qualified, with any qualifier.
+* `OwnMethod`: the bullet resolves to `Own`, or it is `Unresolved` with a qualifier in the `Self`
+  set.
+* `Path` that resolves: `Own` equals `Own`, and `Full` equals a `Full` or an `Unresolved` bullet
+  taken as written. `Own` never equals `Full`.
+* Anything else (`Path` that doesn't resolve, `Generic`, `Local`): a one-segment call matches; a
+  qualified call needs a bullet whose full or written path has the same qualifier, or both in the
+  `Self` set.
+
+`matches_linked(fact, bullet, links)` is the second pass, for `Path` and `Generic` facts: equal last
+segments, both qualified as written, different qualifiers, and `links` links them. The links are
+`FileIndex::call_qualifier_links`, which leave out the `use .. as ..` renames that resolution
+follows. `FnCheck::pair_calls` runs both passes with `pair_by` for the call bullets and for the
+direct bullets whose head names a function, and `is_stale_forward` runs them for the nested
+callees.
 
 So `ServerConfig::from_yaml_file(..)?` is paired with `` [`YamlConfig::from_yaml_file`] `` when the
 file imports `YamlConfig` and never names it again. But `Storage::load()?` documented as ``
-[`Cache::load`] `` stays unpaired, which is a missing forward plus a stale one. A fn that calls both
-`A::new` and `B::new` and documents both still has each paired with its own bullet.
+[`Cache::load`] `` stays unpaired, which is a missing forward plus a stale one, and so does
+`storage::JobState::try_from(..)?` documented as `` [`JobState::try_from`] `` under
+`use spider_core::JobState;`.
 
-Each fact and documented path carries a key, and `pair` returns the set of paired documented keys
-and the set of paired (fact, documented) key pairs. A fact's key names its obligation and error, or
-its obligation for a callee. A documented path's key is its bullet's index among the direct or the
-call bullets. So the callers never align parallel vectors by index.
+A stale call bullet's finding names the spellings (`CalleePath::suggested`) of the callees of the
+same last segment that no call bullet documents: the obligations' callees in position order, then
+the nested callees in the order of their spellings, each once.
 
 ### File index
 
@@ -1201,7 +1273,17 @@ call bullets. So the callers never align parallel vectors by index.
   The imported-only trait rule of `QualifierLinks` uses it.
 * `has_inherent_fn(type, name)`: whether an inherent impl of the file whose self type's last
   segment is `type` has a fn named `name`. The [recursion rule](#callees) uses it.
-* The trait names, `use` imports and aliases of `qualifier_links()`.
+* The trait names, `use` imports and aliases of `qualifier_links()`, and those of
+  `call_qualifier_links()`, which leaves out the `use .. as ..` renames.
+* `module_scope(module_path)`: the `ModuleScope` of an inline module, by the names of the modules
+  around it, which `visit_item` fills outside fn bodies (`fn_depth` is 0). Same-named modules at the
+  same path share one. `ModuleScope::add_item` binds each name that an item binds:
+  * `use a::b::c;` binds `c`, `use a::{self, d as e};` binds `a` and `e`, as a
+    `Binding::Import { path, is_rooted, is_relative }`: rooted for a tree that starts with `::` or
+    `crate`, relative for one that starts with `self` or `super`. A rename to `_` and a glob bind
+    nothing, except that `use super::*;` sets `inherits_parent`.
+  * A fn, struct, enum, union, trait, type alias, const, static or module is `Binding::Declared`.
+  * A name bound to two different bindings is `Binding::Ambiguous`.
 * `names_same_type(scope, left, right)`: whether two type paths name the same type. A one-segment
   path that names no struct or enum of the file is resolved through the file's `use` items first,
   and then both must be unqualified or have the same qualifier, or both be names of `Self`. Unlike
