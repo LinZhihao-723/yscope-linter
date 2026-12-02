@@ -34,7 +34,6 @@ use crate::rules::errors_doc::items::FnItem;
 use crate::rules::errors_doc::resolve::PathResolver;
 use crate::rules::errors_doc::resolve::ResolvedCallee;
 use crate::rules::errors_doc::resolve::ResolvedPath;
-use crate::rules::errors_doc::resolve::names_same_callee;
 use crate::rules::errors_doc::symbol::Keyed;
 use crate::rules::errors_doc::symbol::KeyedPath;
 use crate::rules::errors_doc::symbol::Pairing;
@@ -189,8 +188,8 @@ impl FnCheck<'_, '_> {
     /// `Forwarded from calls`, whose bullets are paired by their callees:
     ///
     /// * A callee takes one bullet, whatever its `as` clause: a later bullet whose path names the
-    ///   same callee as an earlier one's, as [`names_same_callee`] decides, is reported and pairs
-    ///   with nothing.
+    ///   same callee as an earlier one's, as [`ResolvedPath::names_same_callee`] decides, is
+    ///   reported and pairs with nothing.
     /// * The `Forward`s, `Either`s and `EitherUnknown`s of one callee, as [`CallGroups`] groups
     ///   them, need a bullet whose `as` clause names how the callee's errors are mapped, as
     ///   [`Self::call_requirement`] describes, if they are all mapped the same way, and none
@@ -573,9 +572,9 @@ impl FnCheck<'_, '_> {
             .copied()
             .filter(|bullet_index| {
                 let bullet = &self.section.call_bullets[*bullet_index];
-                let as_targets = bullet.as_targets.as_ref();
+                let as_targets = bullet.as_targets.as_deref();
                 bullet.status != BulletStatus::Placed
-                    || self.fits(as_targets, &group.requirement)
+                    || self.fits(as_targets, group.requirement())
                     || (self.is_shared_call_bullet(&coverage.calls, *bullet_index)
                         && self.fits(as_targets, &requirement))
             })
@@ -620,7 +619,7 @@ impl FnCheck<'_, '_> {
         let bullet = &self.section.direct_bullets[bullet_index];
         bullet.status != BulletStatus::Placed
             || self.fits(
-                bullet.as_targets.as_ref(),
+                bullet.as_targets.as_deref(),
                 &self.mapping_requirement(mapping),
             )
     }
@@ -724,8 +723,8 @@ impl FnCheck<'_, '_> {
     }
 
     /// Finds each well-formed call bullet whose path names the same callee as an earlier
-    /// well-formed bullet's path, as [`names_same_callee`] decides, with both bullets links or both
-    /// code spans, whatever their `as` clauses.
+    /// well-formed bullet's path, as [`ResolvedPath::names_same_callee`] decides, with both bullets
+    /// links or both code spans, whatever their `as` clauses.
     ///
     /// # Returns
     ///
@@ -743,7 +742,7 @@ impl FnCheck<'_, '_> {
             }
             let first = firsts.iter().find(|first| {
                 self.section.call_bullets[first.key].is_code_span == bullet.is_code_span
-                    && names_same_callee(&first.item, &call_doc.item)
+                    && first.item.names_same_callee(&call_doc.item)
             });
             match first {
                 Some(first) => duplicate_calls.push(DuplicateCall {
@@ -831,16 +830,17 @@ impl FnCheck<'_, '_> {
                 continue;
             };
             if requirements.all(|requirement| requirement.is_same_as(&first)) {
-                group.requirement = first;
+                group.mode = CallGroupMode::Uniform(first);
                 continue;
             }
-            group.is_mixed = true;
+            let mut ways = Vec::new();
             for member in &group.members {
-                let way = describe_way(&obligations[*member].kind);
-                if !group.ways.contains(&way) {
-                    group.ways.push(way);
+                let way = obligations[*member].kind.describe_way();
+                if !ways.contains(&way) {
+                    ways.push(way);
                 }
             }
+            group.mode = CallGroupMode::Mixed { ways };
         }
         call_groups
     }
@@ -978,7 +978,7 @@ impl FnCheck<'_, '_> {
     /// Whether a bullet whose `as` clause has `as_targets`, or none if [`None`], documents what it
     /// names: in an `anyhow` fn always, since [`Self::anyhow_as_findings`] reports its `as` clause,
     /// and otherwise if it fits `requirement`, as [`Self::satisfies`] decides.
-    fn fits(&self, as_targets: Option<&Vec<SymbolPath>>, requirement: &AsRequirement) -> bool {
+    fn fits(&self, as_targets: Option<&[SymbolPath]>, requirement: &AsRequirement) -> bool {
         self.fn_item.is_anyhow || self.satisfies(as_targets, requirement)
     }
 
@@ -989,7 +989,7 @@ impl FnCheck<'_, '_> {
     /// each required one is matched, or, for a type, when each documented target names the type or
     /// one of its variants. A type, and a required `anyhow::Error`, is matched only by a path that
     /// names the same type, as [`Self::names_same_type`] decides.
-    fn satisfies(&self, as_targets: Option<&Vec<SymbolPath>>, requirement: &AsRequirement) -> bool {
+    fn satisfies(&self, as_targets: Option<&[SymbolPath]>, requirement: &AsRequirement) -> bool {
         match (requirement, as_targets) {
             (AsRequirement::Absent, None) | (AsRequirement::Unchecked, Some(_)) => true,
             (AsRequirement::TypeOrVariants { error_type }, Some(documented)) => {
@@ -1114,7 +1114,7 @@ impl FnCheck<'_, '_> {
             return false;
         };
         state.reported_directs.insert(bullet_index);
-        let replacement = self.mapped_call(callee.primary(), &group.requirement);
+        let replacement = self.mapped_call(callee.primary(), group.requirement());
         match state
             .mapped_placements
             .iter_mut()
@@ -1281,21 +1281,22 @@ impl FnCheck<'_, '_> {
                 state.reported_calls.insert(bullet_index);
                 let bullet = &self.section.call_bullets[bullet_index];
                 let callee = bullet.callee.to_string();
-                let description = if group.is_mixed {
-                    format!(
+                let description = match &group.mode {
+                    CallGroupMode::Uniform(_) => {
+                        self.describe_call(&obligation.kind, &callee, true)
+                    }
+                    CallGroupMode::Mixed { ways } => format!(
                         "{}, which takes no `as` clause",
-                        self.describe_mixed(group, &callee)
-                    )
-                } else {
-                    self.describe_call(&obligation.kind, &callee, true)
+                        self.describe_mixed(ways, &callee)
+                    ),
                 };
                 Some(Finding {
                     position: bullet.position,
                     message: format!(
                         "{description}, but its bullet {}; write \"{}\"{}",
                         describe_as_clause(bullet.as_targets.as_ref()),
-                        self.call_suggestion(&callee, &group.requirement),
-                        placeholder_hint(&group.requirement)
+                        self.call_suggestion(&callee, group.requirement()),
+                        placeholder_hint(group.requirement())
                     ),
                 })
             }
@@ -1321,8 +1322,8 @@ impl FnCheck<'_, '_> {
                         format!(
                             ", and document its errors with \"* {}'s errors{}.\"{}",
                             first.reference(),
-                            as_clause_text(&group.requirement),
-                            placeholder_hint(&group.requirement)
+                            as_clause_text(group.requirement()),
+                            placeholder_hint(group.requirement())
                         )
                     });
                 Finding {
@@ -1691,7 +1692,7 @@ impl FnCheck<'_, '_> {
             .first()
             .copied()
         else {
-            return Some(self.mapped_call(callee, &group.requirement));
+            return Some(self.mapped_call(callee, group.requirement()));
         };
         Some(MappedCall {
             callee: callee.display(),
@@ -1750,7 +1751,7 @@ impl FnCheck<'_, '_> {
                      replace the bullet with \"{}\" under `{}`",
                     bullet.head,
                     self.fn_item.name,
-                    self.call_suggestion(&bullet.head.to_string(), &group.requirement),
+                    self.call_suggestion(&bullet.head.to_string(), group.requirement()),
                     SubsectionKind::ForwardedFromCalls.title()
                 ),
             });
@@ -2038,7 +2039,7 @@ impl FnCheck<'_, '_> {
         if !state.missing_groups.insert(group_index) {
             return None;
         }
-        let requirement = &group.requirement;
+        let requirement = group.requirement();
         let suggestion = self.call_suggestion(&callee.suggested(), requirement);
         let type_hint = if callee.form == CallForm::Method {
             TYPE_PLACEHOLDER_HINT
@@ -2068,10 +2069,11 @@ impl FnCheck<'_, '_> {
             ),
             _ => String::new(),
         };
-        let description = if group.is_mixed {
-            self.describe_mixed(group, &callee.display())
-        } else {
-            self.describe_call(&obligation.kind, &callee.display(), false)
+        let description = match &group.mode {
+            CallGroupMode::Uniform(_) => {
+                self.describe_call(&obligation.kind, &callee.display(), false)
+            }
+            CallGroupMode::Mixed { ways } => self.describe_mixed(ways, &callee.display()),
         };
         Some(Finding {
             position: obligation.position,
@@ -2183,14 +2185,14 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// The description of the errors of `callee`, the callee of the mixed `group`, for messages,
-    /// with the ways they leave the fn, such as ``"`f` forwards errors from `load` in more than one
-    /// way (unmapped and mapped into [`Error::Io`])"``.
-    fn describe_mixed(&self, group: &CallGroup, callee: &str) -> String {
+    /// The description of the errors of `callee`, which leave the fn in each of `ways`, for
+    /// messages, such as ``"`f` forwards errors from `load` in more than one way (unmapped and
+    /// mapped into [`Error::Io`])"``.
+    fn describe_mixed(&self, ways: &[String], callee: &str) -> String {
         format!(
             "`{}` forwards errors from `{callee}` in more than one way ({})",
             self.fn_item.name,
-            join_words(&group.ways)
+            join_words(ways)
         )
     }
 
@@ -2411,16 +2413,35 @@ struct CallGroup {
     /// The obligations' indices, in increasing order.
     members: Vec<usize>,
 
-    /// What the `as` clause of the callee's bullet must say.
-    requirement: AsRequirement,
+    mode: CallGroupMode,
+}
 
-    /// Whether the members' requirements differ, so the callee's errors leave the fn in more than
-    /// one way.
-    is_mixed: bool,
+impl CallGroup {
+    /// # Returns
+    ///
+    /// What the `as` clause of the callee's bullet must say: the members' common requirement, or no
+    /// `as` clause if the callee's errors leave the fn in more than one way.
+    const fn requirement(&self) -> &AsRequirement {
+        match &self.mode {
+            CallGroupMode::Uniform(requirement) => requirement,
+            CallGroupMode::Mixed { .. } => &AsRequirement::Absent,
+        }
+    }
+}
 
-    /// The ways that the callee's errors leave the fn if the group is mixed, each once, for
-    /// messages, as [`describe_way`] words them.
-    ways: Vec<String>,
+/// How the errors of a group's callee leave the fn.
+enum CallGroupMode {
+    /// One way, which the members' common requirement describes.
+    Uniform(AsRequirement),
+
+    /// More than one way, each once, for messages, as [`ObligationKind::describe_way`] words them.
+    Mixed { ways: Vec<String> },
+}
+
+impl Default for CallGroupMode {
+    fn default() -> Self {
+        Self::Uniform(AsRequirement::Absent)
+    }
 }
 
 /// What makes two obligations the same one: an `EitherUnknown` is identified by its callee only,
@@ -2467,6 +2488,47 @@ impl<'check> ObligationKey<'check> {
             ObligationKind::HelperError { helper, error_type } => {
                 Self::HelperError { helper, error_type }
             }
+        }
+    }
+}
+
+impl ObligationKind {
+    /// # Returns
+    ///
+    /// How a call obligation of this kind maps its callee's errors on their way out of the fn, for
+    /// the messages of a callee whose errors leave in more than one way, such as "unmapped" or
+    /// ``"mapped into [`Error::Io`]"``.
+    fn describe_way(&self) -> String {
+        match self {
+            Self::Forward {
+                mapping: Mapping::Unchanged,
+                ..
+            } => "unmapped".to_owned(),
+            Self::Forward {
+                mapping: Mapping::Context,
+                ..
+            } => format!("wrapped in an [`{}`]", SymbolPath::anyhow_error()),
+            Self::Forward {
+                mapping:
+                    Mapping::Converted {
+                        target: Some(target),
+                    },
+                ..
+            } => format!("converted into [`{target}`]"),
+            Self::Forward {
+                mapping: Mapping::Converted { target: None },
+                ..
+            } => "converted into an error type that `errors-doc` can't name".to_owned(),
+            Self::Forward {
+                mapping: Mapping::Into { errors },
+                ..
+            }
+            | Self::Either { errors, .. } => format!(
+                "mapped into {}",
+                join_links(&mapped_primaries(errors), " or ")
+            ),
+            Self::EitherUnknown { mapper, .. } => format!("mapped with {mapper}"),
+            Self::Direct { .. } | Self::HelperError { .. } => "returned directly".to_owned(),
         }
     }
 }
@@ -2643,46 +2705,6 @@ fn unique_obligations(obligations: &[Obligation]) -> Vec<&Obligation> {
         .iter()
         .filter(|obligation| seen.insert(ObligationKey::new(&obligation.kind)))
         .collect()
-}
-
-/// # Returns
-///
-/// How a call obligation of `kind` maps its callee's errors on their way out of the fn, for the
-/// messages of a callee whose errors leave in more than one way, such as "unmapped" or
-/// ``"mapped into [`Error::Io`]"``.
-fn describe_way(kind: &ObligationKind) -> String {
-    match kind {
-        ObligationKind::Forward {
-            mapping: Mapping::Unchanged,
-            ..
-        } => "unmapped".to_owned(),
-        ObligationKind::Forward {
-            mapping: Mapping::Context,
-            ..
-        } => format!("wrapped in an [`{}`]", SymbolPath::anyhow_error()),
-        ObligationKind::Forward {
-            mapping: Mapping::Converted {
-                target: Some(target),
-            },
-            ..
-        } => format!("converted into [`{target}`]"),
-        ObligationKind::Forward {
-            mapping: Mapping::Converted { target: None },
-            ..
-        } => "converted into an error type that `errors-doc` can't name".to_owned(),
-        ObligationKind::Forward {
-            mapping: Mapping::Into { errors },
-            ..
-        }
-        | ObligationKind::Either { errors, .. } => format!(
-            "mapped into {}",
-            join_links(&mapped_primaries(errors), " or ")
-        ),
-        ObligationKind::EitherUnknown { mapper, .. } => format!("mapped with {mapper}"),
-        ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => {
-            "returned directly".to_owned()
-        }
-    }
 }
 
 /// # Returns
@@ -11452,6 +11474,17 @@ mod tests {
                 "`{second}`"
             );
         }
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &[plain, "[`load`]'s errors, as [`Error::V`] and also."],
+                body
+            )),
+            [
+                "8:1: write \"* [`load`]'s errors.\", followed by \", as [`E::V`]\" if the errors \
+                 are mapped explicitly"
+            ]
+        );
         assert_eq!(
             checked(&subject(
                 &[],

@@ -37,6 +37,20 @@ pub enum Target {
     Unresolved(SymbolPath),
 }
 
+impl Target {
+    /// # Returns
+    ///
+    /// The full path of the target with its anchor, an unresolved path as written and without an
+    /// anchor, or [`None`] for `Own`.
+    const fn full_path(&self) -> Option<(&SymbolPath, PathAnchor)> {
+        match self {
+            Self::Full { path, anchor } => Some((path, *anchor)),
+            Self::Unresolved(path) => Some((path, PathAnchor::Unanchored)),
+            Self::Own => None,
+        }
+    }
+}
+
 /// A callee with what its path resolves to.
 ///
 /// # Type Parameters
@@ -57,6 +71,27 @@ pub struct ResolvedCallee<'callee> {
 pub struct ResolvedPath<'path> {
     pub path: &'path SymbolPath,
     pub target: Target,
+}
+
+impl ResolvedPath<'_> {
+    /// Decides whether two bullets' paths name the same callee: both resolve to `Own` with equal
+    /// last segments, or each resolves to a full path, or doesn't resolve, and they are equal as
+    /// [`full_paths_equal`] compares them, with an unresolved path as written and without an
+    /// anchor.
+    ///
+    /// # Returns
+    ///
+    /// Whether `self` and `other` name the same callee.
+    pub fn names_same_callee(&self, other: &Self) -> bool {
+        match (&self.target, &other.target) {
+            (Target::Own, Target::Own) => self.path.last() == other.path.last(),
+            _ => self
+                .target
+                .full_path()
+                .zip(other.target.full_path())
+                .is_some_and(|(self_full, other_full)| full_paths_equal(self_full, other_full)),
+        }
+    }
 }
 
 /// Resolves the paths of one fn's calls and bullets through the names in scope: the fn body's own
@@ -356,22 +391,6 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
     }
 }
 
-/// Decides whether two bullets' paths name the same callee: both resolve to `Own` with equal last
-/// segments, or each resolves to a full path, or doesn't resolve, and they are equal as
-/// [`full_paths_equal`] compares them, with an unresolved path as written and without an anchor.
-///
-/// # Returns
-///
-/// Whether `left` and `right` name the same callee.
-pub fn names_same_callee(left: &ResolvedPath<'_>, right: &ResolvedPath<'_>) -> bool {
-    match (&left.target, &right.target) {
-        (Target::Own, Target::Own) => left.path.last() == right.path.last(),
-        _ => full_path_of(&left.target)
-            .zip(full_path_of(&right.target))
-            .is_some_and(|(left_full, right_full)| full_paths_equal(left_full, right_full)),
-    }
-}
-
 /// The impl's self type or the implemented or enclosing trait of a fn, through which a path names a
 /// fn of the fn's own type.
 struct OwnTypePath {
@@ -391,18 +410,6 @@ struct BodyItems {
 impl<'ast> Visit<'ast> for BodyItems {
     fn visit_item(&mut self, item: &'ast syn::Item) {
         self.scope.add_item(item);
-    }
-}
-
-/// # Returns
-///
-/// The full path of `target` with its anchor, an unresolved path as written and without an anchor,
-/// or [`None`] for `Own`.
-const fn full_path_of(target: &Target) -> Option<(&SymbolPath, PathAnchor)> {
-    match target {
-        Target::Full { path, anchor } => Some((path, *anchor)),
-        Target::Unresolved(path) => Some((path, PathAnchor::Unanchored)),
-        Target::Own => None,
     }
 }
 
@@ -834,16 +841,14 @@ mod tests {
             let same = |left: &str, right: &str| {
                 let left = WrittenPath::parse(left).expect("valid path");
                 let right = WrittenPath::parse(right).expect("valid path");
-                names_same_callee(
-                    &ResolvedPath {
-                        path: &left.path,
-                        target: resolver.resolve(&left.path, left.is_rooted),
-                    },
-                    &ResolvedPath {
-                        path: &right.path,
-                        target: resolver.resolve(&right.path, right.is_rooted),
-                    },
-                )
+                ResolvedPath {
+                    path: &left.path,
+                    target: resolver.resolve(&left.path, left.is_rooted),
+                }
+                .names_same_callee(&ResolvedPath {
+                    path: &right.path,
+                    target: resolver.resolve(&right.path, right.is_rooted),
+                })
             };
             for (left, right, expected) in [
                 ("Self::send", "Client::send", true),
