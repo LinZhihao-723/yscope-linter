@@ -835,7 +835,7 @@ impl FnCheck<'_, '_> {
             }
             let mut ways = Vec::new();
             for member in &group.members {
-                let way = obligations[*member].kind.describe_way();
+                let way = describe_way(&obligations[*member].kind);
                 if !ways.contains(&way) {
                     ways.push(way);
                 }
@@ -2434,7 +2434,7 @@ enum CallGroupMode {
     /// One way, which the members' common requirement describes.
     Uniform(AsRequirement),
 
-    /// More than one way, each once, for messages, as [`ObligationKind::describe_way`] words them.
+    /// More than one way, each once, for messages, as [`describe_way`] words them.
     Mixed { ways: Vec<String> },
 }
 
@@ -2488,47 +2488,6 @@ impl<'check> ObligationKey<'check> {
             ObligationKind::HelperError { helper, error_type } => {
                 Self::HelperError { helper, error_type }
             }
-        }
-    }
-}
-
-impl ObligationKind {
-    /// # Returns
-    ///
-    /// How a call obligation of this kind maps its callee's errors on their way out of the fn, for
-    /// the messages of a callee whose errors leave in more than one way, such as "unmapped" or
-    /// ``"mapped into [`Error::Io`]"``.
-    fn describe_way(&self) -> String {
-        match self {
-            Self::Forward {
-                mapping: Mapping::Unchanged,
-                ..
-            } => "unmapped".to_owned(),
-            Self::Forward {
-                mapping: Mapping::Context,
-                ..
-            } => format!("wrapped in an [`{}`]", SymbolPath::anyhow_error()),
-            Self::Forward {
-                mapping:
-                    Mapping::Converted {
-                        target: Some(target),
-                    },
-                ..
-            } => format!("converted into [`{target}`]"),
-            Self::Forward {
-                mapping: Mapping::Converted { target: None },
-                ..
-            } => "converted into an error type that `errors-doc` can't name".to_owned(),
-            Self::Forward {
-                mapping: Mapping::Into { errors },
-                ..
-            }
-            | Self::Either { errors, .. } => format!(
-                "mapped into {}",
-                join_links(&mapped_primaries(errors), " or ")
-            ),
-            Self::EitherUnknown { mapper, .. } => format!("mapped with {mapper}"),
-            Self::Direct { .. } | Self::HelperError { .. } => "returned directly".to_owned(),
         }
     }
 }
@@ -2705,6 +2664,46 @@ fn unique_obligations(obligations: &[Obligation]) -> Vec<&Obligation> {
         .iter()
         .filter(|obligation| seen.insert(ObligationKey::new(&obligation.kind)))
         .collect()
+}
+
+/// # Returns
+///
+/// How a call obligation of `kind` maps its callee's errors on their way out of the fn, for the
+/// messages of a callee whose errors leave in more than one way, such as "unmapped" or
+/// ``"mapped into [`Error::Io`]"``.
+fn describe_way(kind: &ObligationKind) -> String {
+    match kind {
+        ObligationKind::Forward {
+            mapping: Mapping::Unchanged,
+            ..
+        } => "unmapped".to_owned(),
+        ObligationKind::Forward {
+            mapping: Mapping::Context,
+            ..
+        } => format!("wrapped in an [`{}`]", SymbolPath::anyhow_error()),
+        ObligationKind::Forward {
+            mapping: Mapping::Converted {
+                target: Some(target),
+            },
+            ..
+        } => format!("converted into [`{target}`]"),
+        ObligationKind::Forward {
+            mapping: Mapping::Converted { target: None },
+            ..
+        } => "converted into an error type that `errors-doc` can't name".to_owned(),
+        ObligationKind::Forward {
+            mapping: Mapping::Into { errors },
+            ..
+        }
+        | ObligationKind::Either { errors, .. } => format!(
+            "mapped into {}",
+            join_links(&mapped_primaries(errors), " or ")
+        ),
+        ObligationKind::EitherUnknown { mapper, .. } => format!("mapped with {mapper}"),
+        ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => {
+            "returned directly".to_owned()
+        }
+    }
 }
 
 /// # Returns
