@@ -31,6 +31,7 @@ use crate::rules::errors_doc::errors_section::SubsectionKind;
 use crate::rules::errors_doc::file_index::FileIndex;
 use crate::rules::errors_doc::items;
 use crate::rules::errors_doc::items::FnItem;
+use crate::rules::errors_doc::items::UnfailingFn;
 use crate::rules::errors_doc::resolve::PathResolver;
 use crate::rules::errors_doc::resolve::ResolvedCallee;
 use crate::rules::errors_doc::resolve::ResolvedPath;
@@ -41,6 +42,7 @@ use crate::rules::errors_doc::symbol::QualifierLinks;
 use crate::rules::errors_doc::symbol::pair_by;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
+use crate::syntax::types::ErrorFreeReturn;
 
 /// Checks the `# Errors` sections of the fns in each file of a run.
 #[derive(Debug)]
@@ -66,6 +68,9 @@ impl Checker {
     /// * A fn whose body isn't scanned, such as one that returns an `impl Future` without an async
     ///   tail, gets only the section's format findings.
     /// * Any other fn's section is compared with its body, as `FnCheck::findings` describes.
+    /// * A fn whose return type can't carry an error, as [`items::collect_unfailing`] finds it,
+    ///   gets one finding for an `# Errors` section, which is stale, as [`stale_section_finding`]
+    ///   describes, and none for its format.
     ///
     /// The file is skipped in these cases:
     ///
@@ -128,6 +133,15 @@ impl Checker {
                     .with_anchor(fn_item.anchor)
                     .with_fn_header(fn_item.header)
             }));
+        }
+        for unfailing_fn in items::collect_unfailing(syntax_tree, self.skip_tests) {
+            if let Some(finding) = stale_section_finding(&unfailing_fn) {
+                diagnostics.push(
+                    Diagnostic::new(RuleId::ErrorsDoc.into(), finding.position, finding.message)
+                        .with_anchor(unfailing_fn.anchor)
+                        .with_fn_header(unfailing_fn.header),
+                );
+            }
         }
         diagnostics
     }
@@ -2932,6 +2946,28 @@ fn unnamed_call_message(code_names: &[String], fn_item: &FnItem<'_>) -> String {
             |param_name| format!("`{param_name}`"),
         );
     format!("this bullet names no function; write \"* {callee}'s errors.\"")
+}
+
+/// Reports the `# Errors` section of `unfailing_fn`, which can't fail, at the section's header,
+/// with how the fn ends. A misspelled `# Errors:` header is no section.
+///
+/// # Returns
+///
+/// The finding, or [`None`] if the fn's docstring has no `# Errors` section.
+fn stale_section_finding(unfailing_fn: &UnfailingFn<'_>) -> Option<Finding> {
+    let section = errors_section::parse(&doc_lines::collect(unfailing_fn.attrs))?;
+    let ending = match unfailing_fn.returns {
+        ErrorFreeReturn::Nothing => "returns nothing",
+        ErrorFreeReturn::Never => "never returns",
+    };
+    Some(Finding {
+        position: section.header,
+        message: format!(
+            "`{}` {ending}, so it can't fail; remove its `{} Errors` section",
+            unfailing_fn.name,
+            "#".repeat(section.level)
+        ),
+    })
 }
 
 #[cfg(test)]

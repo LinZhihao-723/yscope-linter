@@ -14,6 +14,8 @@ use crate::syntax::span;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::WrittenPath;
 use crate::syntax::test_code;
+use crate::syntax::types::ErrorFreeReturn;
+use crate::syntax::types::error_free_return;
 use crate::syntax::types::is_result_path;
 use crate::syntax::types::peel_type_parens;
 use crate::syntax::types::type_last_segment;
@@ -92,6 +94,24 @@ pub struct FnItem<'ast> {
     pub header: LineSpan,
 }
 
+/// A fn whose return type can't carry an error, as [`error_free_return`] decides, and isn't test
+/// code.
+///
+/// # Type Parameters
+///
+/// * `'ast` - The lifetime of the syntax tree the fn is in.
+pub struct UnfailingFn<'ast> {
+    pub name: String,
+    pub attrs: &'ast [syn::Attribute],
+    pub returns: ErrorFreeReturn,
+
+    /// The lines from the fn's first attribute or doc line to its closing brace.
+    pub anchor: LineSpan,
+
+    /// The lines from the fn's first attribute or doc line through its `fn` keyword.
+    pub header: LineSpan,
+}
+
 /// The output that a callable bound of a parameter declares.
 ///
 /// # Type Parameters
@@ -121,15 +141,18 @@ pub enum CallableOutput<'ast> {
 ///
 /// The collected fns, in source order.
 pub fn collect(syntax_tree: &syn::File, skip_tests: bool) -> Vec<FnItem<'_>> {
-    let mut item_walker = ItemWalker {
-        skip_tests,
-        module_imports: vec![imports_anyhow_result(&syntax_tree.items)],
-        module_path: Vec::new(),
-        context_stack: Vec::new(),
-        fn_items: Vec::new(),
-    };
-    item_walker.visit_file(syntax_tree);
-    item_walker.fn_items
+    walk(syntax_tree, skip_tests).fn_items
+}
+
+/// Collects every fn of `syntax_tree` whose return type can't carry an error, as
+/// [`error_free_return`] decides, among the fns that [`collect`] walks, skipping test code as it
+/// does if `skip_tests` is set.
+///
+/// # Returns
+///
+/// The collected fns, in source order.
+pub fn collect_unfailing(syntax_tree: &syn::File, skip_tests: bool) -> Vec<UnfailingFn<'_>> {
+    walk(syntax_tree, skip_tests).unfailing_fns
 }
 
 /// The impl or trait an item is nested in.
@@ -168,6 +191,7 @@ struct ItemWalker<'ast> {
 
     context_stack: Vec<ItemContext>,
     fn_items: Vec<FnItem<'ast>>,
+    unfailing_fns: Vec<UnfailingFn<'ast>>,
 }
 
 impl<'ast> ItemWalker<'ast> {
@@ -181,11 +205,13 @@ impl<'ast> ItemWalker<'ast> {
     /// Records a fn whose item isn't skipped test code, in the innermost item context:
     ///
     /// * A `#[test]` fn is skipped if tests are skipped.
-    /// * A fn whose return type isn't a `Result` path or an `impl Future` of one is skipped.
+    /// * A fn whose return type can't carry an error, as [`error_free_return`] decides, is an
+    ///   [`UnfailingFn`].
+    /// * Any other fn whose return type isn't a `Result` path or an `impl Future` of one is
+    ///   skipped.
     /// * The errors of a fn returning an `impl Future` leave it through the `async` block its body
     ///   ends with. Without such a block, the fn's body isn't scanned.
-    /// * The fn's anchor runs from its first attribute or doc line to its closing brace, and its
-    ///   header ends at its `fn` keyword.
+    /// * The fn's anchor and header are found by [`fn_lines`].
     ///
     /// # Panics
     ///
@@ -201,6 +227,16 @@ impl<'ast> ItemWalker<'ast> {
             return;
         }
         let Some((result_path, is_future)) = result_return_path(&sig.output) else {
+            if let Some(returns) = error_free_return(&sig.output) {
+                let (anchor, header) = fn_lines(attrs, sig, block);
+                self.unfailing_fns.push(UnfailingFn {
+                    name: sig.ident.to_string(),
+                    attrs,
+                    returns,
+                    anchor,
+                    header,
+                });
+            }
             return;
         };
         let scanned_block = if is_future {
@@ -214,19 +250,7 @@ impl<'ast> ItemWalker<'ast> {
                 .type_params()
                 .map(|type_param| type_param.ident.to_string()),
         );
-        let fn_line = span::start_position(sig.fn_token.span).line;
-        let first_line = attrs
-            .iter()
-            .map(|attr| span::start_position(attr.pound_token.span).line)
-            .chain(std::iter::once(fn_line))
-            .min()
-            .unwrap_or(fn_line);
-        let last_line = block
-            .map_or_else(
-                || span::start_position(sig.span()).line,
-                |block| span::end_line(block.brace_token.span.close()),
-            )
-            .max(fn_line);
+        let (anchor, header) = fn_lines(attrs, sig, block);
         let typed_params: Vec<(String, &syn::Type)> = sig
             .inputs
             .iter()
@@ -293,8 +317,8 @@ impl<'ast> ItemWalker<'ast> {
             trait_path: context.trait_path,
             own_error_type,
             is_anyhow,
-            anchor: LineSpan::new(first_line, last_line).expect("a fn ends after it starts"),
-            header: LineSpan::new(first_line, fn_line).expect("a fn's attributes precede it"),
+            anchor,
+            header,
         });
     }
 
@@ -422,6 +446,45 @@ impl<'ast> Visit<'ast> for ItemWalker<'ast> {
             syn::visit::visit_trait_item_fn(item_walker, trait_item_fn);
         });
     }
+}
+
+/// Finds the lines of a fn with `attrs`, `sig` and `block`: its anchor runs from its first
+/// attribute or doc line to its closing brace, or to the start of its signature without a block,
+/// and its header ends at its `fn` keyword.
+///
+/// # Returns
+///
+/// A tuple containing:
+///
+/// * The fn's anchor.
+/// * The fn's header.
+///
+/// # Panics
+///
+/// Panics if the fn's closing brace or `fn` keyword comes before its first attribute, which `syn`
+/// spans rule out.
+fn fn_lines(
+    attrs: &[syn::Attribute],
+    sig: &syn::Signature,
+    block: Option<&syn::Block>,
+) -> (LineSpan, LineSpan) {
+    let fn_line = span::start_position(sig.fn_token.span).line;
+    let first_line = attrs
+        .iter()
+        .map(|attr| span::start_position(attr.pound_token.span).line)
+        .chain(std::iter::once(fn_line))
+        .min()
+        .unwrap_or(fn_line);
+    let last_line = block
+        .map_or_else(
+            || span::start_position(sig.span()).line,
+            |block| span::end_line(block.brace_token.span.close()),
+        )
+        .max(fn_line);
+    (
+        LineSpan::new(first_line, last_line).expect("a fn ends after it starts"),
+        LineSpan::new(first_line, fn_line).expect("a fn's attributes precede it"),
+    )
 }
 
 /// # Returns
@@ -767,6 +830,22 @@ fn type_param_names(generics: &syn::Generics) -> Vec<String> {
         .type_params()
         .map(|type_param| type_param.ident.to_string())
         .collect()
+}
+
+/// # Returns
+///
+/// The item walker after it walks `syntax_tree`, skipping test code if `skip_tests` is set.
+fn walk(syntax_tree: &syn::File, skip_tests: bool) -> ItemWalker<'_> {
+    let mut item_walker = ItemWalker {
+        skip_tests,
+        module_imports: vec![imports_anyhow_result(&syntax_tree.items)],
+        module_path: Vec::new(),
+        context_stack: Vec::new(),
+        fn_items: Vec::new(),
+        unfailing_fns: Vec::new(),
+    };
+    item_walker.visit_file(syntax_tree);
+    item_walker
 }
 
 #[cfg(test)]
