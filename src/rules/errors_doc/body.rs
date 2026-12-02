@@ -101,6 +101,7 @@ impl BodyFacts {
 /// `Outer::V(Inner::X)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataMention {
+    /// The path, spelled as [`BodyFacts::mentions`] would hold it if it weren't data.
     pub path: SymbolPath,
 
     /// The primary spellings of the constructors whose data holds the path, outermost first, never
@@ -9569,9 +9570,9 @@ mod tests {
     fn paths_in_value_positions_of_constructors_are_data_mentions() {
         let facts = facts_of(&subject(
             "stash(Inner::Y);\nlet _ = Some(Inner::B);\nlet make = || \
-             Outer::State(Inner::G);\nErr(A::V(B::W(C::X), Outer::S { cause: Inner::X }, \
-             pick(Inner::Z), Error::from(Mid::W(Inner::Q)), Status::internal(Inner::E), \
-             xs.iter().map(|_| Inner::F).count()))",
+             Outer::State(Inner::G);\nErr(A::V(B::W(C::X), Outer::S { cause: Inner::X, \
+             ..Inner::BASE }, pick(Inner::Z), Error::from(Mid::W(Inner::Q)), \
+             Status::internal(Inner::E), xs.iter().map(|_| Inner::F).count()))",
         ));
         let path = |text: &str| SymbolPath::parse(text).expect("valid path");
         for mention in [
@@ -9591,7 +9592,15 @@ mod tests {
             );
         }
         for data in [
-            "Inner::G", "B::W", "C::X", "Outer::S", "Inner::X", "Mid::W", "Inner::Q", "Inner::E",
+            "Inner::G",
+            "B::W",
+            "C::X",
+            "Outer::S",
+            "Inner::X",
+            "Inner::BASE",
+            "Mid::W",
+            "Inner::Q",
+            "Inner::E",
         ] {
             assert!(!facts.mentions.contains(&path(data)), "data `{data}`");
         }
@@ -9615,6 +9624,7 @@ mod tests {
                 "C::X [A::V, B::W]",
                 "Outer::S [A::V]",
                 "Inner::X [A::V, Outer::S]",
+                "Inner::BASE [A::V, Outer::S]",
                 "Mid::W [A::V]",
                 "Inner::Q [A::V, Mid::W]",
                 "Status::internal [A::V]",

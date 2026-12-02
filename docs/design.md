@@ -3405,8 +3405,9 @@ Matching:
   the closure's `Err`, and the bullet is reported as data of `Outer::V`, without the inner-first
   suggestion.
 * Data is followed only through value positions, so a head for data bound with `let` first, passed
-  through a call, a method or a macro, or written in a constructor that is no error the fn builds is
-  kept as a mention, and isn't reported.
+  through a call, a method or a macro, or written in a constructor whose spelling is no error the fn
+  builds anywhere is kept as a mention, and isn't reported. The data of a constructor that the fn
+  builds as an error is that error's data wherever it's written.
 * A call of a closure's own parameter inside a closure that is part of the fn
   (`let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`) is a forward of `cb`, since
   `path_callee` names any called path, which no bullet can link.

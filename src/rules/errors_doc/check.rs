@@ -1919,7 +1919,7 @@ enum HeadMention<'obligation> {
     /// Somewhere its value may be an error of the fn.
     MayBeError,
 
-    /// Only as data of errors that the fn builds, of which messages name the error.
+    /// Only as data of errors that the fn builds, with the first of those errors.
     ErrorData(&'obligation Spellings),
 
     /// Nowhere.
@@ -10598,6 +10598,21 @@ mod tests {
     }
 
     #[test]
+    fn data_of_an_error_the_fn_builds_inside_another_constructor_is_reported() {
+        assert_eq!(
+            checked(&loader(
+                &STATE_BULLETS,
+                &[],
+                "empty: bool",
+                "Result<(), Outer>",
+                "    let _w = Wrap::W(Outer::State(Inner::Missing));\n    if empty {\n        \
+                 return Err(Outer::State(Inner::Missing));\n    }\n    Ok(())"
+            )),
+            [INNER_MISSING_DATA]
+        );
+    }
+
+    #[test]
     fn data_is_read_through_the_value_positions_of_an_error() {
         for body in [
             "    Err(Outer::State(Box::new(Inner::Missing)))",
@@ -10827,5 +10842,40 @@ mod tests {
                  outermost constructor, as \"* [`Outer::V`] if ...\"",
             ]
         );
+    }
+
+    #[test]
+    fn data_names_the_outermost_built_error_of_its_first_mention() {
+        let bullets = [
+            "[`Outer::V`] if v.",
+            "[`Outer::W`] if w.",
+            "[`Inner::X`] if x.",
+        ];
+        for (body, error) in [
+            (
+                "    if c {\n        return Err(Outer::V(Inner::X));\n    }\n    \
+                 Err(Outer::W(Inner::X))",
+                "Outer::V",
+            ),
+            (
+                "    if c {\n        return Err(Outer::W(Inner::X));\n    }\n    \
+                 Err(Outer::V(Inner::X))",
+                "Outer::W",
+            ),
+            (
+                "    if c {\n        return Err(Outer::V(Outer::W(Inner::X)));\n    }\n    \
+                 Err(Outer::W(Inner::Y))",
+                "Outer::V",
+            ),
+        ] {
+            assert_eq!(
+                checked(&loader(&bullets, &[], "c: bool", "Result<(), Outer>", body)),
+                [format!(
+                    "9:1: [`Inner::X`] names data of [`{error}`], which is the head of the error \
+                     that `load` builds; remove the bullet"
+                )],
+                "{body}"
+            );
+        }
     }
 }

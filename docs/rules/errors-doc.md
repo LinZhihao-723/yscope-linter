@@ -2885,9 +2885,10 @@ The free text of the error's bullet may name the data instead, as in
 A path is data only where its value is the constructor's argument or field. A helper or method
 call, a macro, a closure, an async block, `?`, `return`, an operator or a block's statements end the
 data, and a path written there, or anywhere else in the body, still keeps the head, as does data of
-a constructor that isn't an error the fn builds, such as the `Outer::State(..)` of
-`stash(Outer::State(Inner::Missing))` or the `Poll::Ready(..)` of
-`Poll::Ready(Err(Inner::Missing))`.
+a constructor that isn't an error the fn builds, such as the `Poll::Ready(..)` of
+`Poll::Ready(Err(Inner::Missing))`. A constructor is matched by its spelling, not by where it's
+written: once the fn builds an `Outer::State` error, the data of every `Outer::State(..)` in the
+body is that error's data, even the one of `stash(Outer::State(Inner::Missing))`.
 
 A head is never stale in these cases:
 
@@ -3600,8 +3601,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * A head that names data of an error the fn builds is kept, and isn't reported, when the data is
   bound with `let` first, as in `let cause = Inner::X; Err(Outer::V(cause))`, passed through a
   call, a method or a macro, as in `Err(Outer::V(pick(Inner::X)))`, or written in a constructor
-  that isn't an error the fn builds, such as one that the body hands to a call. The body writes the
-  path somewhere that could be an error, as [Stale `Returned directly`
+  that the fn builds as no error anywhere, such as the `Wrap::W(..)` of `stash(Wrap::W(Inner::X))`.
+  The body writes the path somewhere that could be an error, as [Stale `Returned directly`
   bullets](#stale-returned-directly-bullets) describes. Remove such a bullet by hand.
 * A call of a closure's own parameter inside a closure that is part of the fn, such as the `cb()` of
   `let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`, forwards `cb`, which no bullet
