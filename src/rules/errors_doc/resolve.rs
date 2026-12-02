@@ -356,6 +356,22 @@ impl<'resolver, 'ast> PathResolver<'resolver, 'ast> {
     }
 }
 
+/// Decides whether two bullets' paths name the same callee: both resolve to `Own` with equal last
+/// segments, or each resolves to a full path, or doesn't resolve, and they are equal as
+/// [`full_paths_equal`] compares them, with an unresolved path as written and without an anchor.
+///
+/// # Returns
+///
+/// Whether `left` and `right` name the same callee.
+pub fn names_same_callee(left: &ResolvedPath<'_>, right: &ResolvedPath<'_>) -> bool {
+    match (&left.target, &right.target) {
+        (Target::Own, Target::Own) => left.path.last() == right.path.last(),
+        _ => full_path_of(&left.target)
+            .zip(full_path_of(&right.target))
+            .is_some_and(|(left_full, right_full)| full_paths_equal(left_full, right_full)),
+    }
+}
+
 /// The impl's self type or the implemented or enclosing trait of a fn, through which a path names a
 /// fn of the fn's own type.
 struct OwnTypePath {
@@ -375,6 +391,18 @@ struct BodyItems {
 impl<'ast> Visit<'ast> for BodyItems {
     fn visit_item(&mut self, item: &'ast syn::Item) {
         self.scope.add_item(item);
+    }
+}
+
+/// # Returns
+///
+/// The full path of `target` with its anchor, an unresolved path as written and without an anchor,
+/// or [`None`] for `Own`.
+const fn full_path_of(target: &Target) -> Option<(&SymbolPath, PathAnchor)> {
+    match target {
+        Target::Full { path, anchor } => Some((path, *anchor)),
+        Target::Unresolved(path) => Some((path, PathAnchor::Unanchored)),
+        Target::Own => None,
     }
 }
 

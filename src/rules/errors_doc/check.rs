@@ -1,6 +1,7 @@
 //! The entry point of the `errors-doc` rule, and the comparison of each fn's `# Errors` section
 //! with the facts of its body.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use crate::diagnostic::Diagnostic;
@@ -33,6 +34,7 @@ use crate::rules::errors_doc::items::FnItem;
 use crate::rules::errors_doc::resolve::PathResolver;
 use crate::rules::errors_doc::resolve::ResolvedCallee;
 use crate::rules::errors_doc::resolve::ResolvedPath;
+use crate::rules::errors_doc::resolve::names_same_callee;
 use crate::rules::errors_doc::symbol::Keyed;
 use crate::rules::errors_doc::symbol::KeyedPath;
 use crate::rules::errors_doc::symbol::Pairing;
@@ -168,7 +170,7 @@ impl FnCheck<'_, '_> {
     /// `Returned directly`, whose bullets are paired by their heads:
     ///
     /// * A `Direct` error needs a bullet whose `as` clause names what it is converted into, as
-    ///   [`Self::mapping_requirement`] describes.
+    ///   [`Self::mapping_requirement`] describes, or none in an `anyhow` fn.
     /// * A `HelperError` needs a bullet for an error of its type, or for any error if the type is
     ///   unknown.
     /// * A bullet that names no such error and doesn't name the fn's own error type is stale,
@@ -186,12 +188,17 @@ impl FnCheck<'_, '_> {
     ///
     /// `Forwarded from calls`, whose bullets are paired by their callees:
     ///
-    /// * A `Forward`, an `Either` or an `EitherUnknown` needs a bullet whose `as` clause names how
-    ///   the callee's error is mapped, as [`Self::call_requirement`] describes. In an `anyhow` fn,
-    ///   an `[anyhow::Error]` head also documents a call with an anyhow context, which may turn a
-    ///   `None` into an error.
+    /// * A callee takes one bullet, whatever its `as` clause: a later bullet whose path names the
+    ///   same callee as an earlier one's, as [`names_same_callee`] decides, is reported and pairs
+    ///   with nothing.
+    /// * The `Forward`s, `Either`s and `EitherUnknown`s of one callee, as [`CallGroups`] groups
+    ///   them, need a bullet whose `as` clause names how the callee's errors are mapped, as
+    ///   [`Self::call_requirement`] describes, if they are all mapped the same way, and none
+    ///   otherwise. A bullet that another callee's obligation shares, such as a method's, may also
+    ///   name how one of its calls is mapped. Each callee is reported missing or mismatched once.
+    ///   In an `anyhow` fn, an `[anyhow::Error]` head also documents a call with an anyhow context,
+    ///   which may turn a `None` into an error.
     /// * A bullet whose callee no obligation names is stale if [`Self::is_stale_forward`] holds.
-    /// * A second bullet with the same callee and `as` clause is reported.
     ///
     /// A call bullet whose callee is a code span that names no parameter of the fn documents its
     /// callee and is reported, and so is one that names a `let` closure of the body. A paired
@@ -210,6 +217,9 @@ impl FnCheck<'_, '_> {
     /// `let fetch = Self::load;`, gets a finding at the binding's name in the call, which asks for
     /// the fn path to be called directly.
     ///
+    /// In an `anyhow` fn, no bullet takes an `as` clause: a well-formed bullet with one documents
+    /// what it names, and is reported if it has no other finding.
+    ///
     /// A section without subsections in a fn whose body has an error source gets a finding, which
     /// names `Forwarded from values` when the body's only error sources are opaque sites at its own
     /// depth. A stale bullet in a fn with such a site is also told that it may move to
@@ -222,6 +232,12 @@ impl FnCheck<'_, '_> {
         let obligations = unique_obligations(&self.facts.obligations);
         let coverage = self.coverage(&obligations);
         let mut state = CheckState::default();
+        state.reported_calls.extend(
+            coverage
+                .duplicate_calls
+                .iter()
+                .map(|duplicate_call| duplicate_call.duplicate),
+        );
         self.report_inner_first_bullets(&obligations, &coverage, &mut state);
         for (obligation_index, obligation) in obligations.iter().enumerate() {
             self.check_obligation(obligation_index, obligation, &coverage, &mut state);
@@ -253,6 +269,7 @@ impl FnCheck<'_, '_> {
                     .param_names
                     .iter()
                     .any(|param_name| param_name == bullet.callee.last())
+                && state.reported_calls.insert(bullet_index)
             {
                 let message = if self.names_closure(&bullet.callee) {
                     self.closure_bullet_message(bullet)
@@ -267,7 +284,6 @@ impl FnCheck<'_, '_> {
                     position: bullet.position,
                     message,
                 });
-                state.reported_calls.insert(bullet_index);
             }
         }
         findings.append(&mut state.findings);
@@ -278,46 +294,57 @@ impl FnCheck<'_, '_> {
                 .map(|placement| self.mapped_placement_finding(placement)),
         );
         for mismatch in std::mem::take(&mut state.mismatches) {
-            findings.extend(self.mismatch_finding(&obligations, &mismatch, &mut state));
+            findings.extend(self.mismatch_finding(&obligations, &coverage, &mismatch, &mut state));
         }
-        findings.extend(self.duplicate_call_findings(&mut state));
-        findings.extend(self.extra_bullet_findings(&obligations, &coverage, &state));
-        findings.extend(self.stale_findings(&obligations, &coverage, &state));
-        if matches!(
-            self.section.shape,
-            SectionShape::NoSubsections { .. } | SectionShape::Empty
-        ) && !self.facts.is_infallible()
-        {
-            let subsections = if obligations.is_empty()
-                && !self.facts.has_literal_error
-                && self.facts.fn_path_binding_calls.is_empty()
-            {
-                format!(
-                    "the errors of the values it forwards under `{}`",
-                    self.heading(SubsectionKind::ForwardedFromValues)
-                )
-            } else {
-                format!(
-                    "its errors under `{}` and `{}`",
-                    self.heading(SubsectionKind::ReturnedDirectly),
-                    self.heading(SubsectionKind::ForwardedFromCalls)
-                )
-            };
-            findings.push(Finding {
-                position: self.section.first_content.unwrap_or(self.section.header),
-                message: format!(
-                    "`{}` can fail, but its `# Errors` section has no subsection; document \
-                     {subsections}",
-                    self.fn_item.name
-                ),
-            });
-        }
+        findings.extend(self.duplicate_call_findings(&coverage));
+        findings.extend(self.extra_bullet_findings(&obligations, &coverage, &mut state));
+        findings.extend(self.stale_findings(&obligations, &coverage, &mut state));
+        findings.extend(self.anyhow_as_findings(&state));
+        findings.extend(self.no_subsection_finding(&obligations));
         findings.extend(format_findings(
             self.fn_item,
             self.section,
             self.facts.has_own_depth_opaque_site(),
         ));
         findings
+    }
+
+    /// # Returns
+    ///
+    /// The finding of a section without subsections in a fn whose body has an error source, or
+    /// [`None`] if there is no such finding. It names `Forwarded from values` when the body's only
+    /// error sources are opaque sites at its own depth, which leave `obligations` empty.
+    fn no_subsection_finding(&self, obligations: &[&Obligation]) -> Option<Finding> {
+        if !matches!(
+            self.section.shape,
+            SectionShape::NoSubsections { .. } | SectionShape::Empty
+        ) || self.facts.is_infallible()
+        {
+            return None;
+        }
+        let subsections = if obligations.is_empty()
+            && !self.facts.has_literal_error
+            && self.facts.fn_path_binding_calls.is_empty()
+        {
+            format!(
+                "the errors of the values it forwards under `{}`",
+                self.heading(SubsectionKind::ForwardedFromValues)
+            )
+        } else {
+            format!(
+                "its errors under `{}` and `{}`",
+                self.heading(SubsectionKind::ReturnedDirectly),
+                self.heading(SubsectionKind::ForwardedFromCalls)
+            )
+        };
+        Some(Finding {
+            position: self.section.first_content.unwrap_or(self.section.header),
+            message: format!(
+                "`{}` can fail, but its `# Errors` section has no subsection; document \
+                 {subsections}",
+                self.fn_item.name
+            ),
+        })
     }
 
     /// # Returns
@@ -467,8 +494,13 @@ impl FnCheck<'_, '_> {
             ObligationKind::Forward { .. }
             | ObligationKind::Either { .. }
             | ObligationKind::EitherUnknown { .. } => {
-                if !self.check_call_bullets(obligation_index, obligation, &call_bullets, state)
-                    && call_bullets.is_empty()
+                if !self.check_call_bullets(
+                    obligation_index,
+                    obligation,
+                    &call_bullets,
+                    coverage,
+                    state,
+                ) && call_bullets.is_empty()
                 {
                     self.check_call_without_bullet(obligation_index, obligation, coverage, state);
                 }
@@ -505,15 +537,19 @@ impl FnCheck<'_, '_> {
         {
             return;
         }
-        if self.record_callee_placement(obligation_index, obligation, coverage, state) {
+        if self.record_callee_placement(obligation_index, coverage, state) {
             return;
         }
-        state.findings.extend(self.missing_call_finding(obligation));
+        let finding = self.missing_call_finding(obligation_index, obligation, coverage, state);
+        state.findings.extend(finding);
     }
 
     /// Checks the callee side of an obligation against `call_bullets`, the call bullets paired with
-    /// it, recording the ones that document it in `state`, and a mismatch if each has an `as`
-    /// clause that doesn't fit.
+    /// it, recording the ones that document it in `state`, and a mismatch of its callee's group if
+    /// none does and the group has none yet. A bullet documents it when it isn't well formed, when
+    /// its `as` clause fits the group's requirement, or, if the bullet is shared as
+    /// [`Self::is_shared_call_bullet`] decides, when its `as` clause fits the obligation's own
+    /// requirement.
     ///
     /// # Returns
     ///
@@ -523,17 +559,32 @@ impl FnCheck<'_, '_> {
         obligation_index: usize,
         obligation: &Obligation,
         call_bullets: &[usize],
+        coverage: &Coverage,
         state: &mut CheckState,
     ) -> bool {
+        let Some((group_index, group)) = coverage.groups.group(obligation_index) else {
+            return false;
+        };
         let Some(requirement) = self.call_requirement(&obligation.kind) else {
             return false;
         };
-        let documenting = self.fitting_call_bullets(call_bullets, &requirement);
+        let documenting: Vec<usize> = call_bullets
+            .iter()
+            .copied()
+            .filter(|bullet_index| {
+                let bullet = &self.section.call_bullets[*bullet_index];
+                let as_targets = bullet.as_targets.as_ref();
+                bullet.status != BulletStatus::Placed
+                    || self.fits(as_targets, &group.requirement)
+                    || (self.is_shared_call_bullet(&coverage.calls, *bullet_index)
+                        && self.fits(as_targets, &requirement))
+            })
+            .collect();
         if !documenting.is_empty() {
             state.documenting_calls.extend(documenting);
             return true;
         }
-        if !call_bullets.is_empty() {
+        if !call_bullets.is_empty() && state.mismatched_groups.insert(group_index) {
             state.mismatches.push(Mismatch {
                 obligation_index,
                 bullets: MismatchedBullets::Call {
@@ -546,23 +597,19 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// The call bullets among `call_bullets` that document a call whose bullet must fit
-    /// `requirement`: the well-formed ones whose `as` clause fits it, and the others, which
-    /// document what they name.
-    fn fitting_call_bullets(
-        &self,
-        call_bullets: &[usize],
-        requirement: &AsRequirement,
-    ) -> Vec<usize> {
-        call_bullets
-            .iter()
-            .copied()
-            .filter(|bullet_index| {
-                let bullet = &self.section.call_bullets[*bullet_index];
-                bullet.status != BulletStatus::Placed
-                    || self.satisfies(bullet.as_targets.as_ref(), requirement)
+    /// Whether the call bullet at `bullet_index` is shared: an obligation paired with it in `calls`
+    /// is also paired with another well-formed call bullet.
+    fn is_shared_call_bullet(&self, calls: &Pairing<usize, usize>, bullet_index: usize) -> bool {
+        sorted_facts(calls, bullet_index)
+            .into_iter()
+            .any(|obligation_index| {
+                sorted_docs(calls, obligation_index)
+                    .into_iter()
+                    .any(|other_index| {
+                        other_index != bullet_index
+                            && self.section.call_bullets[other_index].status == BulletStatus::Placed
+                    })
             })
-            .collect()
     }
 
     /// # Returns
@@ -572,7 +619,7 @@ impl FnCheck<'_, '_> {
     fn documents_direct(&self, bullet_index: usize, mapping: &Mapping) -> bool {
         let bullet = &self.section.direct_bullets[bullet_index];
         bullet.status != BulletStatus::Placed
-            || self.satisfies(
+            || self.fits(
                 bullet.as_targets.as_ref(),
                 &self.mapping_requirement(mapping),
             )
@@ -581,11 +628,12 @@ impl FnCheck<'_, '_> {
     /// Pairs the body's errors with the heads of the direct bullets, with the two-pass rule of
     /// [`crate::rules::errors_doc::symbol::SymbolScope::pair`], and its callees with the call
     /// bullets and with the direct bullets whose head names a function, as [`Self::pair_calls`]
-    /// pairs them.
+    /// pairs them. The call bullets that [`Self::duplicate_call_bullets`] finds pair with nothing,
+    /// and the call obligations are grouped by callee, as [`Self::call_groups`] groups them.
     ///
     /// # Returns
     ///
-    /// The pairings.
+    /// The pairings, the duplicate call bullets and the callee groups.
     fn coverage(&self, obligations: &[&Obligation]) -> Coverage {
         let scope = &self.fn_item.scope;
         let keyed_errors = |is_mapped: bool| -> Vec<KeyedPath<'_, ErrorKey>> {
@@ -656,12 +704,157 @@ impl FnCheck<'_, '_> {
                 item: self.resolved_bullet(&bullet.head, bullet.is_rooted),
             })
             .collect();
+        let mut calls = self.pair_calls(&callee_facts, &call_docs);
+        let duplicate_calls = self.duplicate_call_bullets(&call_docs);
+        for duplicate_call in &duplicate_calls {
+            calls.paired_docs.remove(&duplicate_call.duplicate);
+            calls
+                .pairs
+                .retain(|(_, doc_key)| *doc_key != duplicate_call.duplicate);
+        }
+        let groups = self.call_groups(obligations, &calls);
         Coverage {
             directs: scope.pair(&keyed_errors(false), &direct_docs, self.qualifier_links),
             mapped: scope.pair(&keyed_errors(true), &direct_docs, self.qualifier_links),
-            calls: self.pair_calls(&callee_facts, &call_docs),
+            calls,
             callee_heads: self.pair_calls(&callee_facts, &function_heads),
+            duplicate_calls,
+            groups,
         }
+    }
+
+    /// Finds each well-formed call bullet whose path names the same callee as an earlier
+    /// well-formed bullet's path, as [`names_same_callee`] decides, with both bullets links or both
+    /// code spans, whatever their `as` clauses.
+    ///
+    /// # Returns
+    ///
+    /// Each such bullet, in bullet order, with the first bullet for its callee.
+    fn duplicate_call_bullets(
+        &self,
+        call_docs: &[Keyed<usize, ResolvedPath<'_>>],
+    ) -> Vec<DuplicateCall> {
+        let mut firsts: Vec<&Keyed<usize, ResolvedPath<'_>>> = Vec::new();
+        let mut duplicate_calls = Vec::new();
+        for call_doc in call_docs {
+            let bullet = &self.section.call_bullets[call_doc.key];
+            if bullet.status != BulletStatus::Placed {
+                continue;
+            }
+            let first = firsts.iter().find(|first| {
+                self.section.call_bullets[first.key].is_code_span == bullet.is_code_span
+                    && names_same_callee(&first.item, &call_doc.item)
+            });
+            match first {
+                Some(first) => duplicate_calls.push(DuplicateCall {
+                    duplicate: call_doc.key,
+                    first: first.key,
+                }),
+                None => firsts.push(call_doc),
+            }
+        }
+        duplicate_calls
+    }
+
+    /// Groups the call obligations by callee. Two are in one group, closed transitively, when:
+    ///
+    /// * They pair with a common call bullet in `calls`.
+    /// * Their primary callees are suggested with the same path, as [`CalleePath::suggested`] gives
+    ///   it.
+    /// * One primary callee is a call written as a path, and a bullet with its path would document
+    ///   the other, as [`Self::documents_callee`] decides.
+    ///
+    /// A group's requirement is its members' common one, as [`Self::call_requirement`] decides
+    /// them, with targets compared as sets. A group whose members differ is mixed, and its bullet
+    /// takes no `as` clause.
+    ///
+    /// # Returns
+    ///
+    /// The groups.
+    fn call_groups(
+        &self,
+        obligations: &[&Obligation],
+        calls: &Pairing<usize, usize>,
+    ) -> CallGroups {
+        let mut labels: Vec<usize> = (0..obligations.len()).collect();
+        let mut join = |left: usize, right: usize| {
+            let (kept, replaced) = (labels[left], labels[right]);
+            for label in &mut labels {
+                if *label == replaced {
+                    *label = kept;
+                }
+            }
+        };
+        for bullet_index in &calls.paired_docs {
+            let paired = sorted_facts(calls, *bullet_index);
+            for window in paired.windows(2) {
+                join(window[0], window[1]);
+            }
+        }
+        let callees: Vec<(usize, &CalleePath)> = obligations
+            .iter()
+            .enumerate()
+            .filter_map(|(obligation_index, obligation)| {
+                Some((obligation_index, obligation.kind.callee()?.primary()))
+            })
+            .collect();
+        for (position, (left_index, left)) in callees.iter().enumerate() {
+            for (right_index, right) in &callees[position + 1..] {
+                if left.suggested() == right.suggested()
+                    || self.path_call_documents(left, right)
+                    || self.path_call_documents(right, left)
+                {
+                    join(*left_index, *right_index);
+                }
+            }
+        }
+        let mut call_groups = CallGroups::default();
+        let mut group_of_label: HashMap<usize, usize> = HashMap::new();
+        for (obligation_index, _) in &callees {
+            let group_index = *group_of_label
+                .entry(labels[*obligation_index])
+                .or_insert_with(|| {
+                    call_groups.groups.push(CallGroup::default());
+                    call_groups.groups.len() - 1
+                });
+            call_groups.group_of.insert(*obligation_index, group_index);
+            call_groups.groups[group_index]
+                .members
+                .push(*obligation_index);
+        }
+        for group in &mut call_groups.groups {
+            let mut requirements = group
+                .members
+                .iter()
+                .filter_map(|member| self.call_requirement(&obligations[*member].kind));
+            let Some(first) = requirements.next() else {
+                continue;
+            };
+            if requirements.all(|requirement| requirement.is_same_as(&first)) {
+                group.requirement = first;
+                continue;
+            }
+            group.is_mixed = true;
+            for member in &group.members {
+                let way = describe_way(&obligations[*member].kind);
+                if !group.ways.contains(&way) {
+                    group.ways.push(way);
+                }
+            }
+        }
+        call_groups
+    }
+
+    /// # Returns
+    ///
+    /// Whether `path_call` is a call written as a path, and a bullet with its path would document
+    /// `other`, as [`Self::documents_callee`] decides.
+    fn path_call_documents(&self, path_call: &CalleePath, other: &CalleePath) -> bool {
+        path_call.form == CallForm::Path
+            && self.documents_callee(
+                other,
+                &self.resolved_bullet(&path_call.path, path_call.is_rooted),
+            )
     }
 
     /// Pairs callees with bullets' paths with [`pair_by`]: first as [`PathResolver::matches_call`]
@@ -726,11 +919,13 @@ impl FnCheck<'_, '_> {
         }
     }
 
-    /// Decides what the `as` clause of a call bullet must say for an obligation of `kind`:
+    /// Decides what the `as` clause of a call bullet must say for an obligation of `kind`, on its
+    /// own, before its callee's group decides the bullet's requirement:
     ///
     /// * A `Forward` needs what its mapping needs, as [`Self::mapping_requirement`] describes.
     /// * An `Either` needs the errors it maps into.
     /// * An `EitherUnknown` needs an `as` clause with any targets.
+    /// * In an `anyhow` fn, none needs an `as` clause.
     ///
     /// # Returns
     ///
@@ -738,6 +933,11 @@ impl FnCheck<'_, '_> {
     fn call_requirement(&self, kind: &ObligationKind) -> Option<AsRequirement> {
         match kind {
             ObligationKind::Forward { mapping, .. } => Some(self.mapping_requirement(mapping)),
+            ObligationKind::Either { .. } | ObligationKind::EitherUnknown { .. }
+                if self.fn_item.is_anyhow =>
+            {
+                Some(AsRequirement::Absent)
+            }
             ObligationKind::Either { errors, .. } => Some(AsRequirement::Targets {
                 targets: mapped_targets(errors),
             }),
@@ -748,11 +948,14 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// What the `as` clause must say for an error mapped by `mapping`: nothing if it is unchanged,
-    /// the type of a conversion or its variants, any target if the scan can't name the type,
-    /// `anyhow::Error` for an anyhow context outside an `anyhow` fn, and the errors that an
-    /// explicit mapping maps into.
+    /// What the `as` clause must say for an error mapped by `mapping`: nothing in an `anyhow` fn or
+    /// if the error is unchanged, the type of a conversion or its variants, any target if the scan
+    /// can't name the type, `anyhow::Error` for an anyhow context, and the errors that an explicit
+    /// mapping maps into.
     fn mapping_requirement(&self, mapping: &Mapping) -> AsRequirement {
+        if self.fn_item.is_anyhow {
+            return AsRequirement::Absent;
+        }
         match mapping {
             Mapping::Into { errors } => AsRequirement::Targets {
                 targets: mapped_targets(errors),
@@ -764,11 +967,19 @@ impl FnCheck<'_, '_> {
                 error_type: target.clone(),
             },
             Mapping::Converted { target: None } => AsRequirement::Unchecked,
-            Mapping::Context if self.fn_item.is_anyhow => AsRequirement::Absent,
             Mapping::Context => AsRequirement::Targets {
                 targets: vec![vec![SymbolPath::anyhow_error()]],
             },
         }
+    }
+
+    /// # Returns
+    ///
+    /// Whether a bullet whose `as` clause has `as_targets`, or none if [`None`], documents what it
+    /// names: in an `anyhow` fn always, since [`Self::anyhow_as_findings`] reports its `as` clause,
+    /// and otherwise if it fits `requirement`, as [`Self::satisfies`] decides.
+    fn fits(&self, as_targets: Option<&Vec<SymbolPath>>, requirement: &AsRequirement) -> bool {
+        self.fn_item.is_anyhow || self.satisfies(as_targets, requirement)
     }
 
     /// # Returns
@@ -867,7 +1078,7 @@ impl FnCheck<'_, '_> {
     /// Finds a well-formed direct bullet, in either subsection, that names an error that the
     /// `Either` `obligation` maps its callee's error into, and that names no error the body returns
     /// directly: the bullet documents the mapped call as a head. The bullet is recorded in `state`
-    /// with the call bullet that replaces it.
+    /// with the call bullet that replaces it, as the callee's group requires it.
     ///
     /// # Returns
     ///
@@ -899,11 +1110,11 @@ impl FnCheck<'_, '_> {
         else {
             return false;
         };
-        let Some(requirement) = self.call_requirement(&obligation.kind) else {
+        let Some((_, group)) = coverage.groups.group(obligation_index) else {
             return false;
         };
         state.reported_directs.insert(bullet_index);
-        let replacement = self.mapped_call(callee.primary(), &requirement);
+        let replacement = self.mapped_call(callee.primary(), &group.requirement);
         match state
             .mapped_placements
             .iter_mut()
@@ -1008,16 +1219,19 @@ impl FnCheck<'_, '_> {
     }
 
     /// Reports a mismatch: the first paired bullet that documents no other obligation and has no
-    /// finding yet is reported for its `as` clause. If there is none, the obligation is missing.
+    /// finding yet is reported for its `as` clause, which a call bullet must fit as its callee's
+    /// group requires it. If there is none, the obligation is missing.
     ///
     /// # Returns
     ///
-    /// The finding, or [`None`] if the obligation's kind doesn't fit the mismatched bullets: a
+    /// The finding, or [`None`] if the obligation is missing and its callee's group is already
+    /// reported missing, or if the obligation's kind doesn't fit the mismatched bullets: a
     /// `Returned directly` bullet's mismatch of an obligation other than a `Direct`, or a call
     /// bullet's mismatch of an obligation without a callee.
     fn mismatch_finding(
         &self,
         obligations: &[&Obligation],
+        coverage: &Coverage,
         mismatch: &Mismatch,
         state: &mut CheckState,
     ) -> Option<Finding> {
@@ -1056,19 +1270,32 @@ impl FnCheck<'_, '_> {
                     !state.documenting_calls.contains(bullet_index)
                         && !state.reported_calls.contains(bullet_index)
                 }) else {
-                    return self.missing_call_finding(obligation);
+                    return self.missing_call_finding(
+                        mismatch.obligation_index,
+                        obligation,
+                        coverage,
+                        state,
+                    );
                 };
-                let requirement = self.call_requirement(&obligation.kind)?;
+                let (_, group) = coverage.groups.group(mismatch.obligation_index)?;
                 state.reported_calls.insert(bullet_index);
                 let bullet = &self.section.call_bullets[bullet_index];
+                let callee = bullet.callee.to_string();
+                let description = if group.is_mixed {
+                    format!(
+                        "{}, which takes no `as` clause",
+                        self.describe_mixed(group, &callee)
+                    )
+                } else {
+                    self.describe_call(&obligation.kind, &callee, true)
+                };
                 Some(Finding {
                     position: bullet.position,
                     message: format!(
-                        "{}, but its bullet {}; write \"{}\"{}",
-                        self.describe_call(&obligation.kind, &bullet.callee.to_string(), true),
+                        "{description}, but its bullet {}; write \"{}\"{}",
                         describe_as_clause(bullet.as_targets.as_ref()),
-                        self.call_suggestion(&bullet.callee.to_string(), &requirement),
-                        placeholder_hint(&requirement)
+                        self.call_suggestion(&callee, &group.requirement),
+                        placeholder_hint(&group.requirement)
                     ),
                 })
             }
@@ -1077,33 +1304,87 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// The findings of the well-formed call bullets that repeat an earlier one's callee and `as`
-    /// clause, which are recorded as reported in `state`.
-    fn duplicate_call_findings(&self, state: &mut CheckState) -> Vec<Finding> {
-        let mut seen = HashSet::new();
-        let mut findings = Vec::new();
-        for (bullet_index, bullet) in self.section.call_bullets.iter().enumerate() {
-            if bullet.status != BulletStatus::Placed {
-                continue;
-            }
-            if !seen.insert((&bullet.callee, &bullet.as_targets)) {
-                state.reported_calls.insert(bullet_index);
-                findings.push(Finding {
-                    position: bullet.position,
+    /// The finding of each duplicate call bullet of `coverage`, which asks for its removal and, if
+    /// the first bullet for its callee pairs with an obligation, names the bullet that documents
+    /// the callee, as the callee's group requires it.
+    fn duplicate_call_findings(&self, coverage: &Coverage) -> Vec<Finding> {
+        coverage
+            .duplicate_calls
+            .iter()
+            .map(|duplicate_call| {
+                let duplicate = &self.section.call_bullets[duplicate_call.duplicate];
+                let first = &self.section.call_bullets[duplicate_call.first];
+                let advice = sorted_facts(&coverage.calls, duplicate_call.first)
+                    .first()
+                    .and_then(|obligation_index| coverage.groups.group(*obligation_index))
+                    .map_or_default(|(_, group)| {
+                        format!(
+                            ", and document its errors with \"* {}'s errors{}.\"{}",
+                            first.reference(),
+                            as_clause_text(&group.requirement),
+                            placeholder_hint(&group.requirement)
+                        )
+                    });
+                Finding {
+                    position: duplicate.position,
                     message: format!(
-                        "\"{}'s errors\" repeats an earlier bullet with the same `as` clause; \
-                         remove it",
-                        bullet.reference()
+                        "\"{}\" is another bullet for {}, which takes one bullet; remove \
+                         it{advice}",
+                        duplicate.quoted(),
+                        first.reference()
                     ),
-                });
-            }
+                }
+            })
+            .collect()
+    }
+
+    /// Reports the well-formed bullets with an `as` clause of an `anyhow` fn, whose bullets take
+    /// none, unless `state` records them as reported.
+    ///
+    /// # Returns
+    ///
+    /// A finding for each such bullet, or none outside an `anyhow` fn.
+    fn anyhow_as_findings(&self, state: &CheckState) -> Vec<Finding> {
+        if !self.fn_item.is_anyhow {
+            return Vec::new();
         }
-        findings
+        let fn_name = &self.fn_item.name;
+        let directs = self
+            .section
+            .direct_bullets
+            .iter()
+            .enumerate()
+            .filter(|(bullet_index, bullet)| {
+                bullet.status == BulletStatus::Placed
+                    && bullet.as_targets.is_some()
+                    && !state.reported_directs.contains(bullet_index)
+            })
+            .map(|(_, bullet)| anyhow_as_finding(fn_name, bullet));
+        let calls = self
+            .section
+            .call_bullets
+            .iter()
+            .enumerate()
+            .filter(|(bullet_index, bullet)| {
+                bullet.status == BulletStatus::Placed
+                    && bullet.as_targets.is_some()
+                    && !state.reported_calls.contains(bullet_index)
+            })
+            .map(|(_, bullet)| Finding {
+                position: bullet.position,
+                message: anyhow_as_message(
+                    fn_name,
+                    &bullet.quoted(),
+                    &format!("* {}'s errors.", bullet.reference()),
+                ),
+            });
+        directs.chain(calls).collect()
     }
 
     /// Finds the well-formed bullets that are paired with obligations but document none of them,
     /// since their `as` clause fits none: a direct bullet paired with `Direct` errors, and a call
-    /// bullet paired with callees. Bullets with a finding are skipped.
+    /// bullet paired with callees. Bullets with a finding are skipped, and each reported bullet is
+    /// recorded as reported in `state`.
     ///
     /// # Returns
     ///
@@ -1112,7 +1393,7 @@ impl FnCheck<'_, '_> {
         &self,
         obligations: &[&Obligation],
         coverage: &Coverage,
-        state: &CheckState,
+        state: &mut CheckState,
     ) -> Vec<Finding> {
         let mut findings = Vec::new();
         for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
@@ -1147,6 +1428,7 @@ impl FnCheck<'_, '_> {
             if descriptions.is_empty() {
                 continue;
             }
+            state.reported_directs.insert(bullet_index);
             findings.push(Finding {
                 position: bullet.position,
                 message: format!(
@@ -1177,6 +1459,7 @@ impl FnCheck<'_, '_> {
             if descriptions.is_empty() {
                 continue;
             }
+            state.reported_calls.insert(bullet_index);
             findings.push(Finding {
                 position: bullet.position,
                 message: format!(
@@ -1202,6 +1485,8 @@ impl FnCheck<'_, '_> {
     /// * A call bullet that pairs with no callee and whose callee [`Self::is_stale_forward`] finds
     ///   stale. A bullet that names a `let` closure is told so.
     ///
+    /// Each reported bullet is recorded as reported in `state`.
+    ///
     /// # Returns
     ///
     /// A finding for each such bullet.
@@ -1209,7 +1494,7 @@ impl FnCheck<'_, '_> {
         &self,
         obligations: &[&Obligation],
         coverage: &Coverage,
-        state: &CheckState,
+        state: &mut CheckState,
     ) -> Vec<Finding> {
         let fn_name = &self.fn_item.name;
         let mut findings = Vec::new();
@@ -1221,6 +1506,7 @@ impl FnCheck<'_, '_> {
                 continue;
             }
             if coverage.callee_heads.paired_docs.contains(&bullet_index) {
+                state.reported_directs.insert(bullet_index);
                 findings.push(self.callee_head_finding(bullet));
                 continue;
             }
@@ -1228,12 +1514,14 @@ impl FnCheck<'_, '_> {
                 continue;
             }
             if let Some(mapped_call) = self.mapped_call_of(obligations, coverage, bullet_index) {
+                state.reported_directs.insert(bullet_index);
                 findings.push(self.mapped_head_finding(bullet, &mapped_call));
                 continue;
             }
             match self.head_mention(obligations, &bullet.head) {
                 HeadMention::MayBeError => continue,
                 HeadMention::ErrorData(error) => {
+                    state.reported_directs.insert(bullet_index);
                     findings.push(Finding {
                         position: bullet.position,
                         message: format!(
@@ -1247,6 +1535,7 @@ impl FnCheck<'_, '_> {
                 }
                 HeadMention::Unmentioned => {}
             }
+            state.reported_directs.insert(bullet_index);
             let advice = if self.facts.has_own_depth_opaque_site() {
                 format!(
                     "remove the bullet, document the call that returns it under `{}`, or, if a \
@@ -1296,6 +1585,7 @@ impl FnCheck<'_, '_> {
                     self.spelling_hint(obligations, coverage, bullet)
                 )
             };
+            state.reported_calls.insert(bullet_index);
             findings.push(Finding {
                 position: bullet.position,
                 message,
@@ -1395,14 +1685,13 @@ impl FnCheck<'_, '_> {
             .filter(|(_, doc_key)| *doc_key == bullet_index)
             .map(|(error_key, _)| error_key.obligation_index)
             .min()?;
-        let kind = &obligations[obligation_index].kind;
-        let callee = kind.callee()?.primary();
-        let requirement = self.call_requirement(kind)?;
+        let callee = obligations[obligation_index].kind.callee()?.primary();
+        let (_, group) = coverage.groups.group(obligation_index)?;
         let Some(call_bullet_index) = sorted_docs(&coverage.calls, obligation_index)
             .first()
             .copied()
         else {
-            return Some(self.mapped_call(callee, &requirement));
+            return Some(self.mapped_call(callee, &group.requirement));
         };
         Some(MappedCall {
             callee: callee.display(),
@@ -1426,9 +1715,10 @@ impl FnCheck<'_, '_> {
         }
     }
 
-    /// Finds a well-formed direct bullet, in either subsection, whose head names the callee of
-    /// `obligation`, a call without a call bullet, and pairs with no error: the bullet documents
-    /// the call as a head. A finding at the bullet is recorded in `state`, unless it has one.
+    /// Finds a well-formed direct bullet, in either subsection, whose head names the callee of the
+    /// obligation at `obligation_index`, a call without a call bullet, and pairs with no error: the
+    /// bullet documents the call as a head. A finding at the bullet, which suggests the bullet that
+    /// the callee's group requires, is recorded in `state`, unless it has one.
     ///
     /// # Returns
     ///
@@ -1436,7 +1726,6 @@ impl FnCheck<'_, '_> {
     fn record_callee_placement(
         &self,
         obligation_index: usize,
-        obligation: &Obligation,
         coverage: &Coverage,
         state: &mut CheckState,
     ) -> bool {
@@ -1449,7 +1738,7 @@ impl FnCheck<'_, '_> {
         else {
             return false;
         };
-        let Some(requirement) = self.call_requirement(&obligation.kind) else {
+        let Some((_, group)) = coverage.groups.group(obligation_index) else {
             return false;
         };
         if state.reported_directs.insert(bullet_index) {
@@ -1461,7 +1750,7 @@ impl FnCheck<'_, '_> {
                      replace the bullet with \"{}\" under `{}`",
                     bullet.head,
                     self.fn_item.name,
-                    self.call_suggestion(&bullet.head.to_string(), &requirement),
+                    self.call_suggestion(&bullet.head.to_string(), &group.requirement),
                     SubsectionKind::ForwardedFromCalls.title()
                 ),
             });
@@ -1731,18 +2020,26 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// The finding of a call obligation that no call bullet documents, at the obligation, or
-    /// [`None`] for an obligation without a callee. The finding of a call that is the value of a
-    /// closure, whose return type the scan can't resolve, as
-    /// [`Obligation::is_unresolved_closure_value`] tells, offers to declare the closure's return
-    /// type instead.
-    fn missing_call_finding(&self, obligation: &Obligation) -> Option<Finding> {
-        let (callee, requirement) = obligation
-            .kind
-            .callee()
-            .zip(self.call_requirement(&obligation.kind))?;
-        let callee = callee.primary();
-        let suggestion = self.call_suggestion(&callee.suggested(), &requirement);
+    /// The finding of the call obligation at `obligation_index`, which no call bullet documents, at
+    /// the obligation, with the bullet that its callee's group requires, or [`None`] for an
+    /// obligation without a callee, or if the group is already reported missing, as it is then
+    /// recorded in `state`. The finding of a call that is the value of a closure, whose return type
+    /// the scan can't resolve, as [`Obligation::is_unresolved_closure_value`] tells, offers to
+    /// declare the closure's return type instead.
+    fn missing_call_finding(
+        &self,
+        obligation_index: usize,
+        obligation: &Obligation,
+        coverage: &Coverage,
+        state: &mut CheckState,
+    ) -> Option<Finding> {
+        let callee = obligation.kind.callee()?.primary();
+        let (group_index, group) = coverage.groups.group(obligation_index)?;
+        if !state.missing_groups.insert(group_index) {
+            return None;
+        }
+        let requirement = &group.requirement;
+        let suggestion = self.call_suggestion(&callee.suggested(), requirement);
         let type_hint = if callee.form == CallForm::Method {
             TYPE_PLACEHOLDER_HINT
         } else {
@@ -1756,7 +2053,7 @@ impl FnCheck<'_, '_> {
                      can, or declare the closure's return type, as in `|..| -> T {{ .. }}`, if it \
                      can't",
                     callee.display(),
-                    placeholder_hint(&requirement)
+                    placeholder_hint(requirement)
                 ),
             });
         }
@@ -1771,13 +2068,18 @@ impl FnCheck<'_, '_> {
             ),
             _ => String::new(),
         };
+        let description = if group.is_mixed {
+            self.describe_mixed(group, &callee.display())
+        } else {
+            self.describe_call(&obligation.kind, &callee.display(), false)
+        };
         Some(Finding {
             position: obligation.position,
             message: format!(
-                "{}, but `{}` has no bullet for it; add \"{suggestion}\"{type_hint}{}{option_hint}",
-                self.describe_call(&obligation.kind, &callee.display(), false),
+                "{description}, but `{}` has no bullet for it; add \
+                 \"{suggestion}\"{type_hint}{}{option_hint}",
                 SubsectionKind::ForwardedFromCalls.title(),
-                placeholder_hint(&requirement)
+                placeholder_hint(requirement)
             ),
         })
     }
@@ -1785,9 +2087,9 @@ impl FnCheck<'_, '_> {
     /// # Returns
     ///
     /// The description of the `Direct` error `error`, mapped by `mapping`, whose bullet must fit
-    /// `requirement`, for messages. If `is_mismatch` is set, an error without a conversion says so,
-    /// and so does an error that a `From` conversion of the file respelled, with the error it was
-    /// converted from.
+    /// `requirement`, for messages. If `is_mismatch` is set outside an `anyhow` fn, an error
+    /// without a conversion says so, and so does an error that a `From` conversion of the file
+    /// respelled, with the error it was converted from.
     fn describe_direct(
         &self,
         error: &Spellings,
@@ -1798,15 +2100,17 @@ impl FnCheck<'_, '_> {
         let fn_name = &self.fn_item.name;
         let error_path = error.primary();
         let how = match (requirement, mapping) {
-            (AsRequirement::Absent, _) if is_mismatch => error.converted_from().map_or_else(
-                || " without converting it".to_owned(),
-                |converted_from| {
-                    format!(
-                        ", converted from [`{converted_from}`] by a `From` conversion of this \
-                         file, which needs no `as`"
-                    )
-                },
-            ),
+            (AsRequirement::Absent, _) if is_mismatch && !self.fn_item.is_anyhow => {
+                error.converted_from().map_or_else(
+                    || " without converting it".to_owned(),
+                    |converted_from| {
+                        format!(
+                            ", converted from [`{converted_from}`] by a `From` conversion of this \
+                             file, which needs no `as`"
+                        )
+                    },
+                )
+            }
             (AsRequirement::Absent, _) => String::new(),
             (_, Mapping::Into { errors }) => {
                 format!(
@@ -1856,10 +2160,6 @@ impl FnCheck<'_, '_> {
                     "`{fn_name}` forwards errors from `{callee}` without mapping them explicitly"
                 )
             }
-            Mapping::Context if self.fn_item.is_anyhow && is_mismatch => format!(
-                "`{fn_name}` forwards errors from `{callee}` with an anyhow context, which needs \
-                 no `as` in an `anyhow` fn"
-            ),
             Mapping::Context if !self.fn_item.is_anyhow => format!(
                 "`{fn_name}` wraps errors from `{callee}` in an [`{}`]",
                 SymbolPath::anyhow_error()
@@ -1879,6 +2179,19 @@ impl FnCheck<'_, '_> {
                 join_links(&mapped_primaries(errors), " or ")
             ),
         }
+    }
+
+    /// # Returns
+    ///
+    /// The description of the errors of `callee`, the callee of the mixed `group`, for messages,
+    /// with the ways they leave the fn, such as ``"`f` forwards errors from `load` in more than one
+    /// way (unmapped and mapped into [`Error::Io`])"``.
+    fn describe_mixed(&self, group: &CallGroup, callee: &str) -> String {
+        format!(
+            "`{}` forwards errors from `{callee}` in more than one way ({})",
+            self.fn_item.name,
+            join_words(&group.ways)
+        )
     }
 
     /// # Returns
@@ -1927,9 +2240,10 @@ enum HeadMention<'obligation> {
 }
 
 /// What the `as` clause of a bullet must say.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum AsRequirement {
     /// The bullet has no `as` clause.
+    #[default]
     Absent,
 
     /// The bullet's `as` targets name exactly the `targets`, each by one of its spellings.
@@ -1941,6 +2255,26 @@ enum AsRequirement {
 
     /// The bullet has an `as` clause, whose targets aren't checked.
     Unchecked,
+}
+
+impl AsRequirement {
+    /// # Returns
+    ///
+    /// Whether `self` and `other` are the same requirement, with targets compared as sets.
+    fn is_same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Targets { targets },
+                Self::Targets {
+                    targets: other_targets,
+                },
+            ) => {
+                targets.iter().all(|target| other_targets.contains(target))
+                    && other_targets.iter().all(|target| targets.contains(target))
+            }
+            _ => self == other,
+        }
+    }
 }
 
 /// What the check of one fn has found out about its bullets so far.
@@ -1971,6 +2305,12 @@ struct CheckState {
 
     /// The direct bullets that document mapped calls instead of the call bullets that should.
     mapped_placements: Vec<MappedPlacement>,
+
+    /// The callee groups with a mismatch.
+    mismatched_groups: HashSet<usize>,
+
+    /// The callee groups with a missing finding.
+    missing_groups: HashSet<usize>,
 
     findings: Vec<Finding>,
 }
@@ -2030,6 +2370,57 @@ struct Coverage {
     /// The callees, keyed by their obligation's index, paired with the heads of the direct bullets
     /// that name a function rather than an error.
     callee_heads: Pairing<usize, usize>,
+
+    /// The call bullets for a callee that an earlier bullet is for, which pair with nothing.
+    duplicate_calls: Vec<DuplicateCall>,
+
+    groups: CallGroups,
+}
+
+/// A call bullet for a callee that an earlier call bullet is for.
+struct DuplicateCall {
+    duplicate: usize,
+
+    /// The first bullet for the callee.
+    first: usize,
+}
+
+/// The call obligations grouped by callee, as [`FnCheck::call_groups`] groups them.
+#[derive(Default)]
+struct CallGroups {
+    /// The index of each call obligation's group.
+    group_of: HashMap<usize, usize>,
+
+    groups: Vec<CallGroup>,
+}
+
+impl CallGroups {
+    /// # Returns
+    ///
+    /// The index and the group of the call obligation at `obligation_index`, or [`None`] for an
+    /// obligation without a callee.
+    fn group(&self, obligation_index: usize) -> Option<(usize, &CallGroup)> {
+        let group_index = *self.group_of.get(&obligation_index)?;
+        Some((group_index, &self.groups[group_index]))
+    }
+}
+
+/// The call obligations of one callee.
+#[derive(Default)]
+struct CallGroup {
+    /// The obligations' indices, in increasing order.
+    members: Vec<usize>,
+
+    /// What the `as` clause of the callee's bullet must say.
+    requirement: AsRequirement,
+
+    /// Whether the members' requirements differ, so the callee's errors leave the fn in more than
+    /// one way.
+    is_mixed: bool,
+
+    /// The ways that the callee's errors leave the fn if the group is mixed, each once, for
+    /// messages, as [`describe_way`] words them.
+    ways: Vec<String>,
 }
 
 /// What makes two obligations the same one: an `EitherUnknown` is identified by its callee only,
@@ -2087,8 +2478,9 @@ impl<'check> ObligationKey<'check> {
 /// # Returns
 ///
 /// The section's format findings, and a finding for a section in neither form, for the sentence
-/// next to a subsection, for other prose before the subsection, for each other subsection, and for
-/// each forwarded call written under `Returned directly`.
+/// next to a subsection, for other prose before the subsection, for each other subsection, for each
+/// forwarded call written under `Returned directly`, and, in an `anyhow` fn, for each well-formed
+/// bullet with an `as` clause.
 fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Finding> {
     let level = section.level;
     let contract_forms = format!(
@@ -2153,6 +2545,17 @@ fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Findi
                         ),
                     });
                 }
+            }
+            if fn_item.is_anyhow {
+                findings.extend(
+                    section
+                        .direct_bullets
+                        .iter()
+                        .filter(|bullet| {
+                            bullet.status == BulletStatus::Placed && bullet.as_targets.is_some()
+                        })
+                        .map(|bullet| anyhow_as_finding(&fn_item.name, bullet)),
+                );
             }
         }
     }
@@ -2240,6 +2643,72 @@ fn unique_obligations(obligations: &[Obligation]) -> Vec<&Obligation> {
         .iter()
         .filter(|obligation| seen.insert(ObligationKey::new(&obligation.kind)))
         .collect()
+}
+
+/// # Returns
+///
+/// How a call obligation of `kind` maps its callee's errors on their way out of the fn, for the
+/// messages of a callee whose errors leave in more than one way, such as "unmapped" or
+/// ``"mapped into [`Error::Io`]"``.
+fn describe_way(kind: &ObligationKind) -> String {
+    match kind {
+        ObligationKind::Forward {
+            mapping: Mapping::Unchanged,
+            ..
+        } => "unmapped".to_owned(),
+        ObligationKind::Forward {
+            mapping: Mapping::Context,
+            ..
+        } => format!("wrapped in an [`{}`]", SymbolPath::anyhow_error()),
+        ObligationKind::Forward {
+            mapping: Mapping::Converted {
+                target: Some(target),
+            },
+            ..
+        } => format!("converted into [`{target}`]"),
+        ObligationKind::Forward {
+            mapping: Mapping::Converted { target: None },
+            ..
+        } => "converted into an error type that `errors-doc` can't name".to_owned(),
+        ObligationKind::Forward {
+            mapping: Mapping::Into { errors },
+            ..
+        }
+        | ObligationKind::Either { errors, .. } => format!(
+            "mapped into {}",
+            join_links(&mapped_primaries(errors), " or ")
+        ),
+        ObligationKind::EitherUnknown { mapper, .. } => format!("mapped with {mapper}"),
+        ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => {
+            "returned directly".to_owned()
+        }
+    }
+}
+
+/// # Returns
+///
+/// The finding of `bullet`, a direct bullet with an `as` clause in the `anyhow` fn `fn_name`, at
+/// the bullet, which suggests the bullet without the clause.
+fn anyhow_as_finding(fn_name: &str, bullet: &DirectBullet) -> Finding {
+    Finding {
+        position: bullet.position,
+        message: anyhow_as_message(
+            fn_name,
+            &bullet.quoted(),
+            &direct_suggestion(&bullet.head, &AsRequirement::Absent),
+        ),
+    }
+}
+
+/// # Returns
+///
+/// The message of a bullet with an `as` clause in the `anyhow` fn `fn_name`, which quotes the
+/// bullet as `quoted` and suggests `suggestion`, the bullet without the clause.
+fn anyhow_as_message(fn_name: &str, quoted: &str, suggestion: &str) -> String {
+    format!(
+        "`{fn_name}` is an `anyhow` fn, whose bullets take no `as` clause, but \"{quoted}\" has \
+         one; write \"{suggestion}\""
+    )
 }
 
 /// # Returns
@@ -2856,8 +3325,15 @@ mod tests {
                 );
             }
         }
-        for form in forms {
-            let body = form.replace("ADAPTOR", ".context(\"c\")");
+        for (form, adaptor) in forms.iter().flat_map(|form| {
+            [
+                ".map_err(Error::V)",
+                ".map_err(Into::into)",
+                ".context(\"c\")",
+            ]
+            .map(|adaptor| (form, adaptor))
+        }) {
+            let body = form.replace("ADAPTOR", adaptor);
             let anyhow_fn = |bullet: &str| {
                 checked(
                     &subject(&[], &[bullet], &body)
@@ -2872,9 +3348,9 @@ mod tests {
             assert_eq!(
                 anyhow_fn("[`call`]'s errors, as [`anyhow::Error`]."),
                 [
-                    "7:1: `subject` forwards errors from `call` with an anyhow context, which \
-                     needs no `as` in an `anyhow` fn, but its bullet says \", as \
-                     [`anyhow::Error`]\"; write \"* [`call`]'s errors.\""
+                    "7:1: `subject` is an `anyhow` fn, whose bullets take no `as` clause, but \
+                     \"[`call`]'s errors, as [`anyhow::Error`]\" has one; write \"* [`call`]'s \
+                     errors.\""
                 ],
                 "`{body}`"
             );
@@ -2959,9 +3435,9 @@ mod tests {
         assert_eq!(
             anyhow_fn("[`call`]'s errors, as [`anyhow::Error`]."),
             [
-                "7:1: `subject` forwards errors from `call` with an anyhow context, which needs \
-                 no `as` in an `anyhow` fn, but its bullet says \", as [`anyhow::Error`]\"; write \
-                 \"* [`call`]'s errors.\""
+                "7:1: `subject` is an `anyhow` fn, whose bullets take no `as` clause, but \
+                 \"[`call`]'s errors, as [`anyhow::Error`]\" has one; write \"* [`call`]'s \
+                 errors.\""
             ]
         );
         let unresolved = "    call().map_err(to_status)?;\n    Ok(())";
@@ -3010,33 +3486,43 @@ mod tests {
     }
 
     #[test]
-    fn each_mapping_of_a_callee_needs_its_own_bullet() {
+    fn a_callee_takes_one_bullet_whatever_its_mappings() {
         let body = "    load()?;\n    load().map_err(Error::V)?;\n    Ok(())";
         let plain = "[`load`]'s errors.";
         let mapped = "[`load`]'s errors, as [`Error::V`].";
+        assert_eq!(checked(&subject(&[], &[plain], body)), Vec::<String>::new());
         assert_eq!(
             checked(&subject(&[], &[plain, mapped], body)),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            checked(&subject(&[], &[plain], body)),
             [
-                "10:29: `subject` maps errors from `load` into [`Error::V`], but `Forwarded from \
-                 calls` has no bullet for it; add \"* [`load`]'s errors, as [`Error::V`].\""
+                "8:1: \"[`load`]'s errors, as [`Error::V`]\" is another bullet for [`load`], \
+                 which takes one bullet; remove it, and document its errors with \"* [`load`]'s \
+                 errors.\""
             ]
         );
         assert_eq!(
             checked(&subject(&[], &[mapped], body)),
             [
-                "9:11: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
-                 bullet for it; add \"* [`load`]'s errors.\""
+                "7:1: `subject` forwards errors from `load` in more than one way (unmapped and \
+                 mapped into [`Error::V`]), which takes no `as` clause, but its bullet says \", \
+                 as [`Error::V`]\"; write \"* [`load`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[], body)),
+            [
+                "5:11: `subject` forwards errors from `load` in more than one way (unmapped and \
+                 mapped into [`Error::V`]), but `Forwarded from calls` has no bullet for it; add \
+                 \"* [`load`]'s errors.\""
             ]
         );
         assert_eq!(
             checked(&subject(&[], &[plain, mapped, plain], body)),
             [
-                "9:1: \"[`load`]'s errors\" repeats an earlier bullet with the same `as` clause; \
-                 remove it",
+                "8:1: \"[`load`]'s errors, as [`Error::V`]\" is another bullet for [`load`], \
+                 which takes one bullet; remove it, and document its errors with \"* [`load`]'s \
+                 errors.\"",
+                "9:1: \"[`load`]'s errors\" is another bullet for [`load`], which takes one \
+                 bullet; remove it, and document its errors with \"* [`load`]'s errors.\"",
                 "9:1: list the bullets without `as` before the bullets with `as`; move this \
                  bullet up"
             ]
@@ -3150,6 +3636,22 @@ mod tests {
             ]
             .concat()
         };
+        let load_as = |line: usize, fn_name: &str, target: &str| {
+            anyhow_as(
+                line,
+                fn_name,
+                &format!("[`load`]'s errors, as [`{target}`]"),
+                "* [`load`]'s errors.",
+            )
+        };
+        let error_a_as = |line: usize, fn_name: &str| {
+            anyhow_as(
+                line,
+                fn_name,
+                "[`Error::A`], as [`anyhow::Error`]",
+                "* [`Error::A`] if ...",
+            )
+        };
         assert_eq!(
             checked(&fixture(
                 &[
@@ -3163,21 +3665,12 @@ mod tests {
                 ]
             )),
             [
-                "8:1: `into_anyhow` returns [`Error::A`] directly, converted into \
-                 [`anyhow::Error`], but its bullet has no `as` clause; write \"* [`Error::A`], as \
-                 [`anyhow::Error`], if ...\"",
-                "18:1: `from_anyhow` returns [`Error::A`] directly, converted into \
-                 [`anyhow::Error`], but its bullet has no `as` clause; write \"* [`Error::A`], as \
-                 [`anyhow::Error`], if ...\"",
                 "28:1: `from_db` returns [`db::Error::Corrupted`] directly, converted into \
                  [`Error`], but its bullet has no `as` clause; write \"* \
-                 [`db::Error::Corrupted`], as [`Error`], if ...\"",
-                "38:1: `as_type` converts errors from `load` into [`anyhow::Error`], but its \
-                 bullet says \", as [`Error`]\"; write \"* [`load`]'s errors, as \
-                 [`anyhow::Error`].\"",
-                "48:1: `as_variant` converts errors from `load` into [`anyhow::Error`], but its \
-                 bullet says \", as [`Error::A`]\"; write \"* [`load`]'s errors, as \
-                 [`anyhow::Error`].\"",
+                 [`db::Error::Corrupted`], as [`Error`], if ...\""
+                    .to_owned(),
+                load_as(38, "as_type", "Error"),
+                load_as(48, "as_variant", "Error::A"),
             ]
         );
         assert_eq!(
@@ -3192,9 +3685,17 @@ mod tests {
                     "[`load`]'s errors, as [`anyhow::Error`]."
                 ]
             )),
-            Vec::<String>::new()
+            [
+                error_a_as(8, "into_anyhow"),
+                error_a_as(18, "from_anyhow"),
+                load_as(38, "as_type", "anyhow::Error"),
+                load_as(48, "as_variant", "anyhow::Error"),
+            ]
         );
+    }
 
+    #[test]
+    fn same_name_types_of_other_qualifiers_are_other_types_in_contexts_and_helpers() {
         let context_and_helper = |call: &str, direct: &str| {
             format!(
                 "enum Error {{ A }}\nfn db_error() -> db::Error {{\n    make()\n}}\n/// Does \
@@ -3562,17 +4063,18 @@ mod tests {
 
     #[test]
     fn bullets_whose_as_clause_fits_no_mapping_are_reported_beside_a_fitting_one() {
-        let forwarded = "    load()?;\n    Ok(())";
-        let plain = "[`load`]'s errors.";
+        let forwarded = "    self.store.insert()?;\n    Ok(())";
+        let plain = "[`Store::insert`]'s errors.";
         assert_eq!(
             checked(&subject(
                 &[],
-                &[plain, "[`load`]'s errors, as [`Error::V`]."],
+                &[plain, "[`Cache::insert`]'s errors, as [`Error::V`]."],
                 forwarded
             )),
             [
-                "8:1: \"[`load`]'s errors, as [`Error::V`]\" documents nothing: `subject` \
-                 forwards errors from `load` without mapping them explicitly; remove the bullet"
+                "8:1: \"[`Cache::insert`]'s errors, as [`Error::V`]\" documents nothing: \
+                 `subject` forwards errors from `Cache::insert` without mapping them explicitly; \
+                 remove the bullet"
             ]
         );
         assert_eq!(
@@ -3583,29 +4085,42 @@ mod tests {
             checked(&subject(
                 &[],
                 &[
-                    "[`load`]'s errors, as [`Error::V`].",
-                    "[`load`]'s errors, as [`Error::W`]."
+                    "[`Store::insert`]'s errors, as [`Error::V`].",
+                    "[`Cache::insert`]'s errors, as [`Error::W`]."
                 ],
                 forwarded
             )),
             [
-                "7:1: `subject` forwards errors from `load` without mapping them explicitly, but \
-                 its bullet says \", as [`Error::V`]\"; write \"* [`load`]'s errors.\"",
-                "8:1: \"[`load`]'s errors, as [`Error::W`]\" documents nothing: `subject` \
-                 forwards errors from `load` without mapping them explicitly; remove the bullet",
+                "7:1: `subject` forwards errors from `Store::insert` without mapping them \
+                 explicitly, but its bullet says \", as [`Error::V`]\"; write \"* \
+                 [`Store::insert`]'s errors.\"",
+                "8:1: \"[`Cache::insert`]'s errors, as [`Error::W`]\" documents nothing: \
+                 `subject` forwards errors from `Cache::insert` without mapping them explicitly; \
+                 remove the bullet",
             ]
         );
-        let both = "    load()?;\n    load().map_err(Error::V)?;\n    Ok(())";
+        let both =
+            "    self.store.insert()?;\n    self.cache.insert().map_err(Error::V)?;\n    Ok(())";
         assert_eq!(
             checked(&subject(
                 &[],
-                &[plain, "[`load`]'s errors, as [`Error::W`]."],
+                &[plain, "[`Cache::insert`]'s errors, as [`Error::W`]."],
                 both
             )),
             [
-                "8:1: `subject` maps errors from `load` into [`Error::V`], but its bullet says \
-                 \", as [`Error::W`]\"; write \"* [`load`]'s errors, as [`Error::V`].\""
+                "8:1: \"[`Cache::insert`]'s errors, as [`Error::W`]\" documents nothing: \
+                 `subject` forwards errors from `Cache::insert` without mapping them explicitly, \
+                 and `subject` maps errors from `Cache::insert` into [`Error::V`]; remove the \
+                 bullet"
             ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &[plain, "[`Cache::insert`]'s errors, as [`Error::V`]."],
+                both
+            )),
+            Vec::<String>::new()
         );
         let direct = "    Err(Error::A)";
         assert_eq!(
@@ -3698,8 +4213,8 @@ mod tests {
                 calls_back
             )),
             [
-                "8:1: \"`callback`'s errors\" repeats an earlier bullet with the same `as` \
-                 clause; remove it"
+                "8:1: \"`callback`'s errors\" is another bullet for `callback`, which takes one \
+                 bullet; remove it, and document its errors with \"* `callback`'s errors.\""
             ]
         );
         assert_eq!(
@@ -5983,16 +6498,25 @@ mod tests {
         };
         assert_eq!(
             checked(&anyhow_thread(
-                "[`std::thread::Result`], as [`anyhow::Error`], if the thread panics."
+                "[`std::thread::Result`] if the thread panics."
             )),
             Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&anyhow_thread(
+                "[`std::thread::Result`], as [`anyhow::Error`], if the thread panics."
+            )),
+            [
+                "7:1: `subject` is an `anyhow` fn, whose bullets take no `as` clause, but \
+                 \"[`std::thread::Result`], as [`anyhow::Error`]\" has one; write \"* \
+                 [`std::thread::Result`] if ...\""
+            ]
         );
         assert_eq!(
             checked(&anyhow_thread("[`anyhow::Error`] if the thread panics.")),
             [
                 "7:1: [`anyhow::Error`] is what `subject` maps [`std::thread::Result`] into; \
-                 replace the bullet with \"* [`std::thread::Result`], as [`anyhow::Error`], if \
-                 ...\""
+                 replace the bullet with \"* [`std::thread::Result`] if ...\""
             ]
         );
     }
@@ -10877,5 +11401,16 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// # Returns
+    ///
+    /// The finding of the bullet `quoted` at `line` of the `anyhow` fn `fn_name`, which suggests
+    /// `suggestion`.
+    fn anyhow_as(line: usize, fn_name: &str, quoted: &str, suggestion: &str) -> String {
+        format!(
+            "{line}:1: `{fn_name}` is an `anyhow` fn, whose bullets take no `as` clause, but \
+             \"{quoted}\" has one; write \"{suggestion}\""
+        )
     }
 }
