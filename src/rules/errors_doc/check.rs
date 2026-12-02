@@ -209,8 +209,7 @@ impl FnCheck<'_, '_> {
     ///   [`Self::call_requirement`] describes, if they are all mapped the same way into one target,
     ///   and none otherwise. A bullet that another callee's obligation shares, such as a method's,
     ///   may also name how one of its calls is mapped. Each callee is reported missing or
-    ///   mismatched once. In an `anyhow` fn, an `[anyhow::Error]` head also documents a call with
-    ///   an anyhow context, which may turn a `None` into an error.
+    ///   mismatched once.
     /// * A bullet whose callee no obligation names is stale if [`Self::is_stale_forward`] holds.
     ///
     /// A call bullet whose callee is a code span that names no parameter of the fn documents its
@@ -522,9 +521,8 @@ impl FnCheck<'_, '_> {
     }
 
     /// Checks a `Forward`, an `Either` or an `EitherUnknown` that no call bullet is paired with. It
-    /// is documented by an `anyhow::Error` head if it is a context in an `anyhow` fn, and by a
-    /// misplaced head as [`Self::record_mapped_placement`] and [`Self::record_callee_placement`]
-    /// find it. Otherwise it is missing.
+    /// is documented by a misplaced head as [`Self::record_mapped_placement`] and
+    /// [`Self::record_callee_placement`] find it. Otherwise it is missing.
     fn check_call_without_bullet(
         &self,
         obligation_index: usize,
@@ -532,19 +530,6 @@ impl FnCheck<'_, '_> {
         coverage: &Coverage,
         state: &mut CheckState,
     ) {
-        if let ObligationKind::Forward {
-            mapping: Mapping::Context,
-            ..
-        } = &obligation.kind
-            && self.fn_item.is_anyhow
-        {
-            let anyhow_bullets = self.anyhow_error_bullets();
-            if !anyhow_bullets.is_empty() {
-                state.paired_directs.extend(&anyhow_bullets);
-                state.documenting_directs.extend(&anyhow_bullets);
-                return;
-            }
-        }
         if self.record_mapped_placement(obligation_index, obligation, coverage, state) {
             return;
         }
@@ -1064,20 +1049,6 @@ impl FnCheck<'_, '_> {
         self.file_index
             .names_same_type(&self.fn_item.scope, fact, documented)
             || self.is_loosely_paired(fact, documented)
-    }
-
-    /// # Returns
-    ///
-    /// The indices of the direct bullets whose head is `anyhow::Error`.
-    fn anyhow_error_bullets(&self) -> Vec<usize> {
-        let anyhow_error = SymbolPath::anyhow_error();
-        self.section
-            .direct_bullets
-            .iter()
-            .enumerate()
-            .filter(|(_, bullet)| bullet.head == anyhow_error)
-            .map(|(bullet_index, _)| bullet_index)
-            .collect()
     }
 
     /// Finds a well-formed direct bullet, in either subsection, that names an error that
@@ -2067,17 +2038,6 @@ impl FnCheck<'_, '_> {
                 ),
             });
         }
-        let option_hint = match &obligation.kind {
-            ObligationKind::Forward {
-                mapping: Mapping::Context,
-                ..
-            } if self.fn_item.is_anyhow => format!(
-                ", or \"* [`{}`] if ...\" under `{}` if it is an `Option`",
-                SymbolPath::anyhow_error(),
-                SubsectionKind::ReturnedDirectly.title()
-            ),
-            _ => String::new(),
-        };
         let description = match &group.mode {
             CallGroupMode::Uniform(_) => {
                 self.describe_call(&obligation.kind, &callee.display(), false)
@@ -2087,8 +2047,7 @@ impl FnCheck<'_, '_> {
         Some(Finding {
             position: obligation.position,
             message: format!(
-                "{description}, but `{}` has no bullet for it; add \
-                 \"{suggestion}\"{type_hint}{}{option_hint}",
+                "{description}, but `{}` has no bullet for it; add \"{suggestion}\"{type_hint}{}",
                 SubsectionKind::ForwardedFromCalls.title(),
                 placeholder_hint(requirement)
             ),
@@ -5424,14 +5383,16 @@ mod tests {
                 &["[`anyhow::Error`] if connecting fails."],
                 &[]
             )),
-            Vec::<String>::new()
+            [
+                "10:27: `subject` forwards errors from `connect`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`connect`]'s errors.\""
+            ]
         );
         assert_eq!(
             checked(&context_fn(import, &[], &[])),
             [
                 "6:27: `subject` forwards errors from `connect`, but `Forwarded from calls` has \
-                 no bullet for it; add \"* [`connect`]'s errors.\", or \"* [`anyhow::Error`] if \
-                 ...\" under `Returned directly` if it is an `Option`"
+                 no bullet for it; add \"* [`connect`]'s errors.\""
             ]
         );
         let wrapping = "    connect().context(\"c\")?;\n    Ok(())";
