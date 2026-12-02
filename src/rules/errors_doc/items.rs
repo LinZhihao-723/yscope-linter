@@ -212,11 +212,6 @@ impl<'ast> ItemWalker<'ast> {
     /// * The errors of a fn returning an `impl Future` leave it through the `async` block its body
     ///   ends with. Without such a block, the fn's body isn't scanned.
     /// * The fn's anchor and header are found by [`fn_lines`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the fn's closing brace or `fn` keyword comes before its first attribute, which
-    /// `syn` spans rule out.
     fn add_fn(
         &mut self,
         attrs: &'ast [syn::Attribute],

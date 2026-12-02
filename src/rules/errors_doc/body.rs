@@ -13737,6 +13737,10 @@ mod tests {
                 "4:37 either write Failure::Local",
             ),
             (
+                "(r) => { r.map_err(Failure::Local)?; }",
+                "4:35 either write Failure::Local",
+            ),
+            (
                 "r if c => { r.map_err(Failure::Local)?; }",
                 "4:38 either write Failure::Local",
             ),
