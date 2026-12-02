@@ -390,8 +390,8 @@ reported as missing.
 
 * A bullet starts with a link to the error it documents, its head. One error per bullet: two
   variants with the same condition get two bullets.
-* An `as` clause, `, as ` followed by links joined by ` or `, names what the error is converted or
-  wrapped into. See [Conversions](#conversions).
+* An `as` clause, `, as ` followed by links joined by ` or `, names what the error is explicitly
+  converted into. See [Conversions](#conversions).
 * What follows the head or the `as` clause is free text, which isn't read: ` if ..`, ` when ..`,
   ` for any other error.`, or `:` with condition sub-bullets. The links in it document nothing.
 
@@ -552,8 +552,6 @@ These build a directly returned error:
   nothing is forwarded.
 * A constructor call `Type::ctor(..)`, such as `Status::internal(..)` or
   `syn::Error::new_spanned(..)`. A head `Type`, `Type::Ctor` or `Type::ctor` documents it.
-* A variant wrapped in another, such as `Err(Outer::Inner(InnerError::Variant))`. See
-  [Conversions](#conversions).
 * A conversion of one of these with `.map_err(..)`, such as
   `Err(Error::Variant).map_err(Into::into)?`, which returns the variant as `Err(Error::Variant)?`
   does.
@@ -581,6 +579,38 @@ These build a directly returned error:
   `Err(reserved.add(usage))`. At a `?`, under a conversion such as `Err(total.into())`, and in a
   closure or an async block that isn't the fn's own, such as one passed to a call or run by a task,
   the value stays an [opaque site](#opaque-sites).
+
+The head of an error built in any of these forms is the outermost constructor written: the variant,
+the type of a constructor call or the struct of a struct literal. Its arguments and fields are never
+read as errors, as for the [targets of a mapper](#the-as-clause). So
+`Err(WireError::Overflow(String::new()))` is documented by ``[`WireError::Overflow`]``,
+`Err(Outer::V(Inner::X))` by ``[`Outer::V`]`` and `Err(A::V(B::W(C::X)))` by ``[`A::V`]``, not by
+an inner value with an `as` clause, which is reported. The free text after the head may name the
+inner value, as in ``* [`Outer::V`] if the state is missing, with [`Inner::X`] as its cause.``, and
+isn't checked, and several bullets may share a head.
+
+```rust
+/// Appends a payload part.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`String`], as [`WireError::Overflow`], if the part is too long.
+pub fn append(n: usize) -> Result<u32, WireError> {
+    if n > u32::MAX as usize {
+        return Err(WireError::Overflow(String::new()));
+    }
+    Ok(0)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: `append` returns [`WireError::Overflow`] directly without converting it, but its bullet names [`String`] and says ", as [`WireError::Overflow`]"; name the error by its outermost constructor, as "* [`WireError::Overflow`] if ..."
+```
+
+``* [`WireError::Overflow`] if the part is longer than `u32::MAX` bytes.`` documents it.
 
 A literal or a message built in place, such as `Err(())`, `Err(false)`, `.ok_or(())`,
 `.ok_or_else(|| 0)` or `Err(format!(..))`, builds no error to name, so it needs no bullet.
@@ -767,8 +797,14 @@ An error converted on its way out is documented in the converted form, ``[`X::V`
   `E` already, such as `Err(Error::A.into())`, converts nothing and takes no `as`.
 * A conversion into a type that the rule can't name, because the fn's error type isn't a plain
   path, such as `DbResult<T>`, still needs an `as` clause with a link, whose target isn't checked.
-* A variant wrapped in another one, such as `Err(Outer::V(Inner::X))`, is documented by
-  ``[`Inner::X`], as [`Outer::V`]``, or by the wrapper itself, ``[`Outer::V`]``.
+* Wrapping in a variant converts nothing, so it takes no `as`: `Err(Outer::V(Inner::X))` is
+  documented by ``[`Outer::V`]``, as [What builds an error](#what-builds-an-error) describes. An
+  `as` clause is only for an explicit conversion, `.into()`, `Into::into`, `From::from`,
+  `Box::new` or anyhow, of the outermost constructor, and the rule doesn't follow a conversion into
+  its arguments. So `Err(CacheError::Internal(x).into())` in a fn that returns
+  `StorageServerError` is documented by ``[`CacheError::Internal`], as [`StorageServerError`]``, or
+  with a variant of `StorageServerError` as the target, and with a `#[from]` conversion of the same
+  file by ``[`StorageServerError::Cache`]``, without `as`.
 * An implicit conversion through `?`, such as `Err(DbError::Corrupted)?`, takes no `as`: the rule
   can't check it.
 * When the same file declares the conversion, with a `#[from]` field or an `impl From<S> for T`
@@ -786,7 +822,7 @@ An error converted on its way out is documented in the converted form, ``[`X::V`
 ///
 /// * [`DbError::Corrupted`] if the DB state is corrupted.
 /// * [`Error::Locked`], as [`Error`], if another process holds the DB.
-/// * [`Inner::Missing`] if the state is missing.
+/// * [`Inner::Missing`], as [`Outer::State`], if the state is missing.
 fn load_state(db: &Db) -> Result<State, Error> {
     if db.is_corrupted() {
         return Err(DbError::Corrupted.into());
@@ -805,7 +841,7 @@ fn load_state(db: &Db) -> Result<State, Error> {
 $ yscope-linter example.rs
 example.rs:7:1: DOC002 errors-doc: `load_state` returns [`DbError::Corrupted`] directly, converted into [`Error`], but its bullet has no `as` clause; write "* [`DbError::Corrupted`], as [`Error`], if ..."
 example.rs:8:1: DOC002 errors-doc: `load_state` returns [`Error::Locked`] directly without converting it, but its bullet says ", as [`Error`]"; write "* [`Error::Locked`] if ..."
-example.rs:9:1: DOC002 errors-doc: `load_state` returns [`Inner::Missing`] directly, wrapped in [`Outer::State`], but its bullet has no `as` clause; write "* [`Inner::Missing`], as [`Outer::State`], if ..."
+example.rs:9:1: DOC002 errors-doc: `load_state` returns [`Outer::State`] directly without converting it, but its bullet names [`Inner::Missing`] and says ", as [`Outer::State`]"; name the error by its outermost constructor, as "* [`Outer::State`] if ..."
 ```
 
 These bullets document the three errors:
@@ -819,7 +855,7 @@ These bullets document the three errors:
 ///
 /// * [`DbError::Corrupted`], as [`Error::Db`], if the DB state is corrupted.
 /// * [`Error::Locked`] if another process holds the DB.
-/// * [`Inner::Missing`], as [`Outer::State`], if the state is missing.
+/// * [`Outer::State`] if the state is missing.
 fn load_state(db: &Db) -> Result<State, Error> {
     if db.is_corrupted() {
         return Err(DbError::Corrupted.into());
@@ -1239,8 +1275,8 @@ example.rs:7:1: DOC002 errors-doc: `wire_length` maps errors from `u32::try_from
 
 The same holds for a mapped join failure, such as the ``[`tokio::task::JoinError`], as
 [`Error::Join`]`` of `.map_err(|e| Error::Join(Detail::new(e)))`. An error returned directly in a
-wrapping variant keeps its inner error as its head instead, as in
-``[`Inner::X`], as [`Outer::V`]`` for `Err(Outer::V(Inner::X))`.
+wrapping variant is documented by that variant too, as in ``[`Outer::V`]`` for
+`Err(Outer::V(Inner::X))`.
 
 The fn's error type `E` is the path of the `Result`'s error type without its generic arguments, so a
 conversion in a fn that returns `Result<T, Box<dyn Error>>` takes ``as [`Box`]``.
@@ -3006,7 +3042,6 @@ documented.
 | ------- | ----- | --- |
 | `` `f` returns [`E::V`] directly, but `Returned directly` has no bullet for it; add "* [`E::V`] if ..." `` | The body returns `E::V`, and no head names it. | Add the bullet. |
 | `` `f` returns [`X::V`] directly, converted into [`E`], but `Returned directly` has no bullet for it; add "* [`X::V`], as [`E`], if ..." `` | The body converts `X::V` explicitly, such as with `.into()`. | Add the converted bullet. |
-| `` `f` returns [`X`] directly, wrapped in [`E::V`], but `Returned directly` has no bullet for it; add "* [`X`], as [`E::V`], if ..." `` | The body wraps `X` in `E::V`. | Add the converted bullet, or one for `E::V`. |
 | `` `f` returns [`X`] directly, mapped into [`E::V`], but `Returned directly` has no bullet for it; add "* [`X`], as [`E::V`], if ..." `` | A traced task's join error, or an error that a closure passed to a call builds, is mapped explicitly, such as with `.map_err(E::V)`, or wrapped in an anyhow context outside an `anyhow` fn, as [`anyhow::Error`]. | Add the bullet with its `as` clause. |
 | `` `f` forwards errors from `g`, but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors." `` | The body forwards `g`'s errors, and no bullet names `g` as [How calls and errors are matched to bullets](#how-calls-and-errors-are-matched-to-bullets) resolves it. `g` is `Self::h` for a call of the fn's own type through `self.`. | Add the bullet, spelled as the file names `g` or with `g`'s full path. |
 | `` `f` forwards errors from `g`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::g`]'s errors.", with the method's type or trait in place of `<type>` `` | The same for a method call on a receiver other than `self`, whose type the rule can't name. Every finding that suggests a bullet for such a call says so, before the hint of an `[..]` placeholder. | Add the bullet, qualified by the method's type or trait. |
@@ -3031,6 +3066,7 @@ documented.
 | `` `f` returns [`X`] directly, mapped into [`E::V`], but its bullet has no `as` clause; write "* [`X`], as [`E::V`], if ..." `` | An explicitly mapped join error or closure error without `as`. | Add the `as` clause. |
 | `` `f` returns [`E::A`] directly without converting it, but its bullet says ", as [`E`]"; write "* [`E::A`] if ..." `` | An `as` clause on an error that isn't converted. | Remove the `as` clause. |
 | `` `f` returns [`E::A`] directly, converted from [`X::V`] by a `From` conversion of this file, which needs no `as`, but its bullet says ", as [`E::A`]"; write "* [`E::A`] if ..." `` | An `as` clause on an error that a same-file `From` respells. | Name the converted variant without `as`. |
+| `` `f` returns [`E::V`] directly without converting it, but its bullet names [`X`] and says ", as [`E::V`]"; name the error by its outermost constructor, as "* [`E::V`] if ..." `` | A bullet whose head pairs with no error names an error the fn builds only in its `as` clause, such as ``[`Inner::X`], as [`E::V`]`` for `Err(E::V(Inner::X))`. The error is named by its [outermost constructor](#what-builds-an-error), and the message describes its conversion as the other `as` findings do. One finding is reported per error the `as` clause names. | Name the error by its outermost constructor, with the `as` clause of its conversion, if any. Name the inner value in the free text if it helps. |
 
 A mapper that may build several errors needs all of them as targets, and a bullet whose `as` clause
 fits another mapping of the same call documents that one, and leaves this one missing:
@@ -3328,6 +3364,32 @@ A section may also get new findings from the error sources that the rule now tra
   result, as in `let r = handle.await.expect(..); r`, also under `?`, add the bullets of what the
   future or the task runs, and remove the confirmation of the site.
 
+A section may also get new findings from naming an error the fn builds by its [outermost
+constructor](#what-builds-an-error):
+
+* Re-spell a bullet that names an inner value with the wrapping variant as its `as` target, now
+  reported at the bullet, by the variant: ``[`Inner::X`], as [`Outer::V`]`` becomes
+  ``[`Outer::V`]``, and ``[`String`], as [`WireError::Overflow`]`` becomes
+  ``[`WireError::Overflow`]``. Under a trailing conversion, ``[`Inner::X`], as [`Mid::W`]`` for
+  `Err(Mid::W(Inner::X).into())` becomes ``[`Mid::W`], as [`E`]``, with the fn's error type or a
+  variant of it as the target, or the converted variant without `as` when the same file declares
+  the `From` conversion, as the finding names it.
+* For a bare inner head without an `as` clause, such as ``[`Inner::X`]`` for
+  `Err(Outer::V(Inner::X))`, add the bullet for the outer variant that the "no bullet" finding at
+  the site names, and remove the old bullet by hand: the body mentions its head, so it isn't
+  reported as stale.
+* Sites that differ only in their inner values are now one error, reported once. Bullets that now
+  share a head may stay, one per condition, or merge into one bullet with condition sub-bullets.
+  Name the inner value in the free text if it helps, as in
+  ``* [`Outer::V`] if the state is missing, with [`Inner::X`] as its cause.``
+* For an error that a closure passed to a call builds and the call's adaptor maps, add the bullet
+  that the "no bullet" finding at the closure's `Err` names, such as
+  ``[`Outer::V`], as [`Error::A`]``, and remove the old inner-first bullet by hand, as [Known
+  limits](#known-limits-and-when-to-suppress) describes.
+* A bare `Returned directly` head that names a value inside a mapper's target, such as
+  ``[`Inner::A`]`` beside `load(n).map_err(|_| Outer::V(Inner::A))`, is no longer reported for
+  removal while the body mentions it. Remove it by hand.
+
 ## Known limits and when to suppress
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
@@ -3480,9 +3542,12 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   around the calling fn is in scope without a `use super::*;`, and a `use` of a nested module's fn,
   as in `use inner::wrap;`, isn't followed, so such a name is resolved as one that the file doesn't
   declare. A fn item declared in another fn's body is in scope in its whole module.
-* A constructor wrapped in a variant and returned directly, as in
-  `Err(WireError::Overflow(String::new()))`, is read as an inner error, so the rule asks for
-  ``[`String`], as [`WireError::Overflow`]``. ``[`WireError::Overflow`] if ..`` documents it too.
+* An error that a closure passed to a call builds and the call's adaptor maps, as in
+  `retry(|| Err(Outer::V(Inner::X))).map_err(Error::A)?`, is named by its outermost constructor
+  with the adaptor's `as` clause, ``[`Outer::V`], as [`Error::A`]``. A bullet that names an inner
+  value with that `as` clause, such as ``[`Inner::X`], as [`Error::A`]``, isn't recognized as one
+  for the error, so the error is reported as missing at the closure's `Err`, and the bullet is
+  silent while the body mentions its head. Remove it by hand when adding the suggested bullet.
 * A call of a closure's own parameter inside a closure that is part of the fn, such as the `cb()` of
   `let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`, forwards `cb`, which no bullet
   can link. Call the fn that the passed closure calls directly, or suppress the statement with an

@@ -484,6 +484,37 @@ its name or code.
 > and [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#38](https://github.com/y-scope/yscope-linter/issues/38) names an error that the fn builds by
+> its outermost constructor, and no longer reads its arguments as errors. This supersedes "an error
+> returned directly in a variant keeps its inner error as its head" in the note on variant mapper
+> targets above. A run that passed before may fail:
+>
+> * The head of an error built in `Err(..)`, `Err(..)?`, an `Err` arm, `.ok_or(..)`,
+>   `.ok_or_else(..)`, an error factory or a builder helper is the variant, constructor call or
+>   struct literal written outermost. So `Err(Outer::V(Inner::X))` requires ``[`Outer::V`]``,
+>   `Err(A::V(B::W(C::X)))` requires ``[`A::V`]``, and `Err(WireError::Overflow(String::new()))`
+>   requires ``[`WireError::Overflow`]``, where ``[`String`], as [`WireError::Overflow`]`` was
+>   asked for.
+> * A bullet that names an inner value with the variant as its `as` target, such as
+>   ``[`Inner::X`], as [`Outer::V`]``, is reported at the bullet, with a message that suggests the
+>   outermost constructor. A bare inner head, such as ``[`Inner::X`]``, leaves the variant missing.
+> * An `as` clause on `Returned directly` is only for an explicit conversion, `.into()`,
+>   `Into::into`, `From::from`, `Box::new` or anyhow, of the outermost constructor, which isn't
+>   followed into its arguments. So `Err(B::W(C::X).into())` in a fn that returns `E` requires
+>   ``[`B::W`], as [`E`]``, where ``[`C::X`], as [`B::W`]`` passed.
+> * With a `#[from]` conversion of the same file, as in `Err(CacheError::Internal(x).into())`
+>   converted into `Error::Cache`, the converted variant ``[`Error::Cache`]`` passes. It was asked
+>   for a bogus ``as [`CacheError::Internal`]`` before.
+> * A bare `Returned directly` head that names a value inside a mapper's target, such as
+>   ``[`Inner::A`]`` beside `.map_err(|_| Outer::V(Inner::A))`, is no longer reported for removal.
+>
+> To migrate, re-spell each bullet by its outermost constructor, as the findings suggest, and name
+> the inner value in the free text after the head if it helps. See
+> [What builds an error](docs/rules/errors-doc.md#what-builds-an-error),
+> [Conversions](docs/rules/errors-doc.md#conversions) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >

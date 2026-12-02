@@ -1472,9 +1472,9 @@ and their obligations are dropped there.
 `error` and `callee` are `Spellings`: the paths that may document them, the primary one (used in
 messages) first, plus the error type of the value when the expression names it.
 
-* A wrapped variant, `Err(CacheError::Internal(InternalError::X))`, is spelled `InternalError::X`
-  first and `CacheError::Internal` second, with error type `CacheError`, and its `wrapper` is
-  `CacheError::Internal`.
+* A variant, also one built around other values, such as
+  `Err(CacheError::Internal(InternalError::X))`, is spelled as itself, `CacheError::Internal`, with
+  error type `CacheError`: `classify_constructor` never reads a variant's arguments.
 * A constructor call `T::ctor(..)`, such as `Error::not_found(id)`, is spelled `T`, then `T::Ctor`,
   then `T::ctor`, with error type `T`. So `` [`serde::de::Error::custom`] `` documents
   `D::Error::custom(..)`.
@@ -2510,21 +2510,19 @@ any paired bullet that is misplaced or malformed:
 * `Direct { error, mapping }`: `Absent` for `Unchanged`; `TypeOrVariants { target }` for
   `Converted { target: Some(..) }`, which accepts the type or any of its variants, since a `From`
   impl in another file may build either; `Unchecked` for an unknown target; and `Targets` with the
-  errors of `Into { errors }`. A wrapped error documented by a spelling other than its wrapper needs
-  the wrapper as its target, unless it is mapped `Into` errors, whose targets it needs.
+  errors of `Into { errors }`.
 * `Forward { mapping }`: as for `Direct`, and `Context` needs ``[`anyhow::Error`]``, or nothing in
   an `anyhow` fn. In an `anyhow` fn, a `Context` is also documented by an `anyhow::Error` head,
   since its receiver may be an `Option`.
 * `Either { errors }`: `Targets`, matched both ways: each documented target names one of the errors,
   and each error is named.
 
-The targets of `Into { errors }` and `Either { errors }` are each error's `Spellings::target_paths`
-(`mapped_targets`), once each: the paths from the error's `wrapper` on, or all of them for an
-unwrapped error. So `.map_err(|_| Outer::V(Inner::X))` and `.map_err(|e| Outer::V(T::new(e)))` are
-targeted only by `Outer::V`, a `From` respelling after the wrapper still counts, and two branches
-that build `Outer::V(Inner::A)` and `Outer::V(Inner::B)` name one target. The messages and
-suggestions name each target's first path. A head is still paired with any spelling of a mapped
-error, so a head naming `Inner::X` is reported as standing for the call.
+The targets of `Into { errors }` and `Either { errors }` are each error's `Spellings::paths`
+(`mapped_targets`), once each. So `.map_err(|_| Outer::V(Inner::X))` and
+`.map_err(|e| Outer::V(T::new(e)))` are targeted only by `Outer::V`, a `From` respelling still
+counts, and two branches that build `Outer::V(Inner::A)` and `Outer::V(Inner::B)` name one target.
+The messages and suggestions name each target's first path. A head naming `Inner::X` pairs with
+nothing there, so it is stale unless the body mentions it, which it does.
 * `EitherUnknown`: `Unchecked`, any `as` clause with a link.
 * `HelperError { error_type }`: a head that names `error_type` or one of its variants, or any head
   when `error_type` is unknown. A call bullet never documents it.
@@ -2540,6 +2538,17 @@ names one of the errors and pairs with no error is a mapped-target placement
 finding. When no call bullet exists for a `Forward`, an `Either` or an `EitherUnknown`, a
 well-formed head in either subsection that pairs with its callee in `callee_heads` and with no error
 is a callee placement (`record_callee_placement`), with the call bullet that replaces it.
+
+Before the obligations are checked, `check_inner_first_bullets` finds the inner-first bullets: a
+placed direct bullet with an `as` clause whose head pairs with nothing in `directs`, `mapped` or
+`callee_heads`, and which documents no `HelperError` (`bullets_of_error_type`), gets one finding
+for each `Direct` error that an `as` target names by `paths_match`, such as
+``[`Inner::X`], as [`Outer::V`]`` for `Err(Outer::V(Inner::X))`. The finding is at the bullet and
+suggests the error's primary spelling with the `as` clause of its mapping. The bullet goes into
+`reported_directs`, so no stale, mapped-target or misplaced finding repeats it, and the error's
+obligation goes into `respelled_directs`, so a `Direct` without a paired bullet isn't also reported
+missing. A paired bullet keeps its `as` mismatch instead, and a misplaced or malformed one is
+skipped.
 
 After the mismatches, `extra_bullet_findings` reports each placed bullet that is paired, a direct
 bullet with a `Direct` error or a call bullet with a callee, but documents no obligation and has no
@@ -3362,9 +3371,11 @@ Matching:
   without a `use super::*;`, doesn't follow a `use` of a nested module's fn, and takes a fn item in
   another fn's body as in scope module-wide. `select!` arm bindings aren't in `value_origins`, so
   they don't shadow a same-file fn.
-* A constructor wrapped in a variant and returned directly, `Err(E::V(String::new()))`, keeps the
-  constructor as its primary spelling, so the suggestion names ``[`String`], as [`E::V`]``. Only a
-  mapper's `as` targets start at the wrapper (`Spellings::target_paths`).
+* An inner-first bullet for an error that a closure passed to a call builds and the call's adaptor
+  maps, ``[`Inner::X`], as [`Error::A`]`` for
+  `retry(|| Err(Outer::V(Inner::X))).map_err(Error::A)?`, names the mapping's target in its `as`
+  clause, not the error, so `check_inner_first_bullets` doesn't match it. The error is missing at the closure's `Err`, and the bullet is silent while the
+  body mentions its head.
 * A call of a closure's own parameter inside a closure that is part of the fn
   (`let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`) is a forward of `cb`, since
   `path_callee` names any called path, which no bullet can link.
