@@ -11432,6 +11432,18 @@ mod tests {
         let generic = "fn subject<E, F: Fn() -> E>(f: F, x: Option<u8>) -> Result<(), Error> \
                        {\nx.ok_or_else(f)?;\nOk(())\n}\n";
         assert_eq!(obligations_of(generic), ["returned-from f (param) ?"]);
+        let asynchronous = "fn subject(not_found: impl AsyncFn() -> Inner) -> Result<(), Error> \
+                            {\nErr(not_found().await)?;\nOk(())\n}\n";
+        assert_eq!(
+            obligations_of(asynchronous),
+            ["returned-from not_found (param) Inner"]
+        );
+        let disagreeing = "fn subject<F: Fn() -> Inner>(f: F, x: Option<u8>) -> Result<(), Error> \
+                           where F: Fn() -> Other {\nx.ok_or_else(f)?;\nOk(())\n}\n";
+        assert_eq!(obligations_of(disagreeing), ["returned-from f (param) ?"]);
+        let agreeing = "fn subject<F: Fn() -> Inner>(f: F, x: Option<u8>) -> Result<(), Error> \
+                        where F: Fn() -> Inner {\nx.ok_or_else(f)?;\nOk(())\n}\n";
+        assert_eq!(obligations_of(agreeing), ["returned-from f (param) Inner"]);
     }
 
     #[test]
@@ -11507,6 +11519,36 @@ mod tests {
                 "returned-from errors::x ? into anyhow::Error"
             ]
         );
+        for (body, expected) in [
+            (
+                "run(|| Err(same())).map_err(Error::from)?;\nOk(())",
+                ["forward run as Error", "returned-from same (param) Error"],
+            ),
+            (
+                "run(|| Err(not_found())).map_err(Error::from)?;\nOk(())",
+                [
+                    "forward run as Error",
+                    "returned-from not_found (param) Inner as Error",
+                ],
+            ),
+            (
+                "run(|| Err(errors::x())).map_err(From::from)?;\nOk(())",
+                ["forward run as Error", "returned-from errors::x ? as Error"],
+            ),
+            (
+                "run(|| Err(not_found())).map_err(to_status)?;\nOk(())",
+                [
+                    "either-unknown run",
+                    "returned-from not_found (param) Inner as ?",
+                ],
+            ),
+        ] {
+            assert_eq!(
+                obligations_of(&with_builder_params(body)),
+                expected,
+                "`{body}`"
+            );
+        }
         let facts = facts_of(&with_builder_params(
             "tokio::spawn(async move { Err(not_found()) });\nOk(())",
         ));
@@ -11568,11 +11610,31 @@ mod tests {
         );
         let generic = "fn subject<T: New>(x: Option<u8>) -> Result<(), T> {\nx.ok_or_else(|| \
                        T::new())?;\nOk(())\n}\n";
-        assert!(
-            !obligations_of(generic)
-                .iter()
-                .any(|obligation| obligation.starts_with("returned-from")),
-        );
+        assert_eq!(obligations_of(generic), Vec::<String>::new());
+        assert_eq!(sites_of(generic), ["2:26"]);
+    }
+
+    #[test]
+    fn unread_builder_bindings_end_with_the_scope_that_shadows_them() {
+        for (body, expected) in [
+            (
+                "let e = errors::x();\nif c {\nlet e = Error::A;\nreturn Err(e);\n}\nErr(e)",
+                vec!["direct Error::A", "returned-from errors::x Error"],
+            ),
+            (
+                "let e = errors::x();\nmatch r {\nOk(_) => {}\nErr(e) => return \
+                 Err(Error::Wrap(e)),\n}\nErr(e)",
+                vec!["direct Error::Wrap", "returned-from errors::x Error"],
+            ),
+            (
+                "let e = errors::x();\nlet f = |e| e;\nErr(e)",
+                vec!["returned-from errors::x Error"],
+            ),
+        ] {
+            let source_text = with_builder_params(body);
+            assert_eq!(obligations_of(&source_text), expected, "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
     }
 
     #[test]

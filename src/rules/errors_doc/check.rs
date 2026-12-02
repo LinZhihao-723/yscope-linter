@@ -498,22 +498,16 @@ impl FnCheck<'_, '_> {
             named: candidates.iter().flatten().copied().collect(),
             ..BuilderCheck::default()
         };
-        let documented: Vec<bool> = built_errors
-            .iter()
-            .zip(&candidates)
-            .map(|(built_error, candidates)| {
-                let mut documenting = candidates
-                    .iter()
-                    .copied()
-                    .filter(|bullet_index| {
-                        self.documents_builder(&bullets[*bullet_index], built_error)
-                    })
-                    .peekable();
-                let is_documented = documenting.peek().is_some();
-                builder_check.used.extend(documenting);
-                is_documented
-            })
-            .collect();
+        let mut documented = Vec::with_capacity(built_errors.len());
+        for (built_error, candidates) in built_errors.iter().zip(&candidates) {
+            let documenting: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|bullet_index| self.documents_builder(&bullets[*bullet_index], built_error))
+                .collect();
+            documented.push(!documenting.is_empty());
+            builder_check.used.extend(documenting);
+        }
         for ((built_error, candidates), is_documented) in
             built_errors.iter().zip(&candidates).zip(documented)
         {
@@ -2230,6 +2224,10 @@ impl FnCheck<'_, '_> {
     /// value, or an error that the body hands to a call, a carrier or a macro, or builds in a
     /// closure.
     ///
+    /// # Type Parameters
+    ///
+    /// * `'check` - The lifetime of the check and of the obligations.
+    ///
     /// # Returns
     ///
     /// * [`HeadMention::MayBeError`] if some matching path may be an error of the fn.
@@ -2238,7 +2236,11 @@ impl FnCheck<'_, '_> {
     ///   such constructor of the first matching path. An error that a constructor fn `Type::ctor`
     ///   whose body the scan can't read builds, a `ReturnedFrom`, is headed by `Type`.
     /// * [`HeadMention::Unmentioned`] if no path matches.
-    fn head_mention(&self, obligations: &[&Obligation], documented: &SymbolPath) -> HeadMention {
+    fn head_mention<'check>(
+        &'check self,
+        obligations: &[&'check Obligation],
+        documented: &SymbolPath,
+    ) -> HeadMention<'check> {
         let scope = &self.fn_item.scope;
         if self
             .facts
@@ -2252,11 +2254,12 @@ impl FnCheck<'_, '_> {
             .iter()
             .flat_map(|obligation| obligation.kind.built_errors())
             .collect();
-        let built_error_of = |constructor: &SymbolPath| {
+        let built_error_of = |constructor: &'check SymbolPath| {
             let built_error = built_errors
                 .iter()
+                .copied()
                 .find(|error| error.paths().contains(constructor))
-                .map(|error| error.primary().clone());
+                .map(Spellings::primary);
             built_error.or_else(|| {
                 obligations
                     .iter()
@@ -2267,7 +2270,7 @@ impl FnCheck<'_, '_> {
                         }
                         _ => false,
                     })
-                    .then(|| constructor.clone())
+                    .then_some(constructor)
             })
         };
         let mut first_error = None;
@@ -2694,12 +2697,16 @@ impl FnCheck<'_, '_> {
 
 /// Where the body writes the path that a `Returned directly` head names, as
 /// [`FnCheck::head_mention`] finds it.
-enum HeadMention {
+///
+/// # Type Parameters
+///
+/// * `'check` - The lifetime of the obligations and the facts that hold the head.
+enum HeadMention<'check> {
     /// Somewhere its value may be an error of the fn.
     MayBeError,
 
     /// Only as data of errors that the fn builds, with the head of the first of those errors.
-    ErrorData(SymbolPath),
+    ErrorData(&'check SymbolPath),
 
     /// Nowhere.
     Unmentioned,
@@ -15464,6 +15471,46 @@ mod tests {
             [
                 "10:16: `send` returns [`Error::Closed`] directly, but `Returned directly` has no \
                  bullet for it; add \"* [`Error::Closed`] if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn heads_paired_with_a_call_are_no_old_builder_bullets() {
+        let mapped = format!(
+            "/// Sends.\n///\n{}pub fn send(id: u8, not_found: impl Fn() -> Error) -> Result<u8, \
+             Error> {{\n    if id == 0 {{\n        return Err(not_found());\n    }}\n    \
+             run().map_err(Error::Run)?;\n    Ok(id)\n}}\n",
+            errors_doc(
+                "",
+                &["[`Error::Run`] if `run` fails."],
+                &["[`run`]'s errors, as [`Error::Run`]."]
+            )
+        );
+        assert_eq!(
+            checked(&mapped),
+            [
+                "7:1: [`Error::Run`] is what `send` maps `run`'s errors into, which \"* [`run`]'s \
+                 errors, as [`Error::Run`].\" documents under `Forwarded from calls`; remove the \
+                 bullet",
+                "14:16: `send` returns the error that `not_found` builds, but `Returned directly` \
+                 has no bullet for it; add \"* [`Error`] returned from `not_found` if ...\"",
+            ]
+        );
+        let callee_head = format!(
+            "/// Sends.\n///\n{}pub fn send(id: u8) -> Result<u8, Error> {{\n    if id == 0 \
+             {{\n        Err(errors::closed())?;\n    }}\n    run()?;\n    Ok(id)\n}}\n",
+            errors_doc("", &["[`run`] if `run` fails."], &["[`run`]'s errors."])
+        );
+        assert_eq!(
+            checked(&callee_head),
+            [
+                "7:1: [`run`] names a function rather than an error, and `Forwarded from calls` \
+                 documents the errors that `send` forwards from it; remove the bullet",
+                "14:9: `send` returns the error that `errors::closed` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`<type>`] returned from \
+                 [`errors::closed`] if ...\", with the type that `errors::closed` returns in \
+                 place of `<type>`",
             ]
         );
     }
