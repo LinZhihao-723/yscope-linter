@@ -517,6 +517,37 @@ its name or code.
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#39](https://github.com/y-scope/yscope-linter/issues/39) documents each callee with one bullet,
+> and takes no `as` clause in an `anyhow` fn. This supersedes "each mapping of a call needs its own
+> bullet" in the note on the section format above, and the ``as [`anyhow::Error`]`` that an
+> explicit conversion needed in an `anyhow` fn, and it resolves item 1 of
+> [#33](https://github.com/y-scope/yscope-linter/issues/33). A run that passed before may fail:
+>
+> * A callee takes one bullet under `## Forwarded from calls`. A second bullet for it, spelled the
+>   same or another way that the file's `use` items resolve to the same path, is reported for
+>   removal whatever its `as` clause: ``[`load`]'s errors.`` beside
+>   ``[`load`]'s errors, as [`Error::Db`].``, or ``[`store::load`]'s errors.`` beside
+>   ``[`load`]'s errors.`` under `use store::load;`.
+> * When a callee's errors leave the fn in more than one way, unmapped and mapped, or mapped into
+>   different errors, its bullet takes no `as` clause. So `load().map_err(Error::Io)?` beside
+>   `load().map_err(Error::Db)?` requires ``[`load`]'s errors.``, where
+>   ``[`load`]'s errors, as [`Error::Io`].`` and ``[`load`]'s errors, as [`Error::Db`].`` passed,
+>   and ``[`load`]'s errors, as [`Error::Io`] or [`Error::Db`].`` is reported. Free text after the
+>   bullet may describe the mappings. A callee mapped one way keeps its `as` clause.
+> * In an `anyhow` fn, no bullet takes an `as` clause, under `## Returned directly` or
+>   `## Forwarded from calls`, whatever the conversion: `?`, `.into()`, `Into::into`, `From::from`,
+>   `anyhow::Error::from`, `.context(..)`, or a mapping into another type first, such as
+>   `.map_err(Error::Io)?`. So ``[`encode`]'s errors, as [`anyhow::Error`].`` becomes
+>   ``[`encode`]'s errors.``, and ``[`Error::Bad`], as [`anyhow::Error`], if ..`` becomes
+>   ``[`Error::Bad`] if ..``. An `as` clause there is reported, with the bullet without it, also in
+>   the contract of a trait method declaration that returns `anyhow::Result`.
+>
+> To migrate, merge each callee's bullets into one and drop every `as` clause in an `anyhow` fn, as
+> the findings suggest. See [The `as` clause](docs/rules/errors-doc.md#the-as-clause),
+> [`anyhow` fns](docs/rules/errors-doc.md#anyhow-fns) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >

@@ -2519,16 +2519,52 @@ heads (for misplacement), callees against call bullets, and callees against the 
 last segment isn't UpperCamelCase (`callee_heads`, for misplacement). An `as` target `Self` matches
 a name of `Self`, so ``as [`Self`]`` and ``as [`Error`]`` are the same in `impl Error`.
 
+A callee takes one bullet. Right after the pairing, `duplicate_call_bullets` finds each placed call
+bullet whose resolved path names the same callee as an earlier placed one's, both links or both code
+spans, whatever their `as` clauses. `names_same_callee` in `resolve.rs` decides it: two `Own`
+targets with equal last segments, or two full or unresolved paths equal by `full_paths_equal`, with
+an unresolved path as written and `PathAnchor::Unanchored`. So ``[`store::load`]`` repeats
+``[`load`]`` under `use store::load;`. Each duplicate's pairs are removed from `calls`, so it pairs
+with nothing and the obligations see only the first bullet, and it goes into `reported_calls`. Its
+finding names the first bullet and, if that bullet pairs with an obligation, the bullet that the
+callee's group requires.
+
+Then `call_groups` groups the call obligations by callee (`CallGroups`), closed transitively: two
+are in one group when they pair with a common call bullet, when their primaries have the same
+`CalleePath::suggested`, or when one primary is a `Path` call and `documents_callee` holds for a
+bullet with its path and the other. A group's requirement is its members' common `call_requirement`,
+with `Targets` compared as sets (`AsRequirement::is_same_as`). Members that differ make the group
+mixed, which requires `Absent` and records each member's way for messages (`describe_way`):
+unmapped, mapped into, converted into, wrapped in an `anyhow::Error`, mapped with an unresolved
+mapper.
+
 Each obligation is documented by a paired bullet whose `as` clause fits its `AsRequirement`, or by
-any paired bullet that is misplaced or malformed:
+any paired bullet that is misplaced or malformed. A call obligation is documented by a paired bullet
+that fits its group's requirement, or, if the bullet is shared (`is_shared_call_bullet`: an
+obligation paired with it pairs with another placed call bullet, as two differently qualified
+bullets for same-named methods do), by one that fits the obligation's own requirement. When a
+group's paired bullets exist but none documents a member, one mismatch is recorded per group
+(`mismatched_groups`), and a group is reported missing once (`missing_groups`), at the first member
+that reaches it. The mismatch and missing findings of a mixed group list its ways and suggest the
+bullet without `as`. Mapped and callee placements, and `mapped_call_of`, suggest the group's
+bullet too.
+
+In an `anyhow` fn, `mapping_requirement` and `call_requirement` are `Absent` for every obligation,
+and `fits`, which the direct and call checks use in place of `satisfies`, is true for any `as`
+clause, so a bullet with one still documents what it names. After the stale findings,
+`anyhow_as_findings` reports each placed bullet with an `as` clause that no other finding reported,
+with the bullet without the clause. `extra_bullet_findings` and `stale_findings` record what they
+report in `reported_directs` and `reported_calls`, so each bullet gets one finding. A trait method
+declaration of an `anyhow` fn gets the same finding for each placed `Returned directly` bullet with
+an `as` clause (`contract_findings`), with the message that `anyhow_as_message` builds for both.
 
 * `Direct { error, mapping }`: `Absent` for `Unchanged`; `TypeOrVariants { target }` for
   `Converted { target: Some(..) }`, which accepts the type or any of its variants, since a `From`
   impl in another file may build either; `Unchecked` for an unknown target; and `Targets` with the
   errors of `Into { errors }`.
-* `Forward { mapping }`: as for `Direct`, and `Context` needs ``[`anyhow::Error`]``, or nothing in
-  an `anyhow` fn. In an `anyhow` fn, a `Context` is also documented by an `anyhow::Error` head,
-  since its receiver may be an `Option`.
+* `Forward { mapping }`: as for `Direct`, and `Context` needs ``[`anyhow::Error`]``. In an `anyhow`
+  fn, a `Context` is also documented by an `anyhow::Error` head, since its receiver may be an
+  `Option`.
 * `Either { errors }`: `Targets`, matched both ways: each documented target names one of the errors,
   and each error is named.
 
@@ -2568,7 +2604,8 @@ skipped.
 After the mismatches, `extra_bullet_findings` reports each placed bullet that is paired, a direct
 bullet with a `Direct` error or a call bullet with a callee, but documents no obligation and has no
 finding: its `as` clause fits none of the ways the body maps what it names, which the message lists.
-This is the other direction of the one-bullet-per-mapping rule.
+For call bullets this happens only beside another bullet of a shared callee, since a duplicate
+pairs with nothing.
 
 Reverse checks find stale documentation, for placed bullets only:
 
@@ -2613,7 +2650,6 @@ Reverse checks find stale documentation, for placed bullets only:
   and never stale.
 * Beside an opaque site at depth 0, both stale messages add that the bullet may move under
   `Forwarded from values`.
-* A second placed call bullet with the same callee and `as` targets is reported.
 * A call bullet that names a closure the body binds with `let` (`BodyFacts::closure_names`) is told
   that a closure is never a callee, whether it is linked or, without a parameter of the name, a
   code span.
@@ -2633,8 +2669,9 @@ the body has no obligation and no literal error, so its only error sources are o
 Positions: missing findings are at the obligation's position. Stale, misplacement, `as` and format
 findings are at the bullet's first doc line and column. Section findings are at the header or the
 section's first line. The messages are built in `check.rs` (`missing_direct_finding`,
-`missing_call_finding`, `mismatch_finding`, `mapped_placement_finding`, `extra_bullet_findings`,
-`record_callee_placement`, `misplaced_direct_finding`, `stale_findings`,
+`missing_call_finding`, `mismatch_finding`, `describe_mixed`, `duplicate_call_findings`,
+`mapped_placement_finding`, `extra_bullet_findings`, `record_callee_placement`,
+`misplaced_direct_finding`, `stale_findings`, `anyhow_as_findings`, `anyhow_as_message`,
 `contract_findings` and `format_message`), and name callees as the body writes them (`Self::load`,
 `Type::func` or a bare method name).
 
@@ -3553,6 +3590,18 @@ Cargo mode:
 * Checking `as` targets against implicit `?` conversions. It needs the callee's error type and the
   `From` impls of other files, and a plain `call()?` may convert nothing, so an `as` the rule
   can't check would read as checked.
+* One bullet per mapping of a callee, or an `as` clause that lists every mapping's targets joined
+  with `or` when a callee's errors leave in more than one way. The first documents one callee
+  several times; the second reads as one mapper that builds several variants, and can't say which
+  forwards are unmapped. The maintainer chose no `as` clause, with free text for the mappings.
+* Deciding second bullets by a shared pairing, two bullets that pair with a common obligation. A
+  one-segment unresolved call pairs with any bullet of its name, so ``[`a::load`]`` and
+  ``[`b::load`]`` would be duplicates beside `a::load()` and a glob-imported `load()`. Duplicates
+  are decided by resolved paths only, and bullets that share an obligation fall under the shared
+  rule instead.
+* Requiring `as` in an `anyhow` fn for the conversions that a non-`anyhow` fn requires it for. Every
+  error of an `anyhow` fn reaches its caller as an `anyhow::Error`, so the clause could only say
+  ``[`anyhow::Error`]``, or name a type the caller sees only through it.
 * Treating a tail call as not forwarding. A tail call returns the callee's `Result`, so its errors
   leave the fn as they do with `?`. The false positives of tail calls such as
   `OnceCell::get_or_try_init(Self::init)` were the callee's own: `get_or_try_init` forwards the
