@@ -1491,4 +1491,24 @@ mod tests {
         assert!(scope(&["tests"]));
         assert!(!scope(&["inner"]));
     }
+
+    #[test]
+    fn closure_outcome_leaves_are_the_body_then_its_own_returns() {
+        let leaves = |closure_text: &str| -> Vec<String> {
+            let closure: syn::ExprClosure = syn::parse_str(closure_text).expect("valid closure");
+            closure_outcome_leaves(&closure)
+                .iter()
+                .map(|leaf| quote::ToTokens::to_token_stream(leaf.expr).to_string())
+                .collect()
+        };
+        assert_eq!(leaves("|e| Error::A(e)"), ["Error :: A (e)"]);
+        assert_eq!(
+            leaves("|e| { if c(&e) { return Error::A; } match e { X => Error::B, _ => e } }"),
+            ["Error :: B", "e", "Error :: A"]
+        );
+        assert_eq!(
+            leaves("|e| { let f = || { return Error::A; }; f() }"),
+            ["f ()"]
+        );
+    }
 }

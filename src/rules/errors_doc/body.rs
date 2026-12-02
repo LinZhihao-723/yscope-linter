@@ -16838,4 +16838,231 @@ mod tests {
         nested.sort();
         assert_eq!(nested, ["load Method", "store::fetch Path rooted"]);
     }
+
+    #[test]
+    fn closure_mappers_with_more_than_one_target_map_in_several_ways() {
+        for (body, expected) in [
+            (
+                "load().map_err(|e| {\nif c(&e) {\nreturn Error::A;\n}\nError::B\n})?;\nOk(())",
+                "forward load several Error::B,Error::A",
+            ),
+            (
+                "load().map_err(|e| match e.kind() {\nKind::A => Error::A,\n_ => Error::B,\n})",
+                "forward load several Error::A,Error::B",
+            ),
+            (
+                "load().map_err(|e| if c(&e) { Error::A } else { e.into() })",
+                "forward load several Error::A+?",
+            ),
+            (
+                "load().map_err(|e| if c(&e) { Error::A } else { e })",
+                "forward load several Error::A+?",
+            ),
+            (
+                "load().map_err(|e| if c(&e) { Error::A } else { other::convert(e) })",
+                "forward load several Error::A+?",
+            ),
+            (
+                "load().map_err(|e| if c(&e) { Error::A } else { \"failed\".to_owned() })",
+                "forward load several Error::A+?",
+            ),
+            (
+                "load().map_err(|e| {\nif c(&e) {\nreturn e.into();\n}\nError::A\n})",
+                "forward load several Error::A+?",
+            ),
+            (
+                "load().map_err(|e| {\nif c(&e) {\nreturn Error::A;\n}\ne.into()\n})",
+                "forward load several Error::A+?",
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), [expected], "`{body}`");
+        }
+    }
+
+    #[test]
+    fn closure_mappers_with_one_target_keep_their_mapping() {
+        for (body, expected) in [
+            (
+                "load().map_err(|e| {\nif c(&e) {\nreturn Error::A(1);\n}\nError::A(2)\n})",
+                "either load Error::A",
+            ),
+            (
+                "load().map_err(|e| match e.kind() {\nKind::A => Error::A,\n_ => \
+                 unreachable!(),\n})",
+                "either load Error::A",
+            ),
+            (
+                "load().map_err(|e| {\nif c(&e) {\npanic!(\"bad\")\n}\nError::A\n})",
+                "either load Error::A",
+            ),
+            ("load().map_err(|e| e.into())", "forward load as Error"),
+            ("load().map_err(|e| e)", "forward load"),
+            (
+                "load().map_err(|e| match e.kind() {\nKind::A => e.into(),\n_ => \
+                 unreachable!(),\n})",
+                "forward load as Error",
+            ),
+            (
+                "load().map_err(|e| match e {\nInner::Io(e) => e.into(),\n_ => unreachable!(),\n})",
+                "either-unknown load",
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), [expected], "`{body}`");
+        }
+    }
+
+    #[test]
+    fn mapper_fns_and_let_closures_with_more_than_one_target_map_in_several_ways() {
+        let classify = "fn classify(e: Inner) -> Error {\n    if c(&e) {\n        return \
+                        Error::A;\n    }\n    Error::B\n}\n";
+        for body in [
+            "load().map_err(classify)",
+            "match load() {\nOk(()) => Ok(()),\nErr(e) => Err(classify(e)),\n}",
+            "let Err(e) = load() else {\nreturn Ok(());\n};\nErr(classify(e))",
+        ] {
+            assert_eq!(
+                obligations_of(&format!("{classify}{}", subject(body))),
+                ["forward load several Error::B,Error::A"],
+                "`{body}`"
+            );
+        }
+        let let_closure = subject(
+            "let to_error = |e: Inner| {\nif c(&e) {\nreturn \
+             Error::A;\n}\nError::B\n};\nload().map_err(to_error)",
+        );
+        assert_eq!(
+            obligations_of(&let_closure),
+            ["forward load several Error::B,Error::A"]
+        );
+        let methods = concat!(
+            "impl S {\n",
+            "    fn classify(&self, e: Inner) -> Error {\n",
+            "        if c(&e) { Error::A } else { Error::B }\n",
+            "    }\n",
+            "    fn subject(&self) -> Result<(), Error> {\n",
+            "        load().map_err(Self::classify)?;\n",
+            "        match store() {\n",
+            "            Ok(()) => Ok(()),\n",
+            "            Err(e) => Err(self.classify(e)),\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            obligations_of(methods),
+            [
+                "forward load several Error::A,Error::B",
+                "forward store several Error::A,Error::B"
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_mapped_by_a_multi_target_mapper_leave_in_several_ways() {
+        let to_error =
+            "fn to_error(e: Inner) -> Error {\n    if e.is_a() { Error::A } else { Error::B }\n}\n";
+        let unwrapped = subject(
+            "retry(|| {\nif id == 0 {\nreturn \
+             Err(Inner::Empty);\n}\nload(id)\n})\n.map_err(to_error)",
+        );
+        assert_eq!(
+            obligations_of(&format!("{to_error}{unwrapped}")),
+            [
+                "forward retry several Error::A,Error::B",
+                "direct Inner::Empty several Error::A,Error::B",
+                "forward load several Error::A,Error::B"
+            ]
+        );
+        let joined = subject(
+            "let handle = tokio::spawn(async { work() });\nhandle.await.map_err(|e| if \
+             e.is_panic() { Error::Panicked } else { Error::Cancelled })?;\nOk(())",
+        );
+        assert_eq!(
+            obligations_of(&joined),
+            ["direct tokio::task::JoinError several Error::Panicked,Error::Cancelled"]
+        );
+        let bound = subject(
+            "let result = load().map_err(|e| if e.a() { Error::A } else { e });\nresult?;\nOk(())",
+        );
+        assert_eq!(obligations_of(&bound), ["forward load several Error::A+?"]);
+        let catch_all = subject(
+            "match load() {\nErr(e) if e.is_retryable() => Ok(()),\nresult => result.map_err(|e| \
+             if e.a() { Error::A } else { Error::B }),\n}",
+        );
+        assert_eq!(
+            obligations_of(&catch_all),
+            ["forward load several Error::A,Error::B"]
+        );
+        let value = subject("x.map_err(|e| if e.a() { Error::A } else { Error::B })?;\nOk(())");
+        assert_eq!(
+            obligations_of(&value),
+            ["direct Error::A", "direct Error::B"]
+        );
+        assert_eq!(sites_of(&value), Vec::<String>::new());
+        let value_passed_on = subject("x.map_err(|e| if e.a() { Error::A } else { e })?;\nOk(())");
+        assert_eq!(obligations_of(&value_passed_on), ["direct Error::A"]);
+        assert_ne!(sites_of(&value_passed_on), Vec::<String>::new());
+    }
+
+    #[test]
+    fn helpers_factories_and_builders_keep_their_rules_beside_multi_target_mappers() {
+        let pass_through =
+            "fn classify(error: DbError) -> DbError {\n    if large(&error) {\n        return \
+             DbError::PayloadRejected;\n    }\n    error\n}\n";
+        assert_eq!(
+            obligations_of(&format!(
+                "{pass_through}{}",
+                subject("insert(row).map_err(classify)")
+            )),
+            ["forward insert", "direct DbError::PayloadRejected"]
+        );
+        let factory =
+            subject("let fail = || {\nif x {\nreturn Error::A;\n}\nError::B\n};\nErr(fail())");
+        assert_eq!(obligations_of(&factory), ["direct Error::B"]);
+        for body in [
+            "lookup(k).ok_or_else(|| if c { Error::A } else { Error::B })?;\nOk(())",
+            "lookup(k).ok_or_else(|| {\nif c {\nreturn Error::C;\n}\nif d { Error::A } else { \
+             Error::B }\n})?;\nOk(())",
+        ] {
+            assert_eq!(
+                obligations_of(&subject(body)),
+                ["direct Error::A", "direct Error::B"],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_value_arm_bindings_under_a_context_forward_the_matched_call() {
+        let source_text = subject(
+            "match load() {\nErr(e) if e.is_retryable() => Ok(()),\nresult => \
+             result.context(\"c\"),\n}",
+        );
+        assert_eq!(obligations_of(&source_text), ["forward load in context"]);
+    }
+
+    #[test]
+    fn mapper_fns_leave_out_diverging_values_and_outer_several_ways_replace_inner_mappings() {
+        let classify = "fn classify(e: Inner) -> Error {\n    match e.kind() {\n        Kind::A \
+                        => Error::A,\n        _ => unreachable!(),\n    }\n}\n";
+        assert_eq!(
+            obligations_of(&format!(
+                "{classify}{}",
+                subject("load().map_err(classify)")
+            )),
+            ["either load Error::A"]
+        );
+        let nested = subject(
+            "outer(|| inner(|| load()).map_err(Error::Io)).map_err(|e| if e.a() { Error::A } else \
+             { Error::B })?;\nOk(())",
+        );
+        assert_eq!(
+            obligations_of(&nested),
+            [
+                "forward outer several Error::A,Error::B",
+                "forward inner several Error::A,Error::B",
+                "forward load several Error::A,Error::B"
+            ]
+        );
+    }
 }
