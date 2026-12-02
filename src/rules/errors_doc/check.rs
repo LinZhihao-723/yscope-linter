@@ -12131,6 +12131,20 @@ mod tests {
         );
         assert_eq!(
             checked(&anyhow_subject(
+                &[
+                    "[`Outer::V`] if x.",
+                    "[`Inner::X`], as [`anyhow::Error`], if x."
+                ],
+                &[],
+                "    Err(Outer::V(Inner::X).into())"
+            )),
+            [
+                "8:1: [`Inner::X`] names data of [`Outer::V`], which is the head of the error \
+                 that `subject` builds; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&anyhow_subject(
                 &["[`Error::A`], as [`anyhow::Error`], if a."],
                 &[],
                 "    Ok(())"
