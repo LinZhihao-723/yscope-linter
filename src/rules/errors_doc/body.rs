@@ -65,6 +65,10 @@ pub struct BodyFacts {
     /// and the callable parameters that the body hands to a spawn fn by name.
     pub nested_callees: HashSet<CalleePath>,
 
+    /// The builders of the errors that leave a closure or an async block of the body, which would
+    /// be `ReturnedFrom` obligations if they left the fn.
+    pub nested_builders: HashSet<CalleePath>,
+
     /// The names that the body binds closures to with `let`, which are never callees.
     pub closure_names: HashSet<String>,
 
@@ -212,6 +216,16 @@ pub enum ObligationKind {
         helper: Spellings,
         error_type: Option<SymbolPath>,
     },
+
+    /// The body returns an error that `builder` builds, a callable whose body the scan can't read,
+    /// as [`BodyScanner::unread_builder`] finds it, mapped as `mapping` tells. Only a bullet that
+    /// names the builder documents it, with a head of `error_type`, or any head if the type is
+    /// unknown.
+    ReturnedFrom {
+        builder: CalleePath,
+        error_type: Option<SymbolPath>,
+        mapping: Mapping,
+    },
 }
 
 impl ObligationKind {
@@ -222,7 +236,10 @@ impl ObligationKind {
         match self {
             Self::Direct { error, .. } => std::slice::from_ref(error),
             Self::Either { errors, .. } => errors,
-            Self::Forward { .. } | Self::EitherUnknown { .. } | Self::HelperError { .. } => &[],
+            Self::Forward { .. }
+            | Self::EitherUnknown { .. }
+            | Self::HelperError { .. }
+            | Self::ReturnedFrom { .. } => &[],
         }
     }
 
@@ -248,14 +265,14 @@ impl ObligationKind {
 
     /// # Returns
     ///
-    /// The callee of any kind but a `Direct` or a `HelperError`, or [`None`] for those, whose
-    /// helpers can't fail.
+    /// The callee of any kind but a `Direct`, a `HelperError` or a `ReturnedFrom`, or [`None`] for
+    /// those, whose helpers and builders can't fail.
     pub(super) const fn callee(&self) -> Option<&CalleeSpellings> {
         match self {
             Self::Forward { callee, .. }
             | Self::Either { callee, .. }
             | Self::EitherUnknown { callee, .. } => Some(callee),
-            Self::Direct { .. } | Self::HelperError { .. } => None,
+            Self::Direct { .. } | Self::HelperError { .. } | Self::ReturnedFrom { .. } => None,
         }
     }
 
@@ -292,7 +309,8 @@ impl ObligationKind {
             Self::Forward { .. }
             | Self::EitherUnknown { .. }
             | Self::Direct { .. }
-            | Self::HelperError { .. } => false,
+            | Self::HelperError { .. }
+            | Self::ReturnedFrom { .. } => false,
         }
     }
 
@@ -306,7 +324,7 @@ impl ObligationKind {
             Self::Forward { mapping, .. } => mapping.ways(),
             Self::Either { errors, .. } => mapped_ways(errors),
             Self::EitherUnknown { mapper, .. } => vec![format!("mapped with {mapper}")],
-            Self::Direct { .. } | Self::HelperError { .. } => {
+            Self::Direct { .. } | Self::HelperError { .. } | Self::ReturnedFrom { .. } => {
                 vec!["returned directly".to_owned()]
             }
         }
@@ -315,8 +333,8 @@ impl ObligationKind {
     /// # Returns
     ///
     /// `self` with its error mapped anew: a callee's error as a `Forward` mapped as
-    /// `callee_mapping` tells, and a `Direct` error mapped as `direct_mapping` tells. A
-    /// `HelperError` is left as it is.
+    /// `callee_mapping` tells, and a `Direct` or a `ReturnedFrom` error mapped as `direct_mapping`
+    /// tells. A `HelperError` is left as it is.
     fn remapped(self, callee_mapping: Mapping, direct_mapping: Mapping) -> Self {
         match self {
             Self::Forward { callee, .. }
@@ -327,6 +345,15 @@ impl ObligationKind {
             },
             Self::Direct { error, .. } => Self::Direct {
                 error,
+                mapping: direct_mapping,
+            },
+            Self::ReturnedFrom {
+                builder,
+                error_type,
+                ..
+            } => Self::ReturnedFrom {
+                builder,
+                error_type,
                 mapping: direct_mapping,
             },
             Self::HelperError { .. } => self,
@@ -608,6 +635,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         fn_path_bindings: HashMap::new(),
         error_bindings: HashMap::new(),
         helper_error_bindings: HashMap::new(),
+        unread_builder_bindings: HashMap::new(),
         call_bindings: HashMap::new(),
         spawned_bindings: HashMap::new(),
         scope_result_bindings: HashMap::new(),
@@ -986,6 +1014,7 @@ struct NameBindings {
     fn_path: Option<FnPathBinding>,
     error: Option<ErrorSet>,
     helper_error: Option<HelperErrorBinding>,
+    unread_builder: Option<CalleePath>,
     call: Option<CallBinding>,
     spawned: Option<SpawnedTask>,
     scope_result: Option<ScopeResult>,
@@ -1494,6 +1523,11 @@ struct BodyScanner<'context, 'ast> {
     /// such as `error` in `let error = self.error_here(..);`.
     helper_error_bindings: HashMap<String, HelperErrorBinding>,
 
+    /// The builders whose body the scan can't read, as [`Self::unread_builder`] finds them, of the
+    /// errors bound with `let name = <builder call>;`, by name, such as `errors::too_large` for
+    /// `error` in `let error = errors::too_large(9);`.
+    unread_builder_bindings: HashMap<String, CalleePath>,
+
     /// The calls bound with `let name = <call>;`, by name.
     call_bindings: HashMap<String, CallBinding>,
 
@@ -1642,7 +1676,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Records an obligation, mapped by [`Self::exit_adaptor`] as [`Self::map_exit`] describes, at
     /// `position`, or at [`Self::exit_anchor`] if it is set, with
     /// [`Obligation::is_unresolved_closure_value`] set to `is_unresolved_closure_value`. Inside a
-    /// nested scope, only the obligation's callee is recorded, as a nested callee.
+    /// nested scope, only the obligation's callee is recorded, as a nested callee, or its builder,
+    /// as a nested builder.
     fn record(
         &mut self,
         kind: ObligationKind,
@@ -1661,6 +1696,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
             self.facts
                 .nested_callees
                 .extend(callee.paths().iter().cloned());
+        } else if let ObligationKind::ReturnedFrom { builder, .. } = kind {
+            self.facts.nested_builders.insert(builder);
         }
     }
 
@@ -1668,15 +1705,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// adaptor that maps the errors leaving the scope:
     ///
     /// * No adaptor, an identity or a pass-through helper leaves `kind` as it is.
-    /// * A conversion converts a callee's error or a `Direct` error that leaves unchanged, unless
-    ///   the error is of the conversion's target type already.
-    /// * Built errors map a callee's error into them, an `Either`, and a `Direct` error into them.
-    /// * A mapper with more than one target maps a callee's error and a `Direct` error in
-    ///   [`Mapping::Several`] ways.
-    /// * An unknown mapper maps a callee's error into something unknown, an `EitherUnknown`, and a
-    ///   `Direct` error into a type the scan can't name.
-    /// * A context wraps a callee's error in an anyhow context, and a `Direct` error as
-    ///   [`Self::context_mapping`] tells.
+    /// * A conversion converts a callee's error that leaves unchanged.
+    /// * Built errors map a callee's error into them, an `Either`.
+    /// * A mapper with more than one target maps a callee's error in [`Mapping::Several`] ways.
+    /// * An unknown mapper maps a callee's error into something unknown, an `EitherUnknown`.
+    /// * A context wraps a callee's error in an anyhow context, and a `Direct` or a `ReturnedFrom`
+    ///   error as [`Self::context_mapping`] tells.
+    /// * A mapper maps a `Direct` or a `ReturnedFrom` error as [`Self::exit_mapping`] describes.
     ///
     /// A `HelperError` is left as it is.
     ///
@@ -1692,6 +1727,25 @@ impl<'ast> BodyScanner<'_, 'ast> {
             BoundAdaptor::MapErr { mapper } => mapper,
         };
         match (mapper, kind) {
+            (_, ObligationKind::Direct { error, mapping }) => {
+                let mapping = self.exit_mapping(mapper, mapping, error.error_type.as_ref());
+                ObligationKind::Direct { error, mapping }
+            }
+            (
+                _,
+                ObligationKind::ReturnedFrom {
+                    builder,
+                    error_type,
+                    mapping,
+                },
+            ) => {
+                let mapping = self.exit_mapping(mapper, mapping, error_type.as_ref());
+                ObligationKind::ReturnedFrom {
+                    builder,
+                    error_type,
+                    mapping,
+                }
+            }
             (
                 Mapper::Conversion { target },
                 ObligationKind::Forward {
@@ -1705,28 +1759,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 },
             },
             (
-                Mapper::Conversion { target },
-                ObligationKind::Direct {
-                    error,
-                    mapping: Mapping::Unchanged,
-                },
-            ) => {
-                let is_of_target = target.as_ref().is_some_and(|target| {
-                    error.error_type.as_ref().is_some_and(|error_type| {
-                        self.file_index
-                            .names_same_type(&self.fn_item.scope, error_type, target)
-                    })
-                });
-                let mapping = if is_of_target {
-                    Mapping::Unchanged
-                } else {
-                    Mapping::Converted {
-                        target: target.clone(),
-                    }
-                };
-                ObligationKind::Direct { error, mapping }
-            }
-            (
                 Mapper::Errors { errors },
                 ObligationKind::Forward { callee, .. }
                 | ObligationKind::Either { callee, .. }
@@ -1735,14 +1767,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 callee,
                 errors: errors.clone(),
             },
-            (Mapper::Errors { errors }, ObligationKind::Direct { error, .. }) => {
-                ObligationKind::Direct {
-                    error,
-                    mapping: Mapping::Into {
-                        errors: errors.clone(),
-                    },
-                }
-            }
             (Mapper::Several { built, has_unnamed }, kind) => {
                 let mapping = Mapping::Several {
                     built: built.clone(),
@@ -1759,13 +1783,55 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 callee,
                 mapper: description.clone(),
             },
-            (Mapper::Unknown { .. }, ObligationKind::Direct { error, .. }) => {
-                ObligationKind::Direct {
-                    error,
-                    mapping: Mapping::Converted { target: None },
+            (_, kind) => kind,
+        }
+    }
+
+    /// Maps a `Direct` or a `ReturnedFrom` error of `error_type`, if the scan knows it, that leaves
+    /// a scope being unwrapped mapped as `mapping` tells, by `mapper`, the mapper of
+    /// [`Self::exit_adaptor`]:
+    ///
+    /// * A conversion converts an error that leaves unchanged, unless it is of the conversion's
+    ///   target type already.
+    /// * Built errors map it into them.
+    /// * A mapper with more than one target maps it in [`Mapping::Several`] ways.
+    /// * An unknown mapper maps it into a type the scan can't name.
+    /// * Any other mapper leaves `mapping` as it is.
+    ///
+    /// # Returns
+    ///
+    /// The mapping of the error once it leaves the scope.
+    fn exit_mapping(
+        &self,
+        mapper: &Mapper,
+        mapping: Mapping,
+        error_type: Option<&SymbolPath>,
+    ) -> Mapping {
+        match (mapper, mapping) {
+            (Mapper::Conversion { target }, Mapping::Unchanged) => {
+                let is_of_target = target.as_ref().is_some_and(|target| {
+                    error_type.is_some_and(|error_type| {
+                        self.file_index
+                            .names_same_type(&self.fn_item.scope, error_type, target)
+                    })
+                });
+                if is_of_target {
+                    Mapping::Unchanged
+                } else {
+                    Mapping::Converted {
+                        target: target.clone(),
+                    }
                 }
             }
-            (_, kind) => kind,
+            (Mapper::Errors { errors }, _) => Mapping::Into {
+                errors: errors.clone(),
+            },
+            (Mapper::Several { built, has_unnamed }, _) => Mapping::Several {
+                built: built.clone(),
+                has_unnamed: *has_unnamed,
+            },
+            (Mapper::Unknown { .. }, _) => Mapping::Converted { target: None },
+            (_, mapping) => mapping,
         }
     }
 
@@ -1888,9 +1954,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     description: mapper.clone(),
                 },
             },
-            ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => {
-                BoundAdaptor::None
-            }
+            ObligationKind::Direct { .. }
+            | ObligationKind::HelperError { .. }
+            | ObligationKind::ReturnedFrom { .. } => BoundAdaptor::None,
         };
         self.record(kind, position, is_unresolved_closure_value);
         for passed_scope in passed_scopes {
@@ -3077,6 +3143,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.fn_path_bindings.remove(&name);
         self.error_bindings.remove(&name);
         self.helper_error_bindings.remove(&name);
+        self.unread_builder_bindings.remove(&name);
         self.call_bindings.remove(&name);
         self.scope_result_bindings.remove(&name);
         self.operator_bindings.remove(&name);
@@ -3390,7 +3457,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Classifies `.ok_or(e)` or `.ok_or_else(|| e)`, which return `e` directly, as
-    /// [`Self::classify_method_call`] describes.
+    /// [`Self::classify_method_call`] describes. An error that a callable whose body the scan can't
+    /// read builds is recorded by [`Self::record_returned_from`]: `e` built by it, as
+    /// [`Self::unread_builder`] finds it, also as the value of a closure without parameters, and
+    /// the callable passed by name, also by reference, as in `.ok_or_else(&not_found)`.
     fn classify_ok_or(
         &mut self,
         method_call: &syn::ExprMethodCall,
@@ -3398,6 +3468,26 @@ impl<'ast> BodyScanner<'_, 'ast> {
         site: Site,
     ) {
         let method_position = span::start_position(method_call.method.span());
+        let unread_built = match method_call.args.first().map(peel_parens) {
+            Some(arg) if method_call.method == "ok_or" => {
+                self.unread_builder(arg).map(|builder| (builder, arg))
+            }
+            Some(syn::Expr::Closure(closure)) if closure.inputs.is_empty() => {
+                let value = peel_block_tail(&closure.body);
+                self.unread_builder(value).map(|builder| (builder, value))
+            }
+            Some(arg) => match peel_references(arg) {
+                syn::Expr::Path(expr_path) => self
+                    .unread_builder_path(&expr_path.path)
+                    .map(|builder| (builder, arg)),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some((builder, built)) = unread_built {
+            self.record_returned_from(builder, built, method_position, site);
+            return;
+        }
         if method_call.method == "ok_or" {
             let error_set = method_call
                 .args
@@ -5430,6 +5520,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   call's error into the errors it builds, if they are known, as
     ///   [`Self::mapped_err_obligation`] describes.
     /// * A helper given such a binding is classified by [`Self::record_err_helper_call`].
+    /// * An error that a callable whose body the scan can't read builds, as
+    ///   [`Self::unread_builder`] finds it, such as `Err(not_found())` of a callable parameter, is
+    ///   recorded by [`Self::record_returned_from`].
     /// * The errors its argument classifies to are returned directly. They are converted into the
     ///   fn's own error type when the argument is converted, or is a call of an error factory whose
     ///   value is converted, as [`Self::factory_conversion`] finds it, or when `site` is a `?`.
@@ -5489,6 +5582,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if self.record_err_helper_call(arg, position, site) {
             return;
         }
+        if let Some(builder) = self.unread_builder(arg) {
+            self.record_returned_from(builder, arg, position, site);
+            return;
+        }
         if self.builds_own_error(arg, site)
             && let Some(own_error_type) = &self.fn_item.own_error_type
         {
@@ -5542,11 +5639,174 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     |ident| self.operator_bindings.contains(&ident.to_string())
                 )
             );
-        is_operator
-            && !site.is_try()
+        is_operator && self.is_own_return_site(site)
+    }
+
+    /// # Returns
+    ///
+    /// Whether an error that leaves at `site` is returned from the fn itself: `site` isn't a `?`,
+    /// and the error is in no nested scope and in no scope being unwrapped, so that the compiler
+    /// fixes the error's type to the fn's error type unless it is converted.
+    fn is_own_return_site(&self, site: Site) -> bool {
+        !site.is_try()
             && self.nested_scopes.is_empty()
             && self.unwrapping.is_empty()
             && self.exit_adaptor == BoundAdaptor::None
+    }
+
+    /// Records the error that `built`, a call of `builder` whose body the scan can't read, or a
+    /// name bound to one, builds, as a `ReturnedFrom` at `position`, where it leaves the fn at
+    /// `site`. The error is converted when `built` is converted or `site` is a `?`, and an explicit
+    /// conversion of it, as [`Self::explicit_conversion`] finds it, maps it unless the error is of
+    /// the conversion's target type already. Its type is:
+    ///
+    /// * The fn's own error type where an unconverted error is returned from the fn itself, as
+    ///   [`Self::is_own_return_site`] decides.
+    /// * Otherwise, or if the fn's own error type is unknown, the declared output type of a
+    ///   callable parameter, as [`Self::callable_param_error_type`] finds it.
+    /// * Unknown otherwise.
+    fn record_returned_from(
+        &mut self,
+        builder: CalleePath,
+        built: &syn::Expr,
+        position: Position,
+        site: Site,
+    ) {
+        let converts = is_conversion(built) || site.is_try();
+        let own_error_type = self
+            .fn_item
+            .own_error_type
+            .clone()
+            .filter(|_| !converts && self.is_own_return_site(site));
+        let error_type = own_error_type.or_else(|| match builder.form {
+            CallForm::Local => self.callable_param_error_type(builder.path.last()),
+            CallForm::Path
+            | CallForm::Generic
+            | CallForm::Method
+            | CallForm::SelfMethod
+            | CallForm::OwnMethod => None,
+        });
+        let mapping = match self.explicit_conversion(built) {
+            Some(Mapping::Converted {
+                target: Some(target),
+            }) if error_type.as_ref().is_some_and(|error_type| {
+                self.file_index
+                    .names_same_type(&self.fn_item.scope, error_type, &target)
+            }) =>
+            {
+                Mapping::Unchanged
+            }
+            Some(mapping) => mapping,
+            None => Mapping::Unchanged,
+        };
+        let kind = ObligationKind::ReturnedFrom {
+            builder,
+            error_type,
+            mapping,
+        };
+        self.record(kind, position, false);
+    }
+
+    /// Finds the callable whose body the scan can't read that builds the error `built`, after
+    /// peeling conversions, `.await`, parentheses and `.clone()`: the callee of a call to a path,
+    /// as [`Self::unread_builder_path`] finds it, or the builder of a name that
+    /// [`Self::unread_builder_bindings`] binds. A method call has none.
+    ///
+    /// # Returns
+    ///
+    /// The builder, or [`None`] if `built` isn't built by such a callable.
+    fn unread_builder(&self, built: &syn::Expr) -> Option<CalleePath> {
+        match peel_clones(built) {
+            syn::Expr::Call(call) => match peel_parens(&call.func) {
+                syn::Expr::Path(expr_path) => self.unread_builder_path(&expr_path.path),
+                _ => None,
+            },
+            syn::Expr::Path(expr_path) => {
+                let ident = expr_path.path.get_ident()?;
+                self.unread_builder_bindings
+                    .get(&ident.to_string())
+                    .cloned()
+            }
+            _ => None,
+        }
+    }
+
+    /// Finds the callable that a call to `path` calls, if the scan can't read its body:
+    ///
+    /// * A callable parameter of the fn that no local binding shadows, as
+    ///   [`Self::callable_param_callee`] finds it, is a `Local`.
+    /// * A fn path, as [`Self::callee_path`] spells it with the form [`CallForm::Path`], whose last
+    ///   segment isn't in upper camel case and that the file doesn't declare, as
+    ///   [`Self::is_declared_in_file`] decides, such as `errors::not_found` or
+    ///   `ExecutorError::incompatible_version` of another file. A local binding, such as a `let`
+    ///   closure, has the form [`CallForm::Local`].
+    ///
+    /// # Returns
+    ///
+    /// The callable, or [`None`] if `path` calls none.
+    fn unread_builder_path(&self, path: &syn::Path) -> Option<CalleePath> {
+        if let Some(callee) = self.callable_param_callee(path) {
+            return Some(callee.spellings.primary().clone());
+        }
+        let callee_path = self.callee_path(path)?;
+        let symbol_path = &callee_path.path;
+        let is_unread = callee_path.form == CallForm::Path
+            && !is_upper_camel_case(symbol_path.last())
+            && !self.is_declared_in_file(symbol_path);
+        is_unread.then_some(callee_path)
+    }
+
+    /// Decides whether the file declares the fn that a call to `path` calls, by its spelling:
+    ///
+    /// * A one-segment path calls a free fn of the file, as [`Self::free_fns`] finds it.
+    /// * A path qualified by a name of `Self` calls a fn of an impl or a trait of the fn's own
+    ///   type.
+    /// * A path qualified by another name in upper camel case calls a fn of an impl of that type,
+    ///   or of that trait.
+    /// * A path qualified by a module calls a free fn of that name anywhere in the file.
+    ///
+    /// # Returns
+    ///
+    /// Whether the file declares such a fn.
+    fn is_declared_in_file(&self, path: &SymbolPath) -> bool {
+        let name = path.last();
+        let Some(qualifier) = path.qualifier() else {
+            return !self.free_fns(name).is_empty();
+        };
+        let scope = &self.fn_item.scope;
+        self.file_index
+            .helper_fns(name)
+            .iter()
+            .any(|helper_fn| match helper_fn.owner {
+                Some(owner) if scope.is_self_name(qualifier) => {
+                    scope.is_self_name(&owner.to_string())
+                }
+                Some(owner) => is_upper_camel_case(qualifier) && *owner == qualifier,
+                None => !is_upper_camel_case(qualifier),
+            })
+    }
+
+    /// # Returns
+    ///
+    /// The type that every output of the callable bounds of the callable parameter `name` declares,
+    /// as [`FnItem::callable_param_outputs`] holds them, if they agree on one plain type path that
+    /// names no type parameter of the fn, as [`pass_through::output_type_path`] finds it, or
+    /// [`None`] otherwise.
+    fn callable_param_error_type(&self, name: &str) -> Option<SymbolPath> {
+        let outputs = self.fn_item.callable_param_outputs.get(name)?;
+        let mut error_types = outputs.iter().map(|callable_output| match callable_output {
+            CallableOutput::Call { output } | CallableOutput::AsyncCall { output } => {
+                pass_through::output_type_path(output, |ident| {
+                    self.fn_item.scope.is_generic_param(ident)
+                })
+                .and_then(|type_path| self.symbol(&type_path.path))
+            }
+            CallableOutput::Unknown => None,
+        });
+        let error_type = error_types.next()??;
+        error_types
+            .all(|other| other.as_ref() == Some(&error_type))
+            .then_some(error_type)
     }
 
     /// # Returns
@@ -6127,6 +6387,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             fn_path: self.fn_path_bindings.remove(name),
             error: self.error_bindings.remove(name),
             helper_error: self.helper_error_bindings.remove(name),
+            unread_builder: self.unread_builder_bindings.remove(name),
             call: self.call_bindings.remove(name),
             spawned: self.spawned_bindings.remove(name),
             scope_result: self.scope_result_bindings.remove(name),
@@ -6148,6 +6409,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
             &mut self.helper_error_bindings,
             &name,
             bindings.helper_error,
+        );
+        restore_binding(
+            &mut self.unread_builder_bindings,
+            &name,
+            bindings.unread_builder,
         );
         restore_binding(&mut self.call_bindings, &name, bindings.call);
         restore_binding(&mut self.builder_bindings, &name, bindings.builder);
@@ -6768,6 +7034,16 @@ impl<'ast> BodyScanner<'_, 'ast> {
             .is_some_and(|ident| self.fn_path_bindings.contains_key(&ident.to_string()))
     }
 
+    /// Records the binding of `name` to the builder of the error that `init` builds, with
+    /// `let name = init;`, if the scan can't read the builder's body, as [`Self::unread_builder`]
+    /// finds it.
+    fn bind_unread_builder(&mut self, name: &str, init: &syn::Expr) {
+        if let Some(builder) = self.unread_builder(init) {
+            self.unread_builder_bindings
+                .insert(name.to_owned(), builder);
+        }
+    }
+
     /// Records the binding of `name` to the error that the call `init` of `helper` may build, with
     /// `let name = init;`: the errors of an error-building helper or an error factory, as
     /// [`Self::resolve_helper`] resolves them, or else the helper's error, as
@@ -6902,6 +7178,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     ..ErrorSet::default()
                 };
                 self.error_bindings.insert(name.clone(), error_set);
+                self.bind_unread_builder(&name, init);
                 if let Some(callee) = self.constructor_call_callee(local_init) {
                     self.call_bindings
                         .insert(name, CallBinding::unadapted(callee));
@@ -6909,6 +7186,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             } else if is_immutable && is_operator_expr(init) {
                 self.operator_bindings.insert(name);
             } else if let Some(helper) = self.helper_callee(init) {
+                self.bind_unread_builder(&name, init);
                 if matches!(
                     self.record_helper_binding(name.clone(), init, helper),
                     HelperBinding::ErrorOrResult
@@ -9491,6 +9769,23 @@ mod tests {
                         .as_ref()
                         .map_or_else(|| "?".to_owned(), ToString::to_string)
                 ),
+                ObligationKind::ReturnedFrom {
+                    builder,
+                    error_type,
+                    mapping,
+                } => format!(
+                    "returned-from {}{} {}{}",
+                    builder.path,
+                    if builder.form == CallForm::Local {
+                        " (param)"
+                    } else {
+                        ""
+                    },
+                    error_type
+                        .as_ref()
+                        .map_or_else(|| "?".to_owned(), ToString::to_string),
+                    mapped(mapping)
+                ),
             })
             .collect()
     }
@@ -10040,10 +10335,13 @@ mod tests {
 
     #[test]
     fn wrapped_variants_constructors_and_builder_chains_have_alternative_spellings() {
-        let source_text = subject(
-            "if a { return Err(Outer::Wrap(Inner::Leaf)); }\nif b { return \
-             Err(Error::not_found(id)); \
-             }\ncollection.find(filter).with_options(options).await?;\nOk(())",
+        let source_text = format!(
+            "impl Error {{ fn not_found(id: u8) -> Self {{ Self(id) }} }}\n{}",
+            subject(
+                "if a { return Err(Outer::Wrap(Inner::Leaf)); }\nif b { return \
+                 Err(Error::not_found(id)); \
+                 }\ncollection.find(filter).with_options(options).await?;\nOk(())",
+            )
         );
         assert_eq!(
             obligations_of(&source_text),
@@ -10343,13 +10641,17 @@ mod tests {
         let source_text = concat!(
             "enum InternalError { Creation(#[from] std::io::Error) }\n",
             "fn subject() -> Result<(), InternalError> {\n",
-            "    let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other(\"x\"))?;\n",
+            "    let stdin = child.stdin.take().ok_or_else(|| std::io::Error::Other)?;\n",
+            "    let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other(\"x\"))?;\n",
             "    Ok(())\n",
             "}\n",
         );
         assert_eq!(
             obligations_of(source_text),
-            ["direct InternalError::Creation|std::io::Error|Error::Other|std::io::Error::other"]
+            [
+                "direct InternalError::Creation|std::io::Error::Other",
+                "returned-from std::io::Error::other ?"
+            ]
         );
     }
 
@@ -11054,6 +11356,225 @@ mod tests {
         assert_eq!(sites_of(unbound), Vec::<String>::new());
     }
 
+    /// # Returns
+    ///
+    /// A fn named `subject` with the callable parameters `not_found`, which returns an `Inner`, and
+    /// `same`, which returns the fn's own `Error`, among others, whose body is `body`.
+    fn with_builder_params(body: &str) -> String {
+        format!(
+            "fn subject(x: Option<u8>, r: Result<u8, E>, reader: R, not_found: impl Fn() -> \
+             Inner, same: impl Fn() -> Error) -> Result<(), Error> {{\n{body}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn errors_of_callable_parameters_are_returned_from_them_with_their_type() {
+        for (body, expected) in [
+            (
+                "return Err(not_found());",
+                "returned-from not_found (param) Error",
+            ),
+            ("Err(not_found())", "returned-from not_found (param) Error"),
+            (
+                "match r { Ok(v) => Ok(v), Err(_) => Err(not_found()) }",
+                "returned-from not_found (param) Error",
+            ),
+            (
+                "x.ok_or_else(not_found)",
+                "returned-from not_found (param) Error",
+            ),
+            (
+                "let e = not_found();\nErr(e)",
+                "returned-from not_found (param) Error",
+            ),
+            (
+                "Err(not_found().await)",
+                "returned-from not_found (param) Error",
+            ),
+            (
+                "Err(not_found())?;\nOk(())",
+                "returned-from not_found (param) Inner",
+            ),
+            (
+                "Err(not_found().into())",
+                "returned-from not_found (param) Inner as Error",
+            ),
+            ("Err(same().into())", "returned-from same (param) Error"),
+            (
+                "x.ok_or(not_found())?;\nOk(())",
+                "returned-from not_found (param) Inner",
+            ),
+            (
+                "x.ok_or_else(not_found)?;\nOk(())",
+                "returned-from not_found (param) Inner",
+            ),
+            (
+                "x.ok_or_else(&not_found)?;\nOk(())",
+                "returned-from not_found (param) Inner",
+            ),
+            (
+                "x.ok_or_else(|| not_found())?;\nOk(())",
+                "returned-from not_found (param) Inner",
+            ),
+            (
+                "x.ok_or_else(|| {\nlog();\nnot_found()\n})?;\nOk(())",
+                "returned-from not_found (param) Inner",
+            ),
+            (
+                "let e = not_found();\nx.ok_or(e.clone())?;\nOk(())",
+                "returned-from not_found (param) Inner",
+            ),
+        ] {
+            let source_text = with_builder_params(body);
+            assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+        let generic = "fn subject<E, F: Fn() -> E>(f: F, x: Option<u8>) -> Result<(), Error> \
+                       {\nx.ok_or_else(f)?;\nOk(())\n}\n";
+        assert_eq!(obligations_of(generic), ["returned-from f (param) ?"]);
+    }
+
+    #[test]
+    fn errors_of_fns_of_other_files_are_returned_from_them() {
+        for (body, expected) in [
+            (
+                "Err(errors::not_found(1))",
+                "returned-from errors::not_found Error",
+            ),
+            ("Err(not_found_fn(1))", "returned-from not_found_fn Error"),
+            (
+                "Err(Status::internal(\"x\"))",
+                "returned-from Status::internal Error",
+            ),
+            (
+                "Err(Status::internal(\"x\").into())",
+                "returned-from Status::internal ? as Error",
+            ),
+            (
+                "Err(Error::from(errors::x()))",
+                "returned-from errors::x ? as Error",
+            ),
+            (
+                "Err(Box::new(errors::x()))",
+                "returned-from errors::x ? as Error",
+            ),
+            (
+                "x.ok_or_else(|| errors::missing(1))?;\nOk(())",
+                "returned-from errors::missing ?",
+            ),
+            (
+                "x.ok_or_else(errors::missing)",
+                "returned-from errors::missing Error",
+            ),
+            (
+                "let e = Status::internal(\"x\");\nErr(e)",
+                "returned-from Status::internal Error",
+            ),
+            (
+                "match r { Ok(v) => Ok(v), Err(e) => Err(Status::internal(e)) }",
+                "returned-from Status::internal Error",
+            ),
+        ] {
+            let source_text = with_builder_params(body);
+            assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+        let self_fn =
+            "impl Client {\nfn subject(&self) -> Result<(), Error> {\nErr(Self::closed())\n}\n}\n";
+        assert_eq!(
+            obligations_of(self_fn),
+            ["returned-from Self::closed Error"]
+        );
+    }
+
+    #[test]
+    fn builders_in_unwrapped_and_nested_scopes_take_their_exit() {
+        assert_eq!(
+            obligations_of(&with_builder_params(
+                "run(|| Err(not_found())).map_err(Error::Run)?;\nOk(())"
+            )),
+            [
+                "either run Error::Run",
+                "returned-from not_found (param) Inner into Error::Run"
+            ]
+        );
+        assert_eq!(
+            obligations_of(&with_builder_params(
+                "run(|| Err(errors::x())).context(\"x\")?;\nOk(())"
+            )),
+            [
+                "forward run in context",
+                "returned-from errors::x ? into anyhow::Error"
+            ]
+        );
+        let facts = facts_of(&with_builder_params(
+            "tokio::spawn(async move { Err(not_found()) });\nOk(())",
+        ));
+        assert_eq!(facts.obligations, []);
+        assert_eq!(
+            facts
+                .nested_builders
+                .iter()
+                .map(|builder| builder.path.to_string())
+                .collect::<Vec<_>>(),
+            ["not_found"]
+        );
+    }
+
+    #[test]
+    fn readable_and_local_builders_keep_their_obligations() {
+        for (body, expected) in [
+            (
+                "let not_found = || Error::Missing;\nErr(not_found())",
+                "direct Error::Missing",
+            ),
+            (
+                "let f = Status::internal;\nErr(f(\"x\"))",
+                "direct Status|Status::Internal|Status::internal",
+            ),
+            ("Err(reader.corrupt(1))", "helper-error corrupt ?"),
+            (
+                "r.map_err(|e| Status::internal(e))?;\nOk(())",
+                "direct Status|Status::Internal|Status::internal",
+            ),
+            (
+                "let e = Status::internal(\"x\");\nr.map_err(|_| e)?;\nOk(())",
+                "direct Status|Status::Internal|Status::internal",
+            ),
+            (
+                "let e = Status::internal(\"x\");\nlet e = Error::A;\nErr(e)",
+                "direct Error::A",
+            ),
+        ] {
+            let source_text = with_builder_params(body);
+            assert_eq!(obligations_of(&source_text), [expected], "`{body}`");
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+        let reassigned = with_builder_params("let mut e = errors::x();\ne = other;\nErr(e)");
+        assert_eq!(obligations_of(&reassigned), Vec::<String>::new());
+        assert_eq!(sites_of(&reassigned), ["4:1"]);
+        let same_file = "impl Status {\nfn internal(message: &str) -> Self {\nSelf\n}\n}\nfn \
+                         subject() -> Result<(), Status> {\nErr(Status::internal(\"x\"))\n}\n";
+        assert_eq!(
+            obligations_of(same_file),
+            ["direct Status|Status::Internal|Status::internal"]
+        );
+        let module = "mod errors {\npub fn not_found() -> super::Error \
+                      {\nsuper::Error::A\n}\n}\nfn subject() -> Result<(), Error> \
+                      {\nErr(errors::not_found())\n}\n";
+        assert_eq!(
+            obligations_of(module),
+            ["helper-error errors::not_found Error"]
+        );
+        let generic = "fn subject<T: New>(x: Option<u8>) -> Result<(), T> {\nx.ok_or_else(|| \
+                       T::new())?;\nOk(())\n}\n";
+        assert!(
+            !obligations_of(generic)
+                .iter()
+                .any(|obligation| obligation.starts_with("returned-from")),
+        );
+    }
+
     #[test]
     fn error_building_helpers_follow_the_location_signature_and_body_rules() {
         let builder = "fn invalid(path: &Path) -> Error {\n    if absolute(path) {\n        \
@@ -11081,7 +11602,7 @@ mod tests {
             (
                 "trait Build { fn invalid(path: &Path) -> Error { Error::Invalid } }",
                 "Err(invalid(p))",
-                "helper-error invalid ?",
+                "returned-from invalid Error",
             ),
             (
                 "fn invalid<E: From<String>>(path: &Path) -> E { E::from(path.to_string()) }",
@@ -11103,7 +11624,11 @@ mod tests {
                 "lookup(p).ok_or_else(|| invalid(p))",
                 "helper-error invalid Error",
             ),
-            ("", "Err(errors::build(p))", "helper-error errors::build ?"),
+            (
+                "",
+                "Err(errors::build(p))",
+                "returned-from errors::build Error",
+            ),
         ];
         for (helper, body, expected) in violations {
             let source_text =
@@ -12369,7 +12894,7 @@ mod tests {
         let source_text = subject("run(|| Err(make_error()))?;\nOk(())");
         assert_eq!(
             obligations_of(&source_text),
-            ["forward run", "helper-error make_error Error"]
+            ["forward run", "returned-from make_error ?"]
         );
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
     }
@@ -12898,8 +13423,8 @@ mod tests {
                 "`r?` forwards `r`, bound from an `if`",
             ),
             (
-                "x.ok_or_else(mk)?;\nOk(())",
-                "`x.ok_or_else(..)?` forwards an error that `mk` builds",
+                "x.ok_or_else(self.mk)?;\nOk(())",
+                "`x.ok_or_else(..)?` forwards an error that `self.mk` builds",
             ),
             (
                 "sqlx::query!(SELECT x FROM t WHERE id = load()?);\nOk(())",
@@ -12992,9 +13517,17 @@ mod tests {
         let source_text = subject("let result = Handle::new(x);\nlog(&result);\nresult");
         assert_eq!(obligations_of(&source_text), ["forward Handle::new"]);
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
+        let body = "let e = Error::new_closed(x);\nErr(e)";
         assert_eq!(
-            obligations_of(&subject("let e = Error::new_closed(x);\nErr(e)")),
+            obligations_of(&format!(
+                "impl Error {{ fn new_closed(x: u8) -> Self {{ Self(x) }} }}\n{}",
+                subject(body)
+            )),
             ["direct Error|Error::NewClosed|Error::new_closed"]
+        );
+        assert_eq!(
+            obligations_of(&subject(body)),
+            ["returned-from Error::new_closed Error"]
         );
     }
 
@@ -13496,13 +14029,27 @@ mod tests {
     #[test]
     fn shadowed_or_out_of_scope_error_factories_are_no_factories() {
         const FACTORY: &str = "let too_large = || Error::TooLarge { max };\n";
-        for body in [
-            "{factory}let too_large = other();\nErr(too_large())",
-            "{factory}too_large = other;\nErr(too_large())",
-            "{factory}match x {\nSome(too_large) => Err(too_large()),\nNone => Ok(()),\n}",
-            "{factory}let f = |too_large| Err(too_large());\nf(1)",
-            "{factory}while let Some(too_large) = x {\nreturn Err(too_large());\n}\nOk(())",
-            "{\n{factory}}\nErr(too_large())",
+        for (body, expected) in [
+            (
+                "{factory}let too_large = other();\nErr(too_large())",
+                "helper-error too_large ?",
+            ),
+            (
+                "{factory}match x {\nSome(too_large) => Err(too_large()),\nNone => Ok(()),\n}",
+                "helper-error too_large ?",
+            ),
+            (
+                "{factory}let f = |too_large| Err(too_large());\nf(1)",
+                "helper-error too_large ?",
+            ),
+            (
+                "{factory}while let Some(too_large) = x {\nreturn Err(too_large());\n}\nOk(())",
+                "helper-error too_large ?",
+            ),
+            (
+                "{\n{factory}}\nErr(too_large())",
+                "returned-from too_large Error",
+            ),
         ] {
             let with_factory = subject(&body.replace("{factory}", FACTORY));
             let without_factory = subject(&body.replace("{factory}", ""));
@@ -13516,12 +14063,11 @@ mod tests {
                 sites_of(&without_factory),
                 "`{body}`"
             );
-            assert_eq!(
-                obligations_of(&with_factory),
-                ["helper-error too_large ?"],
-                "`{body}`"
-            );
+            assert_eq!(obligations_of(&with_factory), [expected], "`{body}`");
         }
+        let assigned = subject(&format!("{FACTORY}too_large = other;\nErr(too_large())"));
+        assert_eq!(obligations_of(&assigned), ["helper-error too_large ?"]);
+        assert_eq!(sites_of(&assigned), Vec::<String>::new());
     }
 
     #[test]
@@ -16608,7 +17154,7 @@ mod tests {
             ),
             (
                 "let total = a + b;\nlet total = load();\nErr(total)",
-                vec!["4:1 helper-error load ?"],
+                vec!["4:1 returned-from load Error"],
             ),
         ] {
             let source_text = subject(body);
