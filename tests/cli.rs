@@ -2020,3 +2020,51 @@ fn errors_the_fn_builds_are_named_by_their_outermost_constructor() {
         ]
     );
 }
+
+#[test]
+fn bullets_naming_data_of_an_error_the_fn_builds_are_reported() {
+    let directory = test_directory("bullets_naming_data_of_an_error_the_fn_builds_are_reported");
+    let source_text = concat!(
+        "/// Loads the state.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Returned directly\n",
+        "///\n",
+        "/// * [`Outer::State`] if the state is missing.\n",
+        "/// * [`Inner::Missing`] if the state is missing.\n",
+        "pub fn load(empty: bool) -> Result<(), Outer> {\n",
+        "    if empty {\n",
+        "        return Err(Outer::State(Inner::Missing));\n",
+        "    }\n",
+        "    Ok(())\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:8:1: DOC002 errors-doc: [`Inner::Missing`] names data of [`Outer::State`], \
+             which is the head of the error that `load` builds; remove the bullet",
+        ]
+    );
+
+    write_file(
+        &directory,
+        "a.rs",
+        &source_text.replace("/// * [`Outer::State`] if the state is missing.\n", ""),
+    );
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:7:1: DOC002 errors-doc: [`Inner::Missing`] names data of [`Outer::State`], \
+             which is the head of the error that `load` builds; remove the bullet",
+            "a.rs:10:16: DOC002 errors-doc: `load` returns [`Outer::State`] directly, but \
+             `Returned directly` has no bullet for it; add \"* [`Outer::State`] if ...\"",
+        ]
+    );
+}
