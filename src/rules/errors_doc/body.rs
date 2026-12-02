@@ -13710,6 +13710,129 @@ mod tests {
     }
 
     #[test]
+    fn uses_of_a_whole_value_arm_binding_forward_the_matched_call() {
+        let in_match = |arm: &str| {
+            subject(&format!(
+                "match write() {{\nErr(e) if e.is_pipe() => {{}}\n{arm}\n}}\nOk(())"
+            ))
+        };
+        for (arm, expected) in [
+            (
+                "r => { r.map_err(Failure::Local)?; }",
+                "4:33 either write Failure::Local",
+            ),
+            (
+                "r => r.map_err(Failure::Local)?,",
+                "4:31 either write Failure::Local",
+            ),
+            (
+                "r => { r.context(\"writing\")?; }",
+                "4:28 forward write in context",
+            ),
+            ("r => { r?; }", "4:9 forward write"),
+            ("r => return r,", "2:7 forward write"),
+            ("r => { let o = r; o?; }", "4:20 forward write"),
+            (
+                "mut r => { r.map_err(Failure::Local)?; }",
+                "4:37 either write Failure::Local",
+            ),
+            (
+                "r if c => { r.map_err(Failure::Local)?; }",
+                "4:38 either write Failure::Local",
+            ),
+            (
+                "r @ Err(_) => { r.map_err(Failure::Local)?; }",
+                "4:42 either write Failure::Local",
+            ),
+            (
+                "r @ _ => { r.map_err(Failure::Local)?; }",
+                "4:37 either write Failure::Local",
+            ),
+            ("ref r => { r.clone()?; }", "4:21 forward write"),
+            (
+                "r @ (Ok(_) | Err(_)) => { r.map_err(Failure::Local)?; }",
+                "4:52 either write Failure::Local",
+            ),
+        ] {
+            let source_text = in_match(arm);
+            assert_eq!(
+                positioned_obligations_of(&source_text),
+                [expected],
+                "`{arm}`"
+            );
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{arm}`");
+        }
+        let source_text = subject(
+            "let r = load();\nmatch r {\nErr(e) if e.is_pipe() => {}\nr => { \
+             r.map_err(Failure::Local)?; }\n}\nOk(())",
+        );
+        assert_eq!(obligations_of(&source_text), ["either load Failure::Local"]);
+        let source_text = subject(
+            "match write().await {\nErr(e) if e.is_pipe() => {}\nr => { r.context(\"x\")?; \
+             }\n}\nOk(())",
+        );
+        assert_eq!(obligations_of(&source_text), ["forward write in context"]);
+    }
+
+    #[test]
+    fn arm_bindings_that_bind_no_call_keep_their_uses_as_written() {
+        for (body, expected) in [
+            (
+                "match write() {\nr @ Ok(_) => { r.map_err(Failure::Local)?; }\nErr(_) => \
+                 {}\n}\nOk(())",
+                &["direct Failure::Local"][..],
+            ),
+            (
+                "match write() {\nr @ (Ok(1) | Ok(2)) => { r.map_err(Failure::Local)?; }\n_ => \
+                 {}\n}\nOk(())",
+                &["direct Failure::Local"],
+            ),
+            (
+                "match write() {\nErr(_) => {}\nr => { r.map_err(Failure::Local)?; }\n}\nOk(())",
+                &["direct Failure::Local"],
+            ),
+            (
+                "match (self.f)() {\nErr(e) if e.is_pipe() => {}\nr => { \
+                 r.map_err(Failure::Local)?; }\n}\nOk(())",
+                &["direct Failure::Local"],
+            ),
+            (
+                "match write() {\nErr(e) if e.is_pipe() => {}\nr => { let r = flush(); r?; \
+                 }\n}\nOk(())",
+                &["forward flush"],
+            ),
+            (
+                "if let r = write() { r.map_err(Failure::Local)?; }\nOk(())",
+                &["direct Failure::Local"],
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), expected, "`{body}`");
+        }
+        let source_text = subject(
+            "match write() {\nErr(e) if e.is_pipe() => {}\nmut r => { r = flush(); r?; \
+             }\n}\nOk(())",
+        );
+        assert_eq!(obligations_of(&source_text), Vec::<String>::new());
+        assert_eq!(sites_of(&source_text), ["4:26"]);
+    }
+
+    #[test]
+    fn plain_question_mark_arms_forward_once_at_the_scrutinee() {
+        for body in [
+            "match write() {\nErr(e) if e.is_pipe() => {}\nr => r?,\n}\nOk(())",
+            "match write() {\nErr(_) => {}\nr => r?,\n}\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(
+                positioned_obligations_of(&source_text),
+                ["2:7 forward write"],
+                "`{body}`"
+            );
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
     fn catch_all_arms_after_an_arm_catching_every_error_bind_no_call() {
         for (body, expected) in [
             ("match load() { Err(_) => Ok(()), r => r }", &[][..]),
@@ -15684,6 +15807,84 @@ mod tests {
         ] {
             assert_eq!(
                 unresolved_values_of(&subject(body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn variant_and_tuple_struct_closure_values_build_values() {
+        for body in [
+            "retry(|| Error::NotFound(id))",
+            "retry(|| Self::NotFound(id))",
+            "retry(|| NotFound(id))",
+            "retry(|| Wrapper(id))",
+            "retry(|| Error::Bad { id })",
+            "retry(|| { return Error::NotFound(id); })",
+            "retry(|| async move { Ctx::Job(id) })",
+            "retry(|| if c { Ctx::Job(id) } else { return Ctx::Idle; })",
+            "let make = || Error::NotFound(id);\nretry(make)",
+            "retry(|| Ctx::Job(id))?;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), ["forward retry"], "`{body}`");
+            assert_eq!(
+                unresolved_values_of(&source_text),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+        assert_eq!(
+            obligations_of(&subject("let make = || Error::NotFound(id);\nOk(())")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            obligations_of(&subject("retry(|| Ctx::Job(id)).map_err(Error::Wrap)")),
+            ["either retry Error::Wrap"]
+        );
+    }
+
+    #[test]
+    fn constructor_fns_and_variants_outside_closure_values_stay_calls() {
+        for (body, expected) in [
+            ("retry(|| Error::not_found(id))", "forward Error::not_found"),
+            ("retry(|| Ctx::new(id))", "forward Ctx::new"),
+            (
+                "retry(|| Box::new(Error::NotFound(id)))",
+                "forward Error::NotFound",
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(
+                obligations_of(&source_text),
+                ["forward retry", expected],
+                "`{body}`"
+            );
+            assert_eq!(unresolved_values_of(&source_text), [expected], "`{body}`");
+        }
+        let generic = "fn subject<T>() -> Result<(), Error> {\nretry(|| T::Build(id))\n}";
+        assert_eq!(unresolved_values_of(generic), ["forward Build"]);
+        for (body, expected) in [
+            ("Step::Load(id)?;\nOk(())", &["forward Step::Load"][..]),
+            ("Step::Load(id)", &["forward Step::Load"]),
+            (
+                "retry(|| Step::Load(id).map_err(Error::Wrap))",
+                &["forward retry", "either Step::Load Error::Wrap"],
+            ),
+            (
+                "retry(|| async move { Step::Load(id).await })",
+                &["forward retry", "forward Step::Load"],
+            ),
+            (
+                "retry(|| Err(Error::NotFound(id)))",
+                &["forward retry", "direct Error::NotFound"],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), expected, "`{body}`");
+            assert_eq!(
+                unresolved_values_of(&source_text),
                 Vec::<String>::new(),
                 "`{body}`"
             );

@@ -889,6 +889,66 @@ mod tests {
     }
 
     #[test]
+    fn fns_that_cant_fail_are_collected_apart_from_result_fns() {
+        let source_text = concat!(
+            "fn free() -> Result<(), E> { Ok(()) }\n",
+            "/// Doc.\n",
+            "fn unit() {\n    fn nested() -> ! { loop {} }\n}\n",
+            "fn opt() -> Option<u8> { None }\n",
+            "impl S { async fn run(&self) {} fn poll(&self) -> Poll<()> { Poll::Pending } }\n",
+            "impl Drop for S { fn drop(&mut self) {} }\n",
+            "trait T { fn fail(&self); fn future() -> impl Future<Output = ()>; }\n",
+            "#[test]\nfn unit_test() {}\n",
+            "#[cfg(test)]\nmod tests { fn helper() {} }\n",
+        );
+        let syntax_tree = syn::parse_file(source_text).expect("valid file");
+        let unfailing = |skip_tests: bool| -> Vec<String> {
+            collect_unfailing(&syntax_tree, skip_tests)
+                .into_iter()
+                .map(|unfailing_fn| format!("{} {:?}", unfailing_fn.name, unfailing_fn.returns))
+                .collect()
+        };
+        assert_eq!(
+            unfailing(true),
+            [
+                "unit Nothing",
+                "nested Never",
+                "run Nothing",
+                "drop Nothing",
+                "fail Nothing",
+                "future Nothing"
+            ]
+        );
+        assert_eq!(
+            unfailing(false),
+            [
+                "unit Nothing",
+                "nested Never",
+                "run Nothing",
+                "drop Nothing",
+                "fail Nothing",
+                "future Nothing",
+                "unit_test Nothing",
+                "helper Nothing"
+            ]
+        );
+        assert_eq!(fn_names(source_text, false), ["free"]);
+        let unfailing_fns = collect_unfailing(&syntax_tree, true);
+        assert_eq!(
+            unfailing_fns[0].anchor,
+            LineSpan::new(2, 5).expect("valid span")
+        );
+        assert_eq!(
+            unfailing_fns[0].header,
+            LineSpan::new(2, 3).expect("valid span")
+        );
+        assert_eq!(
+            unfailing_fns[4].anchor,
+            LineSpan::new(9, 9).expect("valid span")
+        );
+    }
+
+    #[test]
     fn fns_marked_test_and_cfg_test_modules_are_skipped_only_if_tests_are_skipped() {
         let source_text = "#[test]\nfn unit_test() -> Result<(), E> { Ok(()) \
                            }\n#[tokio::test]\nasync fn async_test() -> Result<(), E> { Ok(()) \

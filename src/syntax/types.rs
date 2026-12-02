@@ -286,6 +286,41 @@ mod tests {
     }
 
     #[test]
+    fn error_free_returns_are_told_by_syntax_alone() {
+        for (text, expected) in [
+            ("", Some(ErrorFreeReturn::Nothing)),
+            ("-> ()", Some(ErrorFreeReturn::Nothing)),
+            ("-> (())", Some(ErrorFreeReturn::Nothing)),
+            ("-> !", Some(ErrorFreeReturn::Never)),
+            (
+                "-> impl Future<Output = ()> + Send",
+                Some(ErrorFreeReturn::Nothing),
+            ),
+            (
+                "-> impl Send + std::future::Future<Output = ()>",
+                Some(ErrorFreeReturn::Nothing),
+            ),
+            ("-> impl Future<Output = !>", Some(ErrorFreeReturn::Never)),
+            (
+                "-> impl Future<Output = impl Future<Output = ()>>",
+                Some(ErrorFreeReturn::Nothing),
+            ),
+            ("-> Result<(), Error>", None),
+            ("-> Option<u8>", None),
+            ("-> Unit", None),
+            ("-> Poll<Result<(), Error>>", None),
+            ("-> Pin<Box<dyn Future<Output = ()>>>", None),
+            ("-> impl Future", None),
+            ("-> impl Future<Output = Option<u8>>", None),
+            ("-> (u8,)", None),
+            ("-> u8", None),
+        ] {
+            let output: syn::ReturnType = syn::parse_str(text).expect("valid return type");
+            assert_eq!(error_free_return(&output), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn missing_return_types_are_no_result() {
         let output: syn::ReturnType = syn::parse_str("").expect("valid return type");
         assert_eq!(

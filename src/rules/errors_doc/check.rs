@@ -12260,4 +12260,684 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn closure_value_of_a_variant_call_needs_no_bullet_or_annotation() {
+        let source_text = concat!(
+            "pub enum Error { NotFound(u64) }\n",
+            "\n",
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::NotFound`] if the job is missing.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`wait`]'s errors.\n",
+            "pub fn run(id: u64) -> Result<(), Error> {\n",
+            "    wait(|| Error::NotFound(id))\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        let without_returned_directly = source_text.replace(
+            "/// ## Returned directly\n///\n/// * [`Error::NotFound`] if the job is \
+             missing.\n///\n",
+            "",
+        );
+        assert_eq!(checked(&without_returned_directly), Vec::<String>::new());
+    }
+
+    #[test]
+    fn constructor_closure_values_build_values_and_constructor_fns_stay_calls() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`wait`]'s errors.\n",
+            "pub fn ctor(id: u64) -> Result<(), Error> {\n",
+            "    wait(|| Error::not_found(id))?;\n",
+            "    wait(|| Wrapper(id))?;\n",
+            "    wait(|| Self::NotFound(id))?;\n",
+            "    wait(|| NotFound(id))?;\n",
+            "    wait(|| Error::Bad { id })?;\n",
+            "    wait(|| { return Error::NotFound(id); })\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:34: can't tell whether `Error::not_found` can fail: add \"* \
+                 [`Error::not_found`]'s errors.\" if it can, or declare the closure's return \
+                 type, as in `|..| -> T { .. }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn constructor_closure_values_of_async_blocks_let_closures_and_mapped_calls_build_values() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`wait`]'s errors.\n",
+            "pub fn by_async(id: u64) -> Result<(), Error> {\n",
+            "    wait(|| async move { Ctx::Job(id) })\n",
+            "}\n",
+            "\n",
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`wait`]'s errors.\n",
+            "pub fn by_name(id: u64, ids: &[u64]) -> Result<(), Error> {\n",
+            "    let _count = ids.iter().map(|other| Error::NotFound(*other)).count();\n",
+            "    let make = || Error::NotFound(id);\n",
+            "    wait(make)\n",
+            "}\n",
+            "\n",
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`wait`]'s errors, as [`Error::Wrap`].\n",
+            "pub fn mapped(id: u64) -> Result<(), Error> {\n",
+            "    wait(|| Ctx::Job(id)).map_err(Error::Wrap)?;\n",
+            "    wait(|| if id > 1 { Ctx::Job(id) } else { return Ctx::Idle; \
+             }).map_err(Error::Wrap)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn constructors_at_the_fns_own_sites_and_err_closure_values_keep_their_obligations() {
+        let source_text = concat!(
+            "/// Loads the step.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`wait`]'s errors.\n",
+            "pub fn load(id: u64) -> Result<(), Error> {\n",
+            "    wait(|| Step::Load(id))?;\n",
+            "    Step::Load(id)?;\n",
+            "    wait(|| Err(Error::NotFound(id)))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:19: `load` forwards errors from `Step::Load`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`Step::Load`]'s errors.\"",
+                "11:13: `load` returns [`Error::NotFound`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Error::NotFound`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn forward_bullet_for_a_variant_closure_value_is_still_a_format_finding() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`wait`]'s errors.\n",
+            "/// * [`Error::NotFound`]'s errors.\n",
+            "pub fn run(id: u64) -> Result<(), Error> {\n",
+            "    wait(|| Error::NotFound(id))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: \"[`Error::NotFound`]'s errors\" names a type, not a function; name the \
+                 function whose errors are forwarded, or write \"* [`Error::NotFound`] if ...\" \
+                 under `## Returned directly` for an error the fn returns",
+            ]
+        );
+    }
+
+    #[test]
+    fn catch_all_arm_mapped_under_a_question_mark_forwards_the_matched_call() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors, as [`Failure::Local`].\n",
+            "fn e() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),\n",
+            "        result => result.map_err(Failure::Local)?,\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn returned_directly_bullet_for_a_catch_all_arms_target_is_replaced_by_the_calls_bullet() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Failure::Local`] if the write fails.\n",
+            "fn e() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),\n",
+            "        result => result.map_err(Failure::Local)?,\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Failure::Local`] is what `e` maps `write`'s errors into; replace the \
+                 bullet with \"* [`write`]'s errors, as [`Failure::Local`].\" under `Forwarded \
+                 from calls`",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_as_clause_of_a_catch_all_arms_mapping_is_asked_for_at_the_bullet() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors.\n",
+            "fn e() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}\n",
+            "        result => result.map_err(Failure::Local)?,\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `e` maps errors from `write` into [`Failure::Local`], but its bullet has no \
+                 `as` clause; write \"* [`write`]'s errors, as [`Failure::Local`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_use_of_a_whole_value_arm_binding_forwards_the_matched_call() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors, as [`Failure::Local`].\n",
+            "fn block_arm(retries: u8) -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(error) if error.is_pipe() => {}\n",
+            "        result => {\n",
+            "            result.map_err(Failure::Local)?;\n",
+            "        }\n",
+            "    }\n",
+            "    match write() {\n",
+            "        Ok(()) => {}\n",
+            "        mut result if retries == 0 => {\n",
+            "            let last = result;\n",
+            "            last.map_err(Failure::Local)?;\n",
+            "        }\n",
+            "        _ => {}\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors, as [`Failure::Local`].\n",
+            "fn at_err() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Ok(()) => {}\n",
+            "        result @ Err(_) => return result.map_err(Failure::Local),\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors.\n",
+            "fn bare() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(error) if error.is_pipe() => {}\n",
+            "        result => { result?; }\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors.\n",
+            "fn returned() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(error) if error.is_pipe() => {}\n",
+            "        result => return result,\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors.\n",
+            "async fn ctx() -> anyhow::Result<()> {\n",
+            "    match write().await {\n",
+            "        Err(error) if error.is_pipe() => {}\n",
+            "        result => {\n",
+            "            result.context(\"writing\")?;\n",
+            "        }\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn plain_question_mark_catch_all_arm_reports_once_at_the_call() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`other`]'s errors.\n",
+            "fn single() -> Result<(), Failure> {\n",
+            "    other()?;\n",
+            "    match write() {\n",
+            "        Err(error) if error.is_pipe() => {}\n",
+            "        result => result?,\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:11: `single` forwards errors from `write`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`write`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_question_mark_catch_all_arm_after_an_arm_catching_every_error_still_forwards() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors.\n",
+            "fn e() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(_) => {}\n",
+            "        result => result?,\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn catch_all_arm_after_an_arm_catching_every_error_binds_no_call() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors, as [`Failure::Local`].\n",
+            "fn caught() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(_) => {}\n",
+            "        result => {\n",
+            "            result.map_err(Failure::Local)?;\n",
+            "        }\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`write`]'s errors\" names a function whose errors `caught` never forwards",
+                "12:43: `caught` returns [`Failure::Local`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Failure::Local`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn arm_binding_of_an_ok_only_subpattern_binds_no_call() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors, as [`Failure::Local`].\n",
+            "fn ok_only() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        result @ Ok(_) => {\n",
+            "            result.map_err(Failure::Local)?;\n",
+            "        }\n",
+            "        Err(_) => {}\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`write`]'s errors\" names a function whose errors `ok_only` never \
+                 forwards",
+                "11:43: `ok_only` returns [`Failure::Local`] directly, but `Returned directly` \
+                 has no bullet for it; add \"* [`Failure::Local`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn catch_all_arm_on_a_callee_that_cant_be_named_binds_no_call() {
+        let source_text = concat!(
+            "impl S {\n",
+            "    /// Runs.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Returned directly\n",
+            "    ///\n",
+            "    /// * [`Failure::Local`] if the write fails.\n",
+            "    fn unnamed(&self) -> Result<(), Failure> {\n",
+            "        match (self.f)() {\n",
+            "            Err(error) if error.is_pipe() => {}\n",
+            "            result => {\n",
+            "                result.map_err(Failure::Local)?;\n",
+            "            }\n",
+            "        }\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn arm_binding_shadowed_by_a_let_forwards_the_lets_call() {
+        let source_text = concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors.\n",
+            "fn e() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}\n",
+            "        result => {\n",
+            "            let result = flush();\n",
+            "            result?;\n",
+            "        }\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`write`]'s errors\" names a function whose errors `e` never forwards",
+                "13:19: `e` forwards errors from `flush`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`flush`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn tail_catch_all_arms_and_err_arm_forwarding_are_unchanged() {
+        let source_text = concat!(
+            "/// Removes the file.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`std::fs::remove_file`]'s errors.\n",
+            "/// * [`write`]'s errors.\n",
+            "fn remove(p: &Path) -> std::io::Result<()> {\n",
+            "    match write() {\n",
+            "        Ok(()) => {}\n",
+            "        Err(error) => return Err(error),\n",
+            "    }\n",
+            "    match std::fs::remove_file(p) {\n",
+            "        Err(e) if e.kind() == NotFound => Ok(()),\n",
+            "        r => r,\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn errors_section_of_an_async_fn_returning_nothing_is_stale() {
+        let source_text = concat!(
+            "/// Fails the job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "pub async fn fail(msg: String) {\n",
+            "    if let Err(e) = update(&msg).await {\n",
+            "        tracing::error!(error = ?e, \"failed\");\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            ["3:1: `fail` returns nothing, so it can't fail; remove its `# Errors` section",]
+        );
+    }
+
+    #[test]
+    fn errors_sections_of_unit_never_future_and_trait_fns_are_stale() {
+        let source_text = concat!(
+            "/// Stops.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Stopped`] if stopped.\n",
+            "fn unit() -> () {}\n",
+            "\n",
+            "/// Exits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Stopped`] if stopped.\n",
+            "fn never() -> ! {\n",
+            "    std::process::exit(1)\n",
+            "}\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "fn future() -> impl Future<Output = ()> + Send {\n",
+            "    async {}\n",
+            "}\n",
+            "\n",
+            "trait Job {\n",
+            "    /// Fails the job.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`update`]'s errors.\n",
+            "    fn fail(&self);\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "3:1: `unit` returns nothing, so it can't fail; remove its `# Errors` section",
+                "12:1: `never` never returns, so it can't fail; remove its `# Errors` section",
+                "23:1: `future` returns nothing, so it can't fail; remove its `# Errors` section",
+                "35:5: `fail` returns nothing, so it can't fail; remove its `# Errors` section",
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_sections_of_other_fns_returning_no_result_stay_unchecked() {
+        let source_text = concat!(
+            "/// Finds.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "fn option() -> Option<u8> { None }\n",
+            "\n",
+            "/// Finds.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "fn alias() -> Unit {}\n",
+            "\n",
+            "/// Polls.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "fn poll() -> Poll<Result<(), Error>> { Poll::Pending }\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "fn boxed() -> Pin<Box<dyn Future<Output = ()>>> { Box::pin(async {}) }\n",
+            "\n",
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "fn opaque() -> impl Future { async {} }\n",
+            "\n",
+            "/// Drains.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "fn other_output() -> impl Future<Output = Option<u8>> { async { None } }\n",
+            "\n",
+            "/// Does nothing.\n",
+            "fn plain() {}\n",
+            "\n",
+            "/// Does nothing.\n",
+            "///\n",
+            "/// # Errors:\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "fn misspelled() {}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn stale_section_finding_names_the_headers_level() {
+        let source_text = concat!(
+            "/// Fails the job.\n",
+            "///\n",
+            "/// ## Errors\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "pub fn fail(msg: String) {\n",
+            "    log(&msg);\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            ["3:1: `fail` returns nothing, so it can't fail; remove its `## Errors` section",]
+        );
+    }
 }
