@@ -3263,6 +3263,39 @@ mod tests {
     }
 
     #[test]
+    fn a_second_head_for_a_mapped_call_without_a_call_bullet_is_reported_for_removal() {
+        let heads = ["[`Error::A`] if a.", "[`Error::B`] if b."];
+        let method_mapped = "    self.store.load().map_err(|e| if e.is_a() { Error::A } else { \
+                             Error::B })?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&heads, &[], method_mapped)),
+            [
+                "7:1: [`Error::A`] is what `subject` maps `load`'s errors into; replace the \
+                 bullet with \"* [`<type>::load`]'s errors, as [`Error::A`] or [`Error::B`].\" \
+                 under `Forwarded from calls`, with the method's type or trait in place of \
+                 `<type>`",
+                "8:1: [`Error::B`] is what `subject` maps `load`'s errors into, which \"* \
+                 [`<type>::load`]'s errors, as [`Error::A`] or [`Error::B`].\" documents under \
+                 `Forwarded from calls`; remove the bullet, with the method's type or trait in \
+                 place of `<type>`",
+            ]
+        );
+        let path_mapped =
+            "    load().map_err(|e| if e.is_a() { Error::A } else { Error::B })?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&heads, &[], path_mapped)),
+            [
+                "7:1: [`Error::A`] is what `subject` maps `load`'s errors into; replace the \
+                 bullet with \"* [`load`]'s errors, as [`Error::A`] or [`Error::B`].\" under \
+                 `Forwarded from calls`",
+                "8:1: [`Error::B`] is what `subject` maps `load`'s errors into, which \"* \
+                 [`load`]'s errors, as [`Error::A`] or [`Error::B`].\" documents under `Forwarded \
+                 from calls`; remove the bullet",
+            ]
+        );
+    }
+
+    #[test]
     fn heads_for_a_mapped_or_forwarded_call_beside_its_call_bullet_are_reported() {
         let path_mapped = "    fetch_one().map_err(Error::Sql)?;\n    Ok(())";
         let sql_bullet = "[`fetch_one`]'s errors, as [`Error::Sql`].";
