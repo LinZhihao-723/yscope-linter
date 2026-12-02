@@ -605,6 +605,40 @@ its name or code.
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#42](https://github.com/y-scope/yscope-linter/issues/42) names the builder of an error whose body
+> the rule can't read with a `returned from` clause. This supersedes "any head under `Returned
+> directly` documents it" for a helper of another file and for a callable parameter. A run that
+> passed before may fail:
+>
+> * An error that a callable parameter, or a fn or an associated fn that the file doesn't declare,
+>   builds in `Err(..)`, `.ok_or(..)`, `.ok_or_else(f)`, `.ok_or_else(|| f(..))`, an `Err` arm or a
+>   `let` binding returned later requires ``[`T`] returned from `not_found` if ..`` for a parameter,
+>   or ``[`T`] returned from [`errors::not_found`] if ..`` for a fn, linked as a call bullet is. `T`
+>   is the fn's error type, or one of its variants, where the error leaves the fn without a
+>   conversion, the parameter's declared output type under a `?` or a conversion, and isn't checked
+>   for a fn there. An explicit conversion adds ``, as [`E`]`` after the clause. So
+>   ``[`ExecutorError`] if ..`` for `Err(ExecutorError::incompatible_version(..))` of a type of
+>   another file, ``[`Status`] if ..`` for `Err(Status::internal(..))`, and ``[`Error`] if ..`` for
+>   `Err(not_found())` are reported with the bullet to write, and a head that named another type,
+>   such as ``[`Other::Mongo`]`` for `not_found`, is stale beside the missing bullet.
+> * The file's `From` conversions no longer respell such an error: ``[`Error::Db`]`` for
+>   `Err(DbError::corrupted(1).into())` becomes
+>   ``[`DbError`] returned from [`DbError::corrupted`], as [`Error`]``.
+> * `.ok_or_else(f)` and `.ok_or_else(&f)` of a callable parameter or a fn of another file are no
+>   longer `errors-doc-opaque` sites: their error needs the bullet above, and an
+>   `allow(errors-doc-opaque)` on them is reported as unused (`LNT003`).
+> * `returned from` right after a head is reserved: free text such as
+>   ``[`Error::Empty`] returned from the cache`` is reported as a clause without a callable.
+> * A same-file fn, a `let` closure, a method such as `reader.corrupt(..)` and a `let f = T::ctor;`
+>   binding keep naming the error they build, or its type, and a `returned from` clause for one of
+>   them, or for a callable that builds no error the fn returns, is reported as stale.
+>
+> To migrate, re-spell each bullet as the findings suggest, and remove the suppressions reported as
+> unused. See [Builders the rule can't
+> read](docs/rules/errors-doc.md#builders-the-rule-cant-read) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >

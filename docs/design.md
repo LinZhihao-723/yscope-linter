@@ -1128,23 +1128,36 @@ status, position }`:
 * Heads joined by `or`, `and` or commas get `MultipleHeads`, and each is documented.
 * An `as` clause, `, as [` followed by targets joined by ` or `, gives `as_targets`. A target that
   isn't a linked path, such as `[..]`, gets `UnlinkedAsTarget`. What follows is free text.
+* `returned from` right after a single head (`RETURNED_FROM`, the two words after whitespace and
+  each followed by whitespace or the end, so a wrapped line still matches) is reserved:
+  `read_builder_bullet` reads the callable after it, a link or a one-segment code span, into a
+  `BuilderBullet { head, builder, is_code_span, as_targets, status, position }`, with an optional
+  `as` clause after the callable. Without such a callable, the bullet gets `UnnamedBuilder`, and
+  its head is a `Malformed` direct bullet, so it documents what it names with no other finding.
+  ``[`E`] if returned from ..`` is free text, and the clause isn't read after several heads.
 
-`read_call_bullet` reads a `Forwarded from calls` bullet into a `CallBullet { callee, as_targets,
-status, position }`: a link, or a one-segment code span, at the start (else `UnnamedCall`, with the
-bullet's one-segment code spans for a parameter suggestion), followed by `'s errors` (else
-`MalformedCallBullet`, whose `CalleeReference` keeps the code span), an optional `as` clause, and
-the end, a `.` or a comma with free text. Several callees get `MultipleCallees`, a type-like callee
-gets `ForwardNamesType`, and a link followed by a condition marker, a `:`, an `as` clause or nothing
-documents an error, which `read_direct_bullet` reads as misplaced. `read_call_bullets` reports a
-plain bullet after an `as` bullet with `CallBulletOrder`.
+`BuilderBullet`s are kept apart from `DirectBullet`s, in `ErrorsSection::builder_bullets`, so the
+twenty-odd readers of `direct_bullets` in the comparison, for coverage, stale heads, data heads,
+mapped heads and `anyhow` heads, never see them, and a builder bullet never documents a `Direct`
+error nor a plain head a `ReturnedFrom`, except as the old form that `check_builders` reports.
+
+`read_call_bullet` reads a `Forwarded from calls` bullet into a
+`CallBullet { callee, as_targets, status, position }`: a link, or a one-segment code span, at the
+start (else `UnnamedCall`, with the bullet's one-segment code spans for a parameter suggestion),
+followed by `'s errors` (else `MalformedCallBullet`, whose `CalleeReference` keeps the code span),
+an optional `as` clause, and the end, a `.` or a comma with free text. Several callees get
+`MultipleCallees`, a type-like callee gets `ForwardNamesType`, and a link followed by a condition
+marker, a `:`, an `as` clause, `returned from` or nothing documents an error, which
+`read_direct_bullet` reads as misplaced. `read_call_bullets` reports a plain bullet after an `as`
+bullet with `CallBulletOrder`.
 
 A bullet's `BulletStatus` is `Placed`, `Misplaced` (in the other subsection, which the comparison
 reports) or `Malformed` (with a format finding). Misplaced and malformed bullets document what they
 name, so the body's obligation isn't missing too, but get no other finding.
 
 The resulting `ErrorsSection` holds the header position and level, the shape, the first content
-position, the preamble prose, the subsection headers, the direct and call bullets, and the format
-findings.
+position, the preamble prose, the subsection headers, the direct, builder and call bullets, and the
+format findings.
 
 ### Symbol paths and matching
 
@@ -1418,6 +1431,9 @@ names itself through a shadowed `let` binding is visited once.
   doesn't await, the callee of every [possibly recursive](#callees) call, and each callable
   parameter that the body hands to a spawn fn by name. They only keep `Forwarded from calls`
   bullets from going stale.
+* `nested_builders`: the builder of every `ReturnedFrom` that would be recorded inside a nested
+  scope, such as the `on_missing` of a `tokio::spawn(async move { Err(on_missing()) })`. They only
+  keep builder bullets from going stale.
 * `mentions`: every expression path, call path, method path (qualified by its builder type, see
   [Query builders](#query-builders)) and struct-literal path, at any depth, other than the data
   mentions, plus `into_iter` and `next` for every `for` loop, the path of every macro that is a
@@ -1468,7 +1484,7 @@ and their obligations are dropped there.
 
 #### Obligations and spellings
 
-`ObligationKind` has five kinds:
+`ObligationKind` has six kinds:
 
 * `Direct { error, mapping }`: the body constructs `error`, or a traced task fails with it, and
   returns it. `mapping` is `Mapping::Converted { target }` for an explicit conversion, such as
@@ -1500,6 +1516,16 @@ and their obligations are dropped there.
   can't resolve which. A helper returns an error, not a `Result`, so it can't fail and is never a
   callee: `callee()` is [`None`] for it, as for `Direct`. `error_type` is the fn's own error type
   when the call is converted, or else the return type of the helper fns of the file, if they agree.
+* `ReturnedFrom { builder, error_type, mapping }`: the body returns an error that `builder` builds,
+  a callable whose body the scan can't read (`unread_builder`): a callable parameter, a `Local`
+  `CalleePath`, or a fn path that the file doesn't declare. It has no errors, no built errors and
+  no callee. `error_type` is the fn's own error type at an own return site without a conversion
+  (`is_own_return_site`: not a `?`, outside nested scopes and scopes being unwrapped, with no
+  `exit_adaptor`), or else the declared output type of a callable parameter
+  (`callable_param_error_type`: the one plain type path that every `Fn*` or `AsyncFn*` output of its
+  bounds agrees on, naming no type parameter of the fn, as `pass_through::output_type_path` reads
+  it), or `None`. `mapping` is the explicit conversion of the built value, unless the error is of
+  its target type already, and an `exit_adaptor` maps it as it maps a `Direct` (`exit_mapping`).
 
 `error` and `callee` are `Spellings`: the paths that may document them, the primary one (used in
 messages) first, plus the error type of the value when the expression names it.
@@ -1507,8 +1533,11 @@ messages) first, plus the error type of the value when the expression names it.
 * A variant, also one built around other values, such as
   `Err(CacheError::Internal(InternalError::X))`, is spelled as itself, `CacheError::Internal`, with
   error type `CacheError`: `classify_constructor` never reads a variant's arguments.
-* A constructor call `T::ctor(..)`, such as `Error::not_found(id)`, is spelled `T`, then `T::Ctor`,
-  then `T::ctor`, with error type `T`. `constructor_spellings` spells both kinds of call, for
+* A constructor call `T::ctor(..)` of a constructor fn that the file declares, such as
+  `Error::not_found(id)`, is spelled `T`, then `T::Ctor`, then `T::ctor`, with error type `T`. One
+  of another file is a `ReturnedFrom` in a building position, as [Error
+  expressions](#error-expressions) describes, and keeps these spellings elsewhere, such as in a
+  mapper or a `let f = T::ctor;` binding. `constructor_spellings` spells both kinds of call, for
   `classify_constructor` and for the data walk below, and `struct_literal_spellings` spells a struct
   literal. So `` [`serde::de::Error::custom`] `` documents
   `D::Error::custom(..)`.
@@ -1599,9 +1628,14 @@ the statement:
   `let open = || Store::open(p);`. A call of a helper that doesn't resolve, such as
   `let error = self.error_here(kind);`, keeps the helper and its error type in
   `helper_error_bindings`, so `Err(error)` is that helper's `HelperError`, and is a call binding
-  too, since the helper may return a `Result`. A call of a constructor fn of a type, such as
-  `let handle = Handle::new(..);`, is also a call binding, since the scan can't tell an error built
-  in place from a `Result`, so a tail `handle` forwards `Handle::new`.
+  too, since the helper may return a `Result`. A call of a builder whose body the scan can't read,
+  such as `let error = errors::too_large(9);` or `let e = Status::internal(..);`, also goes in
+  `unread_builder_bindings`, so `Err(error)` is a `ReturnedFrom`. The entry sits beside the
+  `error_bindings` or `helper_error_bindings` one, which a `.map_err(|_| e)` mapper still reads, and
+  is dropped with the name's other bindings when the name is rebound, shadowed or assigned. A call
+  of a constructor fn of a type, such as `let handle = Handle::new(..);`, is also a call binding,
+  since the scan can't tell an error built in place from a `Result`, so a tail `handle` forwards
+  `Handle::new`.
 * A future wrapper (`future_wrapper_operand`) around the name's own binding, as in
   `let fut = std::pin::pin!(fut);`, unless the `let` has an `else`, keeps the task that the name is
   a handle of, traced or not, the call that the name is bound to, or the callable parameter of that
@@ -1744,6 +1778,18 @@ An `Err(arg)` in a return position then records:
 * For a helper call given such a name (`Err(classify(e))`, `Err(self.classify(chunk, e).await)`),
   what `record_err_helper_call` records: a pass-through helper forwards the call and returns its
   built errors directly, and any other helper maps the call's error, as described next.
+* A `ReturnedFrom` (`record_returned_from`) for an `arg` that `unread_builder` takes, after
+  conversions, `.await`, parentheses and `.clone()`, as a call of a builder whose body the scan
+  can't read, or as a name of `unread_builder_bindings`. `unread_builder_path` takes a callable
+  parameter that no binding shadows (`callable_param_callee`), and a `CallForm::Path` callee whose
+  last segment isn't UpperCamelCase and that the file doesn't declare (`is_declared_in_file`, by
+  spelling: a free fn in scope for one segment, an `impl` or trait fn of the fn's own type for a
+  name of `Self`, one owned by `T` for an UpperCamelCase `T`, and a free fn anywhere in the file for
+  a module qualifier). Local bindings, `let` closures and `let` fn paths are `CallForm::Local`,
+  type-parameter paths are `Generic`, and methods aren't paths, so all keep their old reading. It
+  comes before `builds_own_error` and `classify_error`, so it records neither a `Direct` nor an
+  opaque site, and after the `err_binding_calls` forms, so `Err(f(e))` given an `Err(e)` binding
+  still maps the call's error.
 * The errors of a resolved error-building helper (`Err(invalid(path))`) or of an error factory
   (`Err(too_large())`) are `Direct` too. The helper can't fail, so it is never suggested or accepted
   as a `Forwarded from calls` target. A factory whose body is a conversion
@@ -1891,12 +1937,15 @@ An opaque site below is recorded in `opaque_sites`:
    conversion (`x.into()`, `Into::into(x)`, `X::from(x)`): classify `x`. A converted value that
    isn't a call is an opaque site, so a tail `r.into()` never suggests forwarding `into`.
 4. `Err(e)`: as in [Error expressions](#error-expressions). `Ok(..)` and `Some(..)` give nothing.
-5. `.ok_or(e)` and `.ok_or_else(|..| e)`: `Direct` for the errors of the argument or the closure
-   body, also for a call of an error factory or a factory named as the argument
-   (`.ok_or_else(too_large)`), and an error-shaped opaque site for an unknown or a value branch. An
-   all-unknown argument or argument-less closure body that `helper_callee` takes as a helper call
-   is a `HelperError` instead (`record_helper_error`), as for `Err(..)`. A literal closure body
-   (`|| 0`) records nothing. The receiver is an `Option` and is not forwarded.
+5. `.ok_or(e)` and `.ok_or_else(|..| e)`: a `ReturnedFrom` for an `e` of a builder whose body the
+   scan can't read, as for `Err(e)`, also as the tail of an argument-less closure or as a path
+   argument, after `&` (`.ok_or_else(not_found)`, `.ok_or_else(&not_found)`), which is then no
+   opaque site. Otherwise, `Direct` for the errors of the argument or the closure body, also for a
+   call of an error factory or a factory named as the argument (`.ok_or_else(too_large)`), and an
+   error-shaped opaque site for an unknown or a value branch. An all-unknown argument or
+   argument-less closure body that `helper_callee` takes as a helper call is a `HelperError` instead
+   (`record_helper_error`), as for `Err(..)`. A literal closure body (`|| 0`) records nothing. The
+   receiver is an `Option` and is not forwarded.
 6. `.map_err(f)` on a receiver whose callee is `c`, as `callee_of` finds it after peeling the
    receiver's adaptors:
    * A conversion mapper (`Into::into`, `From::from`, `X::from`, or a closure whose body is `e`,
@@ -2470,13 +2519,14 @@ cases:
   error-shaped, for the same reason.
 
 The sites that the scan attributes record none: a call under an unresolved mapper is an
-`EitherUnknown`, an `Err(..)` of a helper whose errors are all unknown is a `HelperError`, a traced
-task's join error is a `Direct` error, also under a timeout, and its result, also bound with `let`
-or by the `Ok(r)` of a timeout, is what the task runs, a literal or a message built in place
-(`Err(())`, `Err(format!(..))`, `Err("..".to_owned())`) has no error to name, an operator expression
-returned in `Err(..)` is a `Direct` error of the fn's own type, a binding of a value that is always
-`Ok(..)` or of a plain block is in `in_place_bindings`, and a `.clone()` of an error built in place
-is the error.
+`EitherUnknown`, an `Err(..)` of a helper whose errors are all unknown is a `HelperError`, an
+`Err(..)`, `.ok_or(..)` or `.ok_or_else(..)` of a builder whose body the scan can't read, also one
+named in `.ok_or_else(f)`, is a `ReturnedFrom`, a traced task's join error is a `Direct` error, also
+under a timeout, and its result, also bound with `let` or by the `Ok(r)` of a timeout, is what the
+task runs, a literal or a message built in place (`Err(())`, `Err(format!(..))`,
+`Err("..".to_owned())`) has no error to name, an operator expression returned in `Err(..)` is a
+`Direct` error of the fn's own type, a binding of a value that is always `Ok(..)` or of a plain
+block is in `in_place_bindings`, and a `.clone()` of an error built in place is the error.
 
 The sites are kept in a `BTreeMap` by position. A position visited again keeps the record of the
 shallower depth, so the site of an in-place closure or an awaited async block is at the fn's depth,
@@ -2697,9 +2747,10 @@ Reverse checks find stale documentation, for placed bullets only:
     mapping). The head is kept, since the path may be
     an `Err` assigned and returned later, a `break` value, an error handed to a call, a carrier or
     an unparsed macro, or an error built in a closure that a chain returns.
-  * `ErrorData(error)`: only data mentions of built errors match. The bullet is reported as naming
-    data of `error`, the first built error in obligation order whose paths hold the outermost built
-    constructor of the first matching data mention.
+  * `ErrorData(head)`: only data mentions of built errors match. The bullet is reported as naming
+    data of `head`, the primary spelling of the first built error in obligation order whose paths
+    hold the outermost built constructor of the first matching data mention, or `Type` for a
+    `ReturnedFrom` of a constructor fn `Type::ctor` of another file whose call holds it.
   * `Unmentioned`: nothing matches, and the bullet gets the stale finding.
 
   No opaque site or unresolved mapper keeps a head: what an unresolved mapper builds is documented
@@ -2733,6 +2784,39 @@ Reverse checks find stale documentation, for placed bullets only:
 
 Messages quote a call bullet's reference as written, a link or a code span
 (`CallBullet::reference`).
+
+`check_builders` checks the `ReturnedFrom` obligations against `ErrorsSection::builder_bullets`,
+after the obligation loop, whose `ReturnedFrom` arm does nothing, and before the stale passes, so
+that the direct bullets it reports are in `reported_directs` when they run. Its own state is a
+`BuilderCheck`: the builder bullets that name a builder of the body (`named`), that document one
+(`used`) and that have a finding (`reported`), and the direct bullets taken in the old form
+(`adopted_directs`).
+
+* `names_builder` matches a bullet with an obligation's builder: a code span of the same name for a
+  callable parameter, and for a fn path, `documents_callee` with the bullet's resolved path, a link
+  or a code span, as for a call bullet.
+* `documents_builder`: a bullet that names the builder documents it when it is misplaced or
+  malformed, or when its head fits (`fits_builder_head`: the type or one of its variants by
+  `names_type_or_variant`, or any head for an unknown type) and its `as` clause fits
+  `mapping_requirement(mapping)`, which also makes `anyhow` fns take none.
+* `check_undocumented_builder` handles an obligation that no bullet documents. With bullets that
+  name its builder, the first one that documents nothing and has no finding gets a head or an `as`
+  finding (`builder_mismatch_finding`), and else the obligation is missing. Without them, it takes
+  the first placed builder bullet that names no builder of the body or a nested one and whose head
+  fits, reported for its clause; else the first direct bullet in the old form (`old_builder_bullet`:
+  not adopted, paired, reported, nor in `mapped` or `callee_heads`, with a head that fits the
+  error's type, the fn's own error type or a variant of either, or anything for an unknown type),
+  reported with the clause to add if it is placed and silently taken otherwise; else it is missing.
+* `builder_bullet_findings` then reports the builder bullets without a finding: a misplaced one, a
+  placed one that names no builder of the body nor a nested builder (`BodyFacts::nested_builders`)
+  as stale, one that names a fn in a code span, told to link it, and one with an `as` clause in an
+  `anyhow` fn, with `anyhow_as_message`.
+
+The suggestion (`builder_suggestion`) is ``* [`<head>`] returned from <callable><as> if ...``, with
+the `error_type`, else the parent of a `Type::ctor` builder, else `<type>` and a hint; a code span
+for a callable parameter and a link with `CalleePath::suggested` otherwise; and the `as` clause of
+`mapping_requirement`. `describe_built` shares `describe_mapping` with `describe_direct`, so a
+conversion reads ", converted into [`E`]" in both.
 
 Misplaced bullets are reported at the bullet with the subsection they belong to, unless a placement
 reported them. A misplaced head under `Forwarded from calls` that pairs with no error but names a
@@ -3500,6 +3584,13 @@ Errors the scan can't attribute:
   variant. A resolved mapper's targets are only the errors it builds (`resolve_helper` keeps a
   passed-on parameter as a value, which `into_resolved_errors` drops), so a mapper that hands most
   errors back unchanged still requires exactly its built errors as `as` targets.
+* Whether the file declares a builder (`is_declared_in_file`) is decided by the call's spelling: a
+  derived, trait-provided or macro-generated `Type::default()` of a type of the file is a
+  `ReturnedFrom`, and `module::f(..)` is a helper whenever the file has a free fn `f` anywhere. A
+  method that builds an error, a `T::new()` of a type parameter, a `let f = Type::ctor;` binding and
+  a same-file helper or `let` closure that calls a builder of another file keep their old reading,
+  including the any-head `HelperError`. A builder bullet in a trait method declaration's contract
+  isn't compared, since `contract_findings` reads `direct_bullets` only.
 * `From` conversions declared in another file aren't resolved. A variant converted into a wrapper
   enum by `.into()` or `?` is the inner variant, and a forwarded call's converted error is a
   `Forward` of the callee.

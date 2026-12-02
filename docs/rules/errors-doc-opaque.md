@@ -181,6 +181,10 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
 * A call of an [error factory](errors-doc.md#what-builds-an-error) in `Err(..)`, `.ok_or(..)` or
   `.ok_or_else(|| ..)`, and a factory named in `.ok_or_else(..)`:
   `let too_large = || Error::TooLarge { max }; x.ok_or_else(too_large)?`.
+* A call of a [builder that `errors-doc` can't read](errors-doc.md#builders-the-rule-cant-read), a
+  callable parameter or a fn of another file, in `Err(..)`, `.ok_or(..)` or `.ok_or_else(|| ..)`,
+  and such a builder named in `.ok_or_else(..)`, also by reference: `x.ok_or_else(not_found)?`,
+  `x.ok_or_else(&not_found)?`, `x.ok_or_else(errors::missing)?`.
 * A literal or a message built in place: `Err(())`, `Err(false)`, `x.ok_or(())?`,
   `Err(format!(..))`, `Err("closed".to_owned())`.
 * The forwarding arms of a `match` or an `if let` on a call, or on a variable bound to one, also
@@ -411,10 +415,12 @@ The rule is new and runs by default. To migrate a workspace:
 
 `errors-doc` traces the sources of more sites than it used to: a task handle run by a timeout, a
 plain block or a value that is always `Ok(..)` bound with `let`, a type's constructor fn bound with
-`let`, an operator expression returned in `Err(..)`, the `Ok(r)` of a timeout, a bound task result
-and a `context()` call that isn't anyhow's. The confirmations of those sites are then reported as
-unused (`LNT003`), and a `## Forwarded from values` subsection that only they needed, such as one
-that said there are none, as unneeded: remove both, and add the bullets that `errors-doc` asks for.
+`let`, an operator expression returned in `Err(..)`, the `Ok(r)` of a timeout, a bound task result,
+a `context()` call that isn't anyhow's, and a callable parameter or a fn of another file named in
+`.ok_or_else(..)`, whose error a [`returned from` bullet](errors-doc.md#builders-the-rule-cant-read)
+documents. The confirmations of those sites are then reported as unused (`LNT003`), and a
+`## Forwarded from values` subsection that only they needed, such as one that said there are none,
+as unneeded: remove both, and add the bullets that `errors-doc` asks for.
 
 ## Known limits and when to suppress
 
