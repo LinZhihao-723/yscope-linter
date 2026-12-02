@@ -2539,7 +2539,7 @@ finding. When no call bullet exists for a `Forward`, an `Either` or an `EitherUn
 well-formed head in either subsection that pairs with its callee in `callee_heads` and with no error
 is a callee placement (`record_callee_placement`), with the call bullet that replaces it.
 
-Before the obligations are checked, `check_inner_first_bullets` finds the inner-first bullets: a
+Before the obligations are checked, `report_inner_first_bullets` finds the inner-first bullets: a
 placed direct bullet with an `as` clause whose head pairs with nothing in `directs`, `mapped` or
 `callee_heads`, and which documents no `HelperError` (`bullets_of_error_type`), gets one finding
 for each `Direct` error that an `as` target names by `paths_match`, such as
@@ -3374,8 +3374,8 @@ Matching:
 * An inner-first bullet for an error that a closure passed to a call builds and the call's adaptor
   maps, ``[`Inner::X`], as [`Error::A`]`` for
   `retry(|| Err(Outer::V(Inner::X))).map_err(Error::A)?`, names the mapping's target in its `as`
-  clause, not the error, so `check_inner_first_bullets` doesn't match it. The error is missing at the closure's `Err`, and the bullet is silent while the
-  body mentions its head.
+  clause, not the error, so `report_inner_first_bullets` doesn't match it. The error is missing at
+  the closure's `Err`, and the bullet is silent while the body mentions its head.
 * A call of a closure's own parameter inside a closure that is part of the fn
   (`let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`) is a forward of `cb`, since
   `path_callee` names any called path, which no bullet can link.

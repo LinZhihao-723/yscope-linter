@@ -180,7 +180,7 @@ impl FnCheck<'_, '_> {
     ///   describes.
     /// * A well-formed bullet that pairs with nothing and whose `as` clause names a `Direct` error
     ///   is reported once for each such error, which is then documented, as
-    ///   [`Self::check_inner_first_bullets`] describes.
+    ///   [`Self::report_inner_first_bullets`] describes.
     ///
     /// `Forwarded from calls`, whose bullets are paired by their callees:
     ///
@@ -220,7 +220,7 @@ impl FnCheck<'_, '_> {
         let obligations = unique_obligations(&self.facts.obligations);
         let coverage = self.coverage(&obligations);
         let mut state = CheckState::default();
-        self.check_inner_first_bullets(&obligations, &coverage, &mut state);
+        self.report_inner_first_bullets(&obligations, &coverage, &mut state);
         for (obligation_index, obligation) in obligations.iter().enumerate() {
             self.check_obligation(obligation_index, obligation, &coverage, &mut state);
         }
@@ -340,13 +340,13 @@ impl FnCheck<'_, '_> {
             .collect()
     }
 
-    /// Checks the well-formed direct bullets whose `as` clause names a `Direct` error, such as
+    /// Reports the well-formed direct bullets whose `as` clause names a `Direct` error, such as
     /// ``[`Inner::X`], as [`Outer::V`]`` for `Err(Outer::V(Inner::X))`, while their head pairs with
     /// no error, mapped error or callee, and documents no `HelperError`. Each such bullet gets a
     /// finding for each error its `as` clause names, which asks for the error's outermost
     /// constructor as the head, and is recorded as reported in `state`. The errors are recorded as
     /// respelled, so that they aren't also missing.
-    fn check_inner_first_bullets(
+    fn report_inner_first_bullets(
         &self,
         obligations: &[&Obligation],
         coverage: &Coverage,
