@@ -98,12 +98,42 @@ These fns are checked:
 * Trait method declarations without a body, whose section is a contract. See [Trait method
   declarations](#trait-method-declarations).
 
+A fn of any of these kinds whose return type shows that it can't fail has no errors to document, so
+its `# Errors` section is stale: no return type, `()` or `!`, and an `impl Future<Output = ..>` of
+one of these, so also an `async fn` without a return type. The section gets one finding at its
+header, and nothing in it is read:
+
+```rust
+/// Fails the job.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`update`]'s errors.
+pub async fn fail(msg: String) {
+    if let Err(e) = update(&msg).await {
+        tracing::error!(error = ?e, "failed");
+    }
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:3:1: DOC002 errors-doc: `fail` returns nothing, so it can't fail; remove its `# Errors` section
+```
+
+A fn that returns `!` never returns, so it can't fail either. Describe in prose what such a fn does
+with the errors it handles, such as logging them, outside an `# Errors` section.
+
 These fns are not checked:
 
-* A fn without an `# Errors` section. A docstring whose header is `# Errors:`, with a colon, gets a
-  finding that asks for `# Errors`.
-* A fn whose return type isn't a `Result` path, such as `Option<T>`, an alias that doesn't end with
-  `Result` (`Fallible<T>`), `Pin<Box<dyn Future<..>>>` or `Poll<Result<..>>`.
+* A fn without an `# Errors` section. A docstring of a fn that returns a `Result` whose header is
+  `# Errors:`, with a colon, gets a finding that asks for `# Errors`.
+* A fn whose return type is neither a `Result` path nor one of those above, such as `Option<T>`, an
+  alias that doesn't end with `Result` (`Fallible<T>`), an alias of `()`,
+  `Pin<Box<dyn Future<..>>>`, an `impl Future` without an `Output`, or `Poll<Result<..>>`. Syntax
+  can't tell what these carry.
 * Test code, if the rule skips it: with `--skip-tests` or a list that names the rule, such as
   `--skip-tests=errors-doc`, or with `skip-tests = true` or such a list in the [`Cargo.toml`
   settings](../../README.md#settings):
@@ -1136,12 +1166,19 @@ mapping, and each bullet there must name a function whose errors the body forwar
   `let e = match call() { Ok(v) => return Ok(v), Err(e) => e };`, when `Err(e)` returns it later.
 * A binding of a `match` that keeps the call's `Result` and diverges otherwise, such as
   `let r = match call() { Err(e @ Error::A) => return Err(e), r => r };`, which binds `call`.
-* A catch-all arm of a `match` on a call, or on a binding of one, that returns its binding in a
-  return position, such as
-  `match fs::remove_file(p) { Err(e) if e.kind() == NotFound => Ok(()), r => r }` at the fn's tail,
-  or `r => r?` anywhere. After an arm without a guard that takes every error, such as `Err(_)` or
-  `Err(e)`, the catch-all arm only sees `Ok` values, so it forwards nothing, and its binding is no
-  error source. The same holds for the `match` of a `let` that keeps the call's `Result`.
+* A name that an arm of a `match` on a call, or on a binding of one, binds to the whole matched
+  value, which is bound to the call like a `let` binding of it: a catch-all arm `r`, also `mut r`,
+  `ref r` or with a guard, as in `r if c`, and `r @ <subpattern>`, unless the subpattern matches
+  only `Ok` values, such as `r @ Ok(_)`. Each use of the name in the arm forwards the call as a use
+  of a `let` binding does, with the adaptor at the use peeled: `r` in a return position, such as
+  `match fs::remove_file(p) { Err(e) if e.kind() == NotFound => Ok(()), r => r }` at the fn's
+  tail, `r?`, `r.map_err(Failure::Local)?`, `r.context(..)?` and `let o = r; o?`. A `let` in the
+  arm that binds the name again binds what it binds instead. After an arm without a guard that
+  takes every error, such as `Err(_)` or `Err(e)`, the arm only sees `Ok` values, so its name is
+  bound to no call and is no error source. A plain `r => r?` arm is the exception: it forwards the
+  call there too, and is reported at the call, not at its `?`. The same holds for the `match` of a
+  `let` that keeps the call's `Result`. The names that an `if let` or a `while let` binds aren't
+  bound to the call.
 * `.clone()` of a call or of a binding of one: `let r = call(); r.clone()?`.
 * A method of `self` that the file defines, even when its name is a value method's, such as
   `self.expect(b':')?`, and an awaited `.collect()`, such as `body.collect().await?`.
@@ -1265,6 +1302,32 @@ example.rs:14:24: DOC002 errors-doc: `load_record` forwards errors from `load`, 
 ```
 
 `check(id)?` runs with the block, so its bullet is required, and `size?` needs none.
+
+The name of a catch-all arm, used under an adaptor:
+
+```rust
+/// Runs.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`write`]'s errors.
+fn e() -> Result<(), Failure> {
+    match write() {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        result => result.map_err(Failure::Local)?,
+    }
+    Ok(())
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: `e` maps errors from `write` into [`Failure::Local`], but its bullet has no `as` clause; write "* [`write`]'s errors, as [`Failure::Local`]."
+```
+
+With ``* [`write`]'s errors, as [`Failure::Local`].``, the fn passes.
 
 The `Ok(r)` of a timeout:
 
@@ -2078,6 +2141,37 @@ the called fn, and a call whose declared return type isn't a `Result` is no exit
   output, such as `build: impl FnOnce() -> HookContext`, `F: FnOnce() -> HookContext`, inline or in
   the `where` clause, or `notify: &dyn Fn(u64)`, also behind `&`, `Box` or `Pin`.
 
+A constructor builds a value, so it is no exit either, and needs no bullet and no annotation: a
+call of a variant or a tuple struct, whose path's last segment is in upper camel case other than
+`Ok`, `Some` and `Err`, such as `|| Error::NotFound(id)`, `|| Self::NotFound(id)` or
+`|| Wrapper(id)`, a variant path and a struct literal. These are the constructors that [What builds
+an error](#what-builds-an-error) reads by their spelling. A constructor fn such as `Type::new(..)`
+stays a call, read by its declared return type as below:
+
+```rust
+/// Waits.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`wait`]'s errors.
+pub fn run(id: u64) -> Result<(), Error> {
+    wait(|| Error::NotFound(id))?;
+    wait(|| Error::not_found(id))
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:10:20: DOC002 errors-doc: can't tell whether `Error::not_found` can fail: add "* [`Error::not_found`]'s errors." if it can, or declare the closure's return type, as in `|..| -> T { .. }`, if it can't
+```
+
+The first closure builds `Error::NotFound`, so it adds nothing. A variant call that the closure
+awaits, a call under an error adaptor in the closure, such as `|| Step::Load(id).map_err(..)`, and
+a variant call at the fn's own tail or `?` stay calls, as below. `|| Err(Error::NotFound(id))`
+returns the error, as any `Err(..)` does.
+
 A closure value is the value of a closure or an async block, through blocks, `if` and `match`, or a
 `return` value in the closure. An `async fn` of the file or an `AsyncFn*` parameter that the value
 awaits, also behind a [future wrapper](#future-wrappers), is read by its declared output, as in
@@ -2097,8 +2191,9 @@ call that may call several fns of the file, such as two `#[cfg(..)]` variants of
 an exit unless all of them are declared to return no `Result`. Trait methods and trait impl
 methods are never read this way, since an inherent fn of another file may be the one called. A
 call of a fn of another file, a method on another receiver, such as `other.hook_context(id)`, and
-a macro can't be read at all. The rule assumes no naming convention: `Type::new(..)`,
-`Type::default()` and other constructors are calls like any other.
+a macro can't be read at all. Besides the spelling of a constructor above, the rule assumes no
+naming convention: `Type::new(..)`, `Type::default()` and other constructor fns are calls like any
+other.
 
 A closure that declares a return type that isn't a `Result`, such as
 `|| -> HookContext { HookContext::job(job_id) }`, has no exits, so it isn't unwrapped, and a bullet
@@ -3277,6 +3372,8 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
+| `` `f` returns nothing, so it can't fail; remove its `# Errors` section `` | An `# Errors` section on a fn that returns nothing: no return type, `()`, or an `impl Future` of `()`, such as an `async fn` without a return type. See [Which fns are checked](#which-fns-are-checked). The `#`s are the header's level. | Remove the section, and describe in prose what the fn does with the errors it handles. |
+| `` `f` never returns, so it can't fail; remove its `# Errors` section `` | The same, for a fn that returns `!` or an `impl Future` of `!`. | The same. |
 | `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, or document the call that returns it under `Forwarded from calls` `` | See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Document the call that returns it, or remove the bullet. |
 | `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `f` forwards carries it, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if the error leaves the fn through the site. |
 | `` [`I::X`] names data of [`E::V`], which is the head of the error that `f` builds; remove the bullet `` | A head that names only values inside an error that the fn builds, such as ``[`Inner::X`]`` for `Err(Outer::V(Inner::X))`. See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Remove the bullet, and name the value in the free text of the error's bullet if it helps. |
@@ -3585,6 +3682,22 @@ bullet](#the-as-clause), and from taking no `as` clause in [`anyhow` fns](#anyho
   becomes ``[`tokio::task::JoinError`] if ..``. A trait method declaration that returns an
   `anyhow::Result` drops them from its contract too.
 
+A section may also get new findings from reading [constructor closure values](#closure-values) as
+values, from binding the names of `match` arms to the matched call, as [What
+forwards](#what-forwards) describes, and from checking [fns that can't
+fail](#which-fns-are-checked):
+
+* Remove an `allow(errors-doc)` on a closure whose value is a constructor, such as
+  `|| ClientError::QueryJobNotFound(id)`, which is now reported as unused.
+* For an arm whose name binds the matched call and is used under an adaptor, such as
+  `result => result.map_err(Failure::Local)?`, replace the `Returned directly` head for the
+  adaptor's target, such as ``[`Failure::Local`] if ..``, with the call's bullet and its `as`
+  clause, ``[`write`]'s errors, as [`Failure::Local`].``, beside the call's other ways if it has
+  any. Remove an `allow(errors-doc-opaque)` on such a use, which is now reported as unused, and
+  `## Forwarded from values` if nothing else needs it.
+* Remove the `# Errors` section of a fn that returns nothing or never returns, and describe in prose
+  what it does with the errors it handles, if that helps.
+
 ## Known limits and when to suppress
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
@@ -3838,6 +3951,25 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   `|| HookContext::from(id)` adds nothing.
 * The finding of a closure value is at its call in the closure, so a statement-level
   `allow(errors-doc)` that covers it covers the outer call's findings too.
+* A call of a path whose last segment is in upper camel case is read as a constructor by its
+  spelling, so as a closure's value it is no exit, without a finding, also when it calls a fn named
+  in upper camel case, a `const` fn pointer such as `HOOK(id)`, or a variant of an enum that wraps
+  a `Result`.
+* A constructor inside another call, such as `|| Box::new(Error::NotFound(id))`, is read as a call
+  whose return type the rule can't read. Declare the closure's return type.
+* The names that an `if let` or a `while let` binds, and the name of an `r @ Ok(..)` arm, aren't
+  bound to the matched call, so their uses keep their own reading: under an adaptor that builds
+  errors, the adaptor's target is returned directly, and a plain use is an opaque site. So are the
+  uses of an arm's name when the rule can't name the matched callee, as in
+  `match (self.f)() { .. }`.
+* After an arm that takes every error, a plain `r => r?` arm still forwards the matched call, while
+  any other use of `r` is no error source.
+* A bare name pattern, such as `CLOSED => ..`, is read as a binding of the whole value, even when it
+  names a constant or a unit variant.
+* Only a missing return type, `()`, `!` and an `impl Future` of one of them show that a fn can't
+  fail. An alias of `()`, a boxed future such as `Pin<Box<dyn Future<Output = ()>>>` and an
+  `impl Future` without an `Output` aren't checked, and neither is a misspelled `# Errors:` header
+  on such a fn.
 
 When the rule is wrong for a fn, suppress it with a reason, rather than bending the docstring. A
 user-facing facade over private items, such as a public fn that forwards a crate-private client

@@ -184,9 +184,11 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
 * A literal or a message built in place: `Err(())`, `Err(false)`, `x.ok_or(())?`,
   `Err(format!(..))`, `Err("closed".to_owned())`.
 * The forwarding arms of a `match` or an `if let` on a call, or on a variable bound to one, also
-  through `&`: a catch-all `r => r?`, or `r => r` in a return position while no earlier arm such
+  through `&`: a catch-all `r => r?`, any use of the name of a `match` arm that binds the whole
+  value, which forwards the call as a use of a `let` binding of it does, while no earlier arm such
   as `Err(_)` takes every error, such as
-  `match fs::remove_file(p) { Err(e) if e.kind() == NotFound => Ok(()), r => r }`, and
+  `match fs::remove_file(p) { Err(e) if e.kind() == NotFound => Ok(()), r => r }` or
+  `r => { r.context("writing")?; }`, as [What forwards](errors-doc.md#what-forwards) describes, and
   `Err(e) => return Err(e)`, also with `e @ Pat`, a guard, a conversion, `.clone()` or `?`, or under
   an anyhow context such as `Err(e.context(..))` or `Err(e).with_context(..)`. Any other method of
   the error, such as `Err(e.in_archive(..))`, maps the call's error.

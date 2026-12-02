@@ -548,6 +548,32 @@ its name or code.
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#40](https://github.com/y-scope/yscope-linter/issues/40) reads a constructor closure value as a
+> value, binds the name of a `match` arm to the matched call, and reports an `# Errors` section on a
+> fn that can't fail. A run that passed before may fail:
+>
+> * A closure whose value calls a variant or a tuple struct, such as `|| Error::NotFound(id)`, is no
+>   exit, like a variant path or a struct literal, so an `allow(errors-doc)` that covered its
+>   "can't tell whether `Error::NotFound` can fail" finding is reported as unused. A constructor fn
+>   such as `Type::new(..)` stays a call.
+> * The name of a `match` arm that binds the whole matched call, such as `result` of
+>   `result => result.map_err(Failure::Local)?`, is bound to the call like a `let` binding of it, so
+>   each use forwards the call with the adaptor at the use. So that arm requires
+>   ``[`write`]'s errors, as [`Failure::Local`].`` for `match write() { .. }`, where
+>   ``[`Failure::Local`] if ..`` under `Returned directly` passed, and an `allow(errors-doc-opaque)`
+>   on a use such as `result => { result?; }` or `result => return result` is reported as unused.
+> * A fn that returns nothing, `()`, `!`, or an `impl Future` of one of these, such as an
+>   `async fn` without a return type, can't fail, so its `# Errors` section is reported:
+>   "`fail` returns nothing, so it can't fail; remove its `# Errors` section".
+>
+> To migrate, remove the unused suppressions and the sections of fns that can't fail, and replace a
+> mapper target's head with the call's bullet, as the findings suggest. See
+> [Closure values](docs/rules/errors-doc.md#closure-values),
+> [What forwards](docs/rules/errors-doc.md#what-forwards),
+> [Which fns are checked](docs/rules/errors-doc.md#which-fns-are-checked) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >
