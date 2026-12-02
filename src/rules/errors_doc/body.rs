@@ -665,7 +665,8 @@ struct Callee {
     passed_scopes: Vec<PassedScope>,
 
     /// What the declared return type of the called fn tells, as [`BodyScanner::path_return`] and
-    /// [`BodyScanner::self_method_return`] find it.
+    /// [`BodyScanner::self_method_return`] find it, or no `Result` for a call of a variant or a
+    /// tuple struct, as [`BodyScanner::path_callee`] decides.
     declared_return: DeclaredReturn,
 }
 
@@ -4306,6 +4307,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A call of the scanned fn's own name is recursive if the path is unqualified and the
     ///   scanned fn is a free fn. If the path's qualifier is a name of `Self`,
     ///   [`Self::self_call_recursion`] decides.
+    /// * A call of a variant or a tuple struct, as [`variant_spellings`] decides, whose value isn't
+    ///   a future that the fn runs, returns no `Result`, so a plain value of it leaves nothing. Any
+    ///   other path's return is resolved by [`Self::path_return`].
     ///
     /// # Returns
     ///
@@ -4329,6 +4333,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
             };
         }
         let last_segment = path.segments.last()?;
+        let declared_return = if !is_future
+            && callee_path.form == CallForm::Path
+            && variant_spellings(symbol_path).is_some()
+        {
+            DeclaredReturn::NotResult
+        } else {
+            self.path_return(path, is_future)
+        };
         let recursion = if symbol_path.last() == self.fn_item.name {
             match symbol_path.qualifier() {
                 None if !self.fn_item.is_associated => Recursion::Certain,
@@ -4345,7 +4357,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(last_segment.ident.span()),
             recursion,
             passed_scopes: Vec::new(),
-            declared_return: self.path_return(path, is_future),
+            declared_return,
         })
     }
 
@@ -4659,7 +4671,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Spells a call to `path` if it calls a constructor:
     ///
-    /// * An upper camel case last segment other than `Ok`, `Some` and `Err` is that tuple variant.
+    /// * A variant or a tuple struct, as [`variant_spellings`] decides, is that value.
     /// * `T::ctor` with an upper camel case `T` other than a name of `Self` is the type `T`, with
     ///   `T::Ctor` in upper camel case and `T::ctor` itself as alternative spellings.
     ///
@@ -4668,10 +4680,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// The spellings of the value the call builds, or [`None`] if `path` is no constructor.
     fn constructor_spellings(&self, path: &SymbolPath) -> Option<Spellings> {
         if is_upper_camel_case(path.last()) {
-            if is_transparent_wrapper(path) {
-                return None;
-            }
-            return Some(Spellings::of_error(path.clone(), path.parent()));
+            return variant_spellings(path);
         }
         if !self.is_type_constructor_path(path) {
             return None;
@@ -8616,6 +8625,17 @@ fn macro_position(mac: &syn::Macro) -> Position {
         || span::start_position(mac.path.span()),
         |segment| span::start_position(segment.ident.span()),
     )
+}
+
+/// Spells a call to `path` if it calls a tuple variant or a tuple struct: its last segment is in
+/// upper camel case, and it isn't `Ok`, `Some` or `Err`.
+///
+/// # Returns
+///
+/// The spellings of the value the call builds, or [`None`] if `path` is no such call.
+fn variant_spellings(path: &SymbolPath) -> Option<Spellings> {
+    (is_upper_camel_case(path.last()) && !is_transparent_wrapper(path))
+        .then(|| Spellings::of_error(path.clone(), path.parent()))
 }
 
 /// # Returns
