@@ -574,6 +574,37 @@ its name or code.
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#41](https://github.com/y-scope/yscope-linter/issues/41) takes an `as` clause only for a mapping
+> with one target, and forwards the call of every `.context(..)` in an `anyhow` fn. This supersedes
+> "A callee mapped one way keeps its `as` clause" in the #39 note above for a mapping with more than
+> one target. A run that passed before may fail:
+>
+> * A mapping's targets are every value it can produce: the tail and the `return` values of a
+>   closure, a `let` closure or a mapper fn, the branches of an `if` or a `match`, and, as one
+>   target together, the branches that convert the error, pass it on or call a mapper the rule can't
+>   resolve. A mapping with more than one target takes no `as` clause, so
+>   ``[`load`]'s errors, as [`Error::Other`].`` is reported for
+>   `load().map_err(|err| { if is_missing(&err) { return Error::NotFound; } Error::Other })`, and so
+>   is ``as [`Error::NotFound`]`` for `|err| if c { Error::NotFound } else { err.into() }`. The same
+>   holds for a helper given an `Err(e)` binding and for a mapped join error under
+>   `## Returned directly`. An `as` clause that lists more than one link, such as
+>   ``as [`Error::A`] or [`Error::B`]``, is reported whatever the mapping, also for a conversion, an
+>   unresolved mapper and a trait method declaration's contract.
+> * In an `anyhow` fn, `.context(..)` and `.with_context(..)` on a call forward the call, whatever
+>   it returns, so the call requires its bullet under `## Forwarded from calls`, where an
+>   ``[`anyhow::Error`] if ..`` head under `## Returned directly` passed. The head documents only
+>   the errors that the fn builds with `bail!`, `ensure!` or `anyhow!`. A call that returns an
+>   `Option`, such as `std::env::var_os(..)`, requires its bullet too, which stands for the `None`
+>   case, and the missing finding no longer suggests the head for it.
+>
+> To migrate, drop the `as` clauses that the findings report and name the targets in the free text,
+> as in ``[`load`]'s errors, mapped into [`Error::NotFound`] when it is missing.``, and add a
+> bullet for each call under a context in an `anyhow` fn, removing a head left over for it by hand.
+> See [The `as` clause](docs/rules/errors-doc.md#the-as-clause),
+> [Contexts and `anyhow` fns](docs/rules/errors-doc.md#contexts-and-anyhow-fns) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >
