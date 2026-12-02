@@ -243,8 +243,8 @@ pub enum Mapping {
 
 /// The paths that may document one error or callee.
 ///
-/// * A variant wrapped in another one, such as `CacheError::Internal(InternalError::X)`, is spelled
-///   as the inner variant first and the wrapping one second, which is also its wrapper.
+/// * A variant, also one built around other values, such as
+///   `CacheError::Internal(InternalError::X)`, is spelled as itself.
 /// * A constructor call `T::new_thing(..)` is spelled `T` and `T::NewThing`.
 /// * A method at the end of a builder chain, such as `find(..).with_options(..)`, is spelled as the
 ///   last method first and the earlier calls of the chain after it.
@@ -255,10 +255,6 @@ pub struct Spellings {
     /// The type of the error value, such as `ProtocolError` for
     /// `ProtocolError::MalformedFrame(..)`, if the expression that built it names it.
     error_type: Option<SymbolPath>,
-
-    /// The outermost variant that the error is wrapped in, such as `CacheError::Internal` for
-    /// `CacheError::Internal(InternalError::X)`, if any.
-    wrapper: Option<SymbolPath>,
 
     /// The primary spelling from before a `From` conversion of the file respelled the error, such
     /// as `DbError::Corrupted` for `DbError::Corrupted.into()` respelled as `Error::Db`, if one
@@ -283,26 +279,6 @@ impl Spellings {
 
     /// # Returns
     ///
-    /// The spellings that name the error as a mapper's target: the outermost variant that the error
-    /// is wrapped in and the spellings after it, or every spelling if it isn't wrapped.
-    pub fn target_paths(&self) -> &[SymbolPath] {
-        let wrapper_index = self
-            .wrapper
-            .as_ref()
-            .and_then(|wrapper| self.paths.iter().position(|path| path == wrapper))
-            .unwrap_or_default();
-        &self.paths[wrapper_index..]
-    }
-
-    /// # Returns
-    ///
-    /// The outermost variant that the error is wrapped in, if any.
-    pub const fn wrapper(&self) -> Option<&SymbolPath> {
-        self.wrapper.as_ref()
-    }
-
-    /// # Returns
-    ///
     /// The primary spelling of the error before a `From` conversion of the file respelled it, if
     /// one did.
     pub const fn converted_from(&self) -> Option<&SymbolPath> {
@@ -318,7 +294,6 @@ impl Spellings {
         Self {
             paths: vec![primary],
             error_type,
-            wrapper: None,
             converted_from: None,
         }
     }
@@ -455,7 +430,6 @@ impl CalleeSpellings {
         Spellings {
             paths,
             error_type: None,
-            wrapper: None,
             converted_from: None,
         }
     }
@@ -2077,7 +2051,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let respelled = Spellings {
             paths,
             error_type: Some(own_error_type.clone()),
-            wrapper: error.wrapper,
             converted_from,
         };
         (respelled, true)
@@ -4564,7 +4537,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 syn::Expr::Path(expr_path) => self
                     .symbol(&expr_path.path)
                     .map_or_else(ErrorSet::unknown, |path| {
-                        self.classify_constructor(path, &call.args, mode)
+                        self.classify_constructor(path, mode)
                     }),
                 _ => ErrorSet::unknown(),
             },
@@ -4623,11 +4596,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
         blocks::tail(block).map_or_else(ErrorSet::default, |tail| self.classify_error(tail, mode))
     }
 
-    /// Classifies a call to `path` with `args`, an error constructor or a helper:
+    /// Classifies a call to `path`, an error constructor or a helper:
     ///
-    /// * An upper camel case last segment is that tuple variant. If its only argument is itself a
-    ///   variant, the inner variant is the primary spelling and the tuple variant an alternative
-    ///   and its wrapper.
+    /// * An upper camel case last segment is that tuple variant, whatever its arguments are.
     /// * `T::ctor` with an upper camel case `T` other than a name of `Self` is the type `T`, with
     ///   `T::Ctor` in upper camel case and `T::ctor` itself as alternative spellings.
     /// * Anything else is a helper, resolved as [`Self::resolve_helper`] does with `mode`.
@@ -4635,31 +4606,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// # Returns
     ///
     /// The errors the call can evaluate to.
-    fn classify_constructor(
-        &self,
-        path: SymbolPath,
-        args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
-        mode: HelperMode,
-    ) -> ErrorSet {
+    fn classify_constructor(&self, path: SymbolPath, mode: HelperMode) -> ErrorSet {
         if is_upper_camel_case(path.last()) {
             if matches!(path.last(), "Ok" | "Some" | "Err") {
                 return ErrorSet::default();
             }
             let error_type = path.parent();
-            let inner = only_argument(args).map_or_else(ErrorSet::default, |arg| {
-                self.classify_error(arg, HelperMode::Off)
-            });
-            let Some(inner_errors) = inner.into_resolved_errors() else {
-                return ErrorSet::single(Spellings::of_error(path, error_type));
-            };
-            let mut error_set = ErrorSet::default();
-            for mut error in inner_errors {
-                error.push(path.clone());
-                error.error_type.clone_from(&error_type);
-                error.wrapper = Some(path.clone());
-                error_set.union(ErrorSet::single(error));
-            }
-            return error_set;
+            return ErrorSet::single(Spellings::of_error(path, error_type));
         }
         if self.is_type_constructor_path(&path)
             && let Some(qualifier) = path.qualifier()
@@ -4935,7 +4888,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 {
                     return Mapper::Unknown { description };
                 }
-                self.classify_constructor(path, &syn::punctuated::Punctuated::new(), mode)
+                self.classify_constructor(path, mode)
                     .into_resolved_errors()
                     .map_or(Mapper::Unknown { description }, |errors| Mapper::Errors {
                         errors,
@@ -6260,11 +6213,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         Some(ClosureBinding {
             kind: ClosureBindingKind::ConstructorPath,
-            error_set: self.classify_constructor(
-                path,
-                &syn::punctuated::Punctuated::new(),
-                HelperMode::Off,
-            ),
+            error_set: self.classify_constructor(path, HelperMode::Off),
             tail_callee: self.path_callee(&expr_path.path, false),
             future_tail_callee: self.path_callee(&expr_path.path, true),
         })
@@ -9087,7 +9036,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_returned_directly_record_explicit_conversions_and_wrappers() {
+    fn errors_returned_directly_record_explicit_conversions_and_outermost_variants() {
         let source_text = subject(
             "if a { return Err(DbError::Corrupted.into()); }\nif b { return Err(Error::A.into()); \
              }\nif c { return Err(Outer::V(Inner::X)); }\nif d { Err(Other::X)?; \
@@ -9098,26 +9047,10 @@ mod tests {
             [
                 "direct DbError::Corrupted as Error",
                 "direct Error::A",
-                "direct Inner::X|Outer::V",
+                "direct Outer::V",
                 "direct Other::X",
                 "direct Other::Y",
             ]
-        );
-        let wrappers: Vec<Option<String>> = facts_of(&source_text)
-            .obligations
-            .iter()
-            .map(|obligation| {
-                obligation
-                    .kind
-                    .errors()
-                    .first()
-                    .and_then(Spellings::wrapper)
-                    .map(ToString::to_string)
-            })
-            .collect();
-        assert_eq!(
-            wrappers,
-            [None, None, Some("Outer::V".to_owned()), None, None]
         );
     }
 
@@ -9395,7 +9328,7 @@ mod tests {
         assert_eq!(
             obligations_of(&source_text),
             [
-                "direct Inner::Leaf|Outer::Wrap",
+                "direct Outer::Wrap",
                 "direct Error|Error::NotFound|Error::not_found",
                 "forward with_options|find"
             ]
@@ -9955,7 +9888,7 @@ mod tests {
     }
 
     #[test]
-    fn mapper_targets_start_at_the_outermost_variant() {
+    fn mapper_targets_are_named_by_their_outermost_variant() {
         let targets_of = |source_text: &str| -> Vec<String> {
             facts_of(source_text)
                 .obligations
@@ -9963,7 +9896,7 @@ mod tests {
                 .flat_map(|obligation| obligation.kind.errors())
                 .map(|error| {
                     error
-                        .target_paths()
+                        .paths()
                         .iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
@@ -9996,7 +9929,7 @@ mod tests {
         );
         assert_eq!(
             obligations_of(converted),
-            ["either load Inner::X|Outer::V|Error::Outer"]
+            ["either load Outer::V|Error::Outer"]
         );
         assert_eq!(targets_of(converted), ["Outer::V|Error::Outer"]);
     }
@@ -12601,7 +12534,7 @@ mod tests {
             ),
             (
                 "let wrapped = || Outer::V(Inner::X);\nErr(wrapped())",
-                &["direct Inner::X|Outer::V"],
+                &["direct Outer::V"],
             ),
             (
                 "let pick = || if c { Error::A } else { Error::B };\nErr(pick())",
