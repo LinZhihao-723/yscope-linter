@@ -2298,3 +2298,72 @@ fn fn_header_allow_covers_the_stale_section_of_a_fn_that_cant_fail() {
         ]
     );
 }
+
+#[test]
+fn issue_examples_of_a_closures_return_and_an_anyhow_head_beside_a_context() {
+    let directory =
+        test_directory("issue_examples_of_a_closures_return_and_an_anyhow_head_beside_a_context");
+    let returned = |bullet: &str| {
+        format!(
+            "pub enum Error {{ NotFound, Other }}\n\n/// Loads.\n///\n/// # Errors\n///\n/// ## \
+             Forwarded from calls\n///\n/// * {bullet}\npub fn run3() -> Result<(), Error> {{\n    \
+             load().map_err(|err| {{\n        if is_missing(&err) {{\n            return \
+             Error::NotFound;\n        }}\n        Error::Other\n    }})?;\n    Ok(())\n}}\n"
+        )
+    };
+    let context = |calls: &str| {
+        format!(
+            "use anyhow::Context;\n\n/// Loads the config.\n///\n/// # Errors\n///\n/// ## \
+             Returned directly\n///\n/// * [`anyhow::Error`] if `enabled` is false.\n{calls}fn \
+             load(enabled: bool, path: &std::path::Path) -> anyhow::Result<String> {{\n    \
+             anyhow::ensure!(enabled, \"disabled\");\n    let text = \
+             std::fs::read_to_string(path).context(\"failed to read\")?;\n    Ok(text)\n}}\n"
+        )
+    };
+    write_file(
+        &directory,
+        "returned.rs",
+        &returned("[`load`]'s errors, as [`Error::Other`]."),
+    );
+    write_file(&directory, "context.rs", &context(""));
+    let args = [
+        "--rule",
+        "errors-doc",
+        "--rule",
+        "errors-doc-opaque",
+        "returned.rs",
+        "context.rs",
+    ];
+    let output = run(&directory, &args, "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "context.rs:12:71: DOC002 errors-doc: `load` forwards errors from \
+             `std::fs::read_to_string`, but `Forwarded from calls` has no bullet for it; add \"* \
+             [`std::fs::read_to_string`]'s errors.\"",
+            "returned.rs:9:1: DOC002 errors-doc: `run3` forwards errors from `load` in more than \
+             one way (mapped into [`Error::Other`] and mapped into [`Error::NotFound`]), which \
+             takes no `as` clause, but its bullet says \", as [`Error::Other`]\"; write \"* \
+             [`load`]'s errors.\"",
+        ]
+    );
+    write_file(
+        &directory,
+        "returned.rs",
+        &returned(
+            "[`load`]'s errors, mapped into [`Error::NotFound`] when the item is missing and \
+             into\n///   [`Error::Other`] otherwise.",
+        ),
+    );
+    write_file(
+        &directory,
+        "context.rs",
+        &context(
+            "///\n/// ## Forwarded from calls\n///\n/// * [`std::fs::read_to_string`]'s errors.\n",
+        ),
+    );
+    let output = run(&directory, &args, "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+}

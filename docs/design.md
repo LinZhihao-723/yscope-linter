@@ -1475,19 +1475,25 @@ and their obligations are dropped there.
   `Err(X::V.into())`, that no `From` conversion of the file respells and whose error isn't of the
   target type already, `Mapping::Into { errors }` for an explicit mapping into `errors`, such as the
   join error of `handle.await.map_err(Error::TaskJoin)` or an error that a closure passed to
-  `retry(..).map_err(Error::Retry)` builds, and `Mapping::Unchanged` otherwise. It is never
+  `retry(..).map_err(Error::Retry)` builds, `Mapping::Several { built, has_unnamed }` for a mapping
+  with more than one target (see [Helper and pass-through
+  resolution](#helper-and-pass-through-resolution)), and `Mapping::Unchanged` otherwise. It is never
   `Mapping::Context`: a context maps a `Direct` error into `anyhow::Error` outside an `anyhow` fn,
   and leaves it unchanged inside one (`context_mapping`).
 * `Forward { callee, mapping }`: the body propagates `callee`'s error, `Unchanged` up to an
   implicit `From`, `Converted { target }` by an explicit conversion (`.map_err(Into::into)`,
   `X::from`, `Box::new`, `|e| e.into()`, `Err(e) => Err(e.into())`), or wrapped in an anyhow
   `Context` (`.context(..)`, `.with_context(..)`, `Err(e.context(..))`, `Err(e).context(..)`,
-  `Err(anyhow!(e))`, `bail!(e)`). `target` is the fn's own error type for `Into::into`,
-  `From::from`, `Box::new` and `.into()`, `X` for `X::from`, and `None` when the own error type
-  isn't a plain path.
+  `Err(anyhow!(e))`, `bail!(e)`), or mapped in `Several { built, has_unnamed }` ways by a mapper
+  with more than one target: the errors `built` that it builds, and, if `has_unnamed` is set,
+  errors that the scan can't name, such as the error passed on or converted. `target` is the fn's
+  own error type for `Into::into`, `From::from`, `Box::new` and `.into()`, `X` for `X::from`, and
+  `None` when the own error type isn't a plain path.
 * `Either { callee, errors }`: the body maps `callee`'s error into `errors`, with `.map_err(..)`,
-  an `Err(e) => Err(E::V(e))` arm or `.or_else(|e| Err(E::V(e)))`. The mapper's own spelling of
-  each error is the primary one, before a `From` respelling.
+  an `Err(e) => Err(E::V(e))` arm or `.or_else(|e| Err(E::V(e)))`, by a mapper with one target, so
+  `errors` names one error. The mapper's own spelling of each error is the primary one, before a
+  `From` respelling. `ObligationKind::mapped_errors` gives the errors that a callee's error is
+  mapped into: an `Either`'s errors and the `built` errors of a `Forward` mapped `Several` ways.
 * `EitherUnknown { callee, mapper }`: the body maps `callee`'s error with a mapper the scan can't
   resolve. `mapper` describes it for the message.
 * `HelperError { helper, error_type }`: the body returns an error that `helper` builds, and the scan
@@ -1543,8 +1549,10 @@ the statement:
   `peel_borrowed_future_wrappers` peels (`let c = Box::new(|| load());`), keeps its position, for
   unwrapping it when it is called or passed by name to a call, and four summaries: the errors its
   body classifies to (`error_set`), with its parameters hidden (`with_bound_names`) and the `let`s
-  around its value bound again (`with_value_bindings`), for use as a mapper and, when they are all
-  built (`ErrorSet::is_built`), as an error factory; the callee of its value, for a call of the
+  around its value bound again (`with_value_bindings`), for use, when they are all built
+  (`ErrorSet::is_built`), as an error factory; the errors of its value and its `return` values
+  (`mapper_error_set`, `outcome_errors` over `closure_outcome_leaves`), with the same bindings, for
+  use as a mapper; the callee of its value, for a call of the
   closure; the errors that its value returns directly (`value_errors`), when they all resolve; and
   the explicit conversion that its body is (`conversion`), for a call of it as an error factory.
   The callee comes from `callee_of`, which peels the error adaptors (see [Callees](#callees)), so
@@ -1557,11 +1565,11 @@ the statement:
   `classify_constructor` uses for `T::ctor(..)`, other than a conversion fn (`is_conversion_fn`), is
   a `ClosureBinding` of kind `ClosureBindingKind::ConstructorPath`, checked before
   `fn_path_binding`. It has no closure position, so `called_let_closure` never unwraps it; its
-  `error_set` is `classify_constructor`'s for an argument-less call; and its callees are
-  `path_callee`'s. So it builds, maps and forwards as `|e| DecodeError::new(e)` does. `task_source`
-  gives a `TaskSource::Call` of its callee, since it has no scope for a `TaskSource::Scope`, and
-  `with_passed_scopes` passes it as no scope. A plain name bound to such a binding clones it.
-  `facts.closure_names` doesn't get it.
+  `error_set` and `mapper_error_set` are `classify_constructor`'s for an argument-less call; and its
+  callees are `path_callee`'s. So it builds, maps and forwards as `|e| DecodeError::new(e)` does.
+  `task_source` gives a `TaskSource::Call` of its callee, since it has no scope for a
+  `TaskSource::Scope`, and `with_passed_scopes` passes it as no scope. A plain name bound to such a
+  binding clones it. `facts.closure_names` doesn't get it.
 * A value that is always `Ok(..)` (`is_always_ok`: an `Ok(..)` call, a block whose tail is one, or
   an `if` with an `else` or a `match` whose every branch is one or diverges, with at least one that
   is), bound to a name that can't be assigned again (`is_immutable_ident`) without an `else`, goes
@@ -1768,11 +1776,33 @@ of an error expression is resolved:
   the call is a `HelperError` of the helper's return type (`helper_error_type`), or of an unknown
   type when the return type names a type parameter.
 * `Mapper`, for the argument of `.map_err(..)`, a helper given an `Err(e)` binding, and the wrapping
-  of `Err(E::V(e))`: a `let` closure binding of that name in the current body, or else the
-  `helper_fns` with that last segment, narrowed by owner, resolve to the union of `classify_error`
-  over their tail and `return` values, where a nested helper call is unknown and a passed parameter
-  is a value. So `.map_err(to_transport_error)?`, where `to_transport_error`'s body is
+  of `Err(E::V(e))`: a `let` closure binding of that name in the current body resolves to its
+  `mapper_error_set`, and else the `helper_fns` with that last segment, narrowed by owner, resolve
+  to the union of `outcome_errors` over their outcome leaves (`HelperFn::outcome_leaves`):
+  `classify_error` over their tail and `return` values, without the leaves that never produce a
+  value (`is_diverging`: a `return`, `break` or `continue`, a `panic!`-like or `bail!` macro, or a
+  block that ends with one), where a nested helper call is unknown and a passed parameter is a
+  value. So `.map_err(to_transport_error)?`, where `to_transport_error`'s body is
   `SchedulerError::Transport(..)`, maps into `SchedulerError::Transport`.
+
+A mapper's targets are counted by `ErrorSet::target_count`: one for each error, and one for the
+unknown, value and literal branches together (`ErrorSet::has_unnamed`), since a passed-on,
+converted or unresolved branch has a type the scan can't name. `ErrorSet::into_mapper` turns the
+set into a `Mapper`: in `Mapper` mode, more than one target is `Mapper::Several { built,
+has_unnamed }`, and otherwise the resolved errors are `Mapper::Errors`, or `None` for unresolved
+ones, which the caller makes `Mapper::Unknown`. `Builder` mode never counts targets, so an
+`.ok_or_else(..)` closure or an error factory that builds two variants builds both.
+
+`classify_mapper` reads a closure's values as `closure_outcome_leaves` (in `file_index.rs`, sharing
+`exit_leaves` with `HelperFn::outcome_leaves`) gives them in `Mapper` mode: the leaves of its body,
+then of each `return` value of its own (`ExitCollector` skips nested closures, async blocks and
+items). In `Builder` mode, only the leaves of its tail count. Diverging leaves are dropped. With one
+leaf left that the closure's error parameter names (`closure_error_parameter`) and that no
+enclosing `match` arm binds again (`OutcomeLeaf::is_rebound`), the leaf alone decides the
+conversion (`Mapper::Conversion`), the identity and a pass-through helper call, as before. So an
+early `return` of another value defeats those shortcuts, and `|e| { if c { return Error::A; }
+e.into() }` has two targets. Otherwise `outcome_errors` over the leaves goes through `into_mapper`.
+A path mapper's final step is `classify_constructor` and `into_mapper` too.
 
 `helper_fns` narrows the candidates by owner: an unqualified path calls the free fns that `free_fns`
 finds, since an associated fn needs `Self::`, and nothing else; a path qualified by a name of `Self`
@@ -1822,11 +1852,12 @@ and records the call's bound forward and a `Direct` for each built error. `class
 `Mapper::PassThrough { built }` for `.map_err(name)` of a helper without other parameters and for
 `.map_err(|e| name(e, ..))` with `e` at the error parameter, unless `e` is a `mut` binding or a
 `let` of the closure's body binds it again (`closure_error_parameter`), which
-`record_mapped_forward` records the same way. Any other
-helper given a call's error is a mapper: an `Either` with the errors it builds when `Mapper`
-resolves it, and an `EitherUnknown` otherwise. So
+`record_mapped_forward` records the same way. Any other helper given a call's error is a mapper,
+recorded by `mapped_err_obligation` as an `Either` of its one target or a `Forward` mapped
+`Several` ways when `Mapper` resolves it, and an `EitherUnknown` otherwise. So
 `Err(e) => return Err(self.classify(chunk, e).await)` in `match insert(..).await` maps `insert` into
-`classify`'s errors.
+`classify`'s errors. `record_err_call`'s wrapping of an `Err(e)` binding and `wrap_binding` go
+through `mapped_err_obligation` too.
 
 #### Values that leave the fn
 
@@ -1872,15 +1903,17 @@ An opaque site below is recorded in `opaque_sites`:
      `e.into()` or `X::from(e)`): `Forward(c)`.
    * A mapper that constructs errors (an UpperCamelCase path such as `Error::Wrap`, a closure whose
      body classifies to errors, or a helper or closure binding that resolves to errors): `Either {
-     c, errors }`.
+     c, errors }` for one target, and `Forward { c, Several { built, has_unnamed } }` for more.
+     Without a callee, a `Several` mapper's built errors become `Direct`, and its unnamed targets
+     an error-shaped opaque site.
    * An unknown mapper: `EitherUnknown { c }`, which `record_either_unknown` records. The callee is
      named, so it is no site in `opaque_sites`, and its bullet is still required.
    * When the receiver has no callee (a variable), the errors become `Direct`, and a conversion or
      an unknown mapper is an error-shaped opaque site.
-7. `.context(..)` and `.with_context(..)`: `Either { c, [anyhow::Error] }`, with the receiver's
-   callee `c` found as in case 6. anyhow's `Context` is also implemented for `Option`, so
-   documenting `anyhow::Error` alone is accepted. Without a callee, it is an error-shaped opaque
-   site.
+7. `.context(..)` and `.with_context(..)`: `Forward { c, Context }`, with the receiver's callee `c`
+   found as in case 6, also when `c` returns an `Option`, which anyhow's `Context` is implemented
+   for too: the call's bullet stands for the `None` case. Without a callee, it is an error-shaped
+   opaque site.
 8. `.and_then(f)`: classify the receiver and `f`, since both errors leave the fn. `f = Ok` or
    `f = Some` builds no error, so it records nothing and doesn't make the body fallible. A
    `.map_err(..)` or a context on the chain maps both sides
@@ -2566,11 +2599,14 @@ callee's group requires.
 Then `call_groups` groups the call obligations by callee (`CallGroups`), closed transitively: two
 are in one group when they pair with a common call bullet, when their primaries have the same
 `CalleePath::suggested`, or when one primary is a `Path` call and `documents_callee` holds for a
-bullet with its path and the other. A group's requirement is its members' common `call_requirement`,
-with `Targets` compared as sets (`AsRequirement::is_same_as`). Members that differ make the group
-mixed, which requires `Absent` and records each member's way for messages (`describe_way`):
-unmapped, mapped into, converted into, wrapped in an `anyhow::Error`, mapped with an unresolved
-mapper.
+bullet with its path and the other. A group's requirement is its members' common `call_requirement`.
+Outside an `anyhow` fn, members that differ, or a member whose mapping has more than one target
+(`ObligationKind::has_several_targets`: a `Forward` mapped `Several` ways, or an `Either` or `Into`
+with more than one target), make the group mixed, which requires `Absent` and records each member's
+ways for messages (`ObligationKind::ways`, `Mapping::ways`): unmapped, mapped into each target,
+mapped another way for a `Several` mapping's unnamed targets, converted into, wrapped in an
+`anyhow::Error`, mapped with an unresolved mapper. In an `anyhow` fn, every group is
+`Uniform(Absent)`.
 
 Each obligation is documented by a paired bullet whose `as` clause fits its `AsRequirement`, or by
 any paired bullet that is misplaced or malformed. A call obligation is documented by a paired bullet
@@ -2591,33 +2627,39 @@ with the bullet without the clause. `extra_bullet_findings` and `stale_findings`
 report in `reported_directs` and `reported_calls`, so each bullet gets one finding. A trait method
 declaration of an `anyhow` fn gets the same finding for each placed `Returned directly` bullet with
 an `as` clause (`contract_findings`), with the message that `anyhow_as_message` builds for both.
+Outside an `anyhow` fn, a declaration's placed `Returned directly` bullet whose `as` clause has more
+than one link gets a finding that suggests the bullet without the clause.
 
-* `Direct { error, mapping }`: `Absent` for `Unchanged`; `TypeOrVariants { target }` for
-  `Converted { target: Some(..) }`, which accepts the type or any of its variants, since a `From`
-  impl in another file may build either; `Unchecked` for an unknown target; and `Targets` with the
-  errors of `Into { errors }`.
+An `as` clause names one target, so every requirement but `Absent` is satisfied only by an `as`
+clause with exactly one link (`satisfies`). A clause with more is reported with `, which names more
+than one target` (`describe_mismatched_as_clause`).
+
+* `Direct { error, mapping }`: `Absent` for `Unchanged` and `Several`; `TypeOrVariants { target }`
+  for `Converted { target: Some(..) }`, which accepts the type or one of its variants, since a
+  `From` impl in another file may build either; `Unchecked` for an unknown target; and `Target`
+  with the one target of `Into { errors }` (`target_requirement`), or `Absent` for more than one.
 * `Forward { mapping }`: as for `Direct`, and `Context` needs ``[`anyhow::Error`]``. In an `anyhow`
-  fn, a `Context` is also documented by an `anyhow::Error` head, since its receiver may be an
-  `Option`.
-* `Either { errors }`: `Targets`, matched both ways: each documented target names one of the errors,
-  and each error is named.
+  fn, a `Context` needs the call's bullet like any other forward: no head documents it.
+* `Either { errors }`: `Target`, matched by any spelling of its one error.
 
-The targets of `Into { errors }` and `Either { errors }` are each error's `Spellings::paths`
+The target of `Into { errors }` and `Either { errors }` is its error's `Spellings::paths`
 (`mapped_targets`), once each. So `.map_err(|_| Outer::V(Inner::X))` and
 `.map_err(|e| Outer::V(T::new(e)))` are targeted only by `Outer::V`, a `From` respelling still
 counts, and two branches that build `Outer::V(Inner::A)` and `Outer::V(Inner::B)` name one target.
 The messages and suggestions name each target's first path. A head naming `Inner::X` pairs with
 nothing there, and is reported as data of `Outer::V` (`head_mention`).
-* `EitherUnknown`: `Unchecked`, any `as` clause with a link.
+* `EitherUnknown`: `Unchecked`, any `as` clause with one link.
 * `HelperError { error_type }`: a head that names `error_type` or one of its variants, or any head
   when `error_type` is unknown. A call bullet never documents it.
 
 Every paired bullet that fits documents the obligation. When paired bullets exist but none fits, the
 first one that documents no other obligation and has no finding gets an `as` finding; if there is
-none, the obligation is missing. When no call bullet exists for an `Either`, a well-formed head in
-either subsection that names one of its errors and no `Direct` error is a mapped placement: one
-finding per head, naming each call whose errors it stands for, with the bullet that replaces it.
-When no direct bullet pairs with a `Direct` error mapped `Into` errors, a well-formed head that
+none, the obligation is missing. When no call bullet exists for an `Either` or a `Forward` mapped
+`Several` ways, a well-formed head in either subsection that names one of its mapped errors
+(`ObligationKind::mapped_errors`) and no `Direct` error is a mapped placement: one finding per
+head, naming each call whose errors it stands for, with the bullet that replaces it. The `mapped`
+pairing pairs these errors with the heads. When no direct bullet pairs with a `Direct` error mapped
+`Into` errors or `Several` ways, a well-formed head that
 names one of the errors and pairs with no error is a mapped-target placement
 (`mapped_target_finding`), reported with the bullet that replaces it, in place of the missing
 finding. When no call bullet exists for a `Forward`, an `Either` or an `EitherUnknown`, a
@@ -2651,7 +2693,8 @@ Reverse checks find stale documentation, for placed bullets only:
   the mentions and the data mentions with `matches_mention`, and has three outcomes:
   * `MayBeError`: a mention matches, or a data mention none of whose constructors is in the
     `Spellings::paths` of an error the fn builds (`ObligationKind::built_errors`: a `Direct` error,
-    its `Mapping::Into` targets, and an `Either`'s errors). The head is kept, since the path may be
+    its `Mapping::Into` targets, an `Either`'s errors, and the `built` errors of a `Several`
+    mapping). The head is kept, since the path may be
     an `Err` assigned and returned later, a `break` value, an error handed to a call, a carrier or
     an unparsed macro, or an error built in a closure that a chain returns.
   * `ErrorData(error)`: only data mentions of built errors match. The bullet is reported as naming
@@ -3646,6 +3689,24 @@ Cargo mode:
 * Requiring `as` in an `anyhow` fn for the conversions that a non-`anyhow` fn requires it for. Every
   error of an `anyhow` fn reaches its caller as an `anyhow::Error`, so the clause could only say
   ``[`anyhow::Error`]``, or name a type the caller sees only through it.
+* An `as` clause that lists a mapper's targets joined with `or`, as in
+  ``as [`Error::A`] or [`Error::B`]``, for a closure or a mapper fn with more than one target. It
+  can't name a passed-on or converted branch, so it read as true when it wasn't, and it is a second
+  format beside the free text of a callee mapped more than one way. The maintainer chose no `as`
+  clause for any mapping with more than one target, with free text for the targets.
+* A finding per target, a `Forward` or an `Either` for each error a mapper builds. One callee would
+  get several obligations of one mapping, and the group rule makes it mixed anyway.
+* Naming a conversion branch's target in the ways a finding lists, such as
+  ``converted into [`Error`]``, beside the errors a mapper builds. A branch that passes the error on
+  or calls an unresolved mapper has no nameable target, so the branches the rule can't name count
+  as one target, ``mapped another way``, and a conversion is one of them.
+* Keeping an ``[`anyhow::Error`]`` head as the documentation of a context on a call in an `anyhow`
+  fn, since the receiver may be an `Option`. One head then stood for every context of the fn, also
+  for calls whose `Result` errors the fn forwards, while the head was written for a `bail!` or an
+  `ensure!`. A context on a call is a forward, whose bullet stands for the `None` case.
+* Reading an error factory's `return` values as a mapper's are. It would change which errors a
+  factory builds in `Err(..)` and `.ok_or_else(..)`, which is out of the scope of the `as` rule, so
+  a factory's `return` stays unread, as a known limit.
 * Treating a tail call as not forwarding. A tail call returns the callee's `Result`, so its errors
   leave the fn as they do with `?`. The false positives of tail calls such as
   `OnceCell::get_or_try_init(Self::init)` were the callee's own: `get_or_try_init` forwards the

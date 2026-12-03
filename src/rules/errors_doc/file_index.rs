@@ -652,11 +652,7 @@ impl<'ast> HelperFn<'ast> {
     pub fn outcome_leaves(&self) -> Vec<OutcomeLeaf<'ast>> {
         let mut exit_collector = ExitCollector::default();
         exit_collector.visit_block(self.block);
-        blocks::tail(self.block)
-            .into_iter()
-            .chain(exit_collector.returned)
-            .flat_map(outcome_leaves)
-            .collect()
+        exit_leaves(blocks::tail(self.block), exit_collector.returned)
     }
 }
 
@@ -873,6 +869,16 @@ impl<'ast> Visit<'ast> for ExitCollector<'ast> {
     }
 }
 
+/// # Returns
+///
+/// The values that `closure` may return, as [`outcome_leaves`] finds them in its body and its
+/// `return` expressions, in that order.
+pub fn closure_outcome_leaves(closure: &syn::ExprClosure) -> Vec<OutcomeLeaf<'_>> {
+    let mut exit_collector = ExitCollector::default();
+    exit_collector.visit_expr(&closure.body);
+    exit_leaves(Some(&closure.body), exit_collector.returned)
+}
+
 /// A `From` conversion between two error types.
 #[derive(Debug, Clone)]
 struct Conversion {
@@ -998,6 +1004,24 @@ fn collect_block_variants(
     variants: &mut Vec<SymbolPath>,
 ) -> Option<()> {
     collect_built_variants(blocks::tail(block)?, target, variants)
+}
+
+/// # Type Parameters
+///
+/// * `'ast` - The lifetime of the syntax tree the expressions are in.
+///
+/// # Returns
+///
+/// The leaves of `tail`, if there is one, then of each of `returned`, as [`outcome_leaves`] finds
+/// them.
+fn exit_leaves<'ast>(
+    tail: Option<&'ast syn::Expr>,
+    returned: Vec<&'ast syn::Expr>,
+) -> Vec<OutcomeLeaf<'ast>> {
+    tail.into_iter()
+        .chain(returned)
+        .flat_map(outcome_leaves)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1466,5 +1490,25 @@ mod tests {
         };
         assert!(scope(&["tests"]));
         assert!(!scope(&["inner"]));
+    }
+
+    #[test]
+    fn closure_outcome_leaves_are_the_body_then_its_own_returns() {
+        let leaves = |closure_text: &str| -> Vec<String> {
+            let closure: syn::ExprClosure = syn::parse_str(closure_text).expect("valid closure");
+            closure_outcome_leaves(&closure)
+                .iter()
+                .map(|leaf| quote::ToTokens::to_token_stream(leaf.expr).to_string())
+                .collect()
+        };
+        assert_eq!(leaves("|e| Error::A(e)"), ["Error :: A (e)"]);
+        assert_eq!(
+            leaves("|e| { if c(&e) { return Error::A; } match e { X => Error::B, _ => e } }"),
+            ["Error :: B", "e", "Error :: A"]
+        );
+        assert_eq!(
+            leaves("|e| { let f = || { return Error::A; }; f() }"),
+            ["f ()"]
+        );
     }
 }

@@ -464,7 +464,10 @@ that said there are none, as unneeded: remove both, and add the bullets that `er
 * `.context(..)` on an `Option` can't be told apart from `.context(..)` on a `Result`, so
   `x.context("..")?` on a variable or a field is an opaque site even when `x` is an `Option`, such
   as `options.default_database.clone().context("..")?`. Its message names the value the adaptor is
-  on, as for a `Result`. Confirm the site with a reason that says the value is an `Option`.
+  on, as for a `Result`. Confirm the site with a reason that says the value is an `Option`. On a
+  call, such as `map.get(k).context("..")?`, the context is no site: it forwards the call, whose
+  `errors-doc` bullet stands for the `None` case, as [Contexts and `anyhow`
+  fns](errors-doc.md#contexts-and-anyhow-fns) describes.
 * A trailing `allow` on the `fn` line of a one-line fn is in the fn's header, so it can't confirm a
   site on that line. Split the fn, and put the `allow` above the site's statement.
 * A trailing `allow` covers only its own line, so on the last line of a statement that spans

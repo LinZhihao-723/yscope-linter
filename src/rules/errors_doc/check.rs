@@ -19,6 +19,8 @@ use crate::rules::errors_doc::body::Mapping;
 use crate::rules::errors_doc::body::Obligation;
 use crate::rules::errors_doc::body::ObligationKind;
 use crate::rules::errors_doc::body::Spellings;
+use crate::rules::errors_doc::body::mapped_primaries;
+use crate::rules::errors_doc::body::mapped_targets;
 use crate::rules::errors_doc::errors_section;
 use crate::rules::errors_doc::errors_section::BulletStatus;
 use crate::rules::errors_doc::errors_section::CallBullet;
@@ -206,11 +208,10 @@ impl FnCheck<'_, '_> {
     ///   reported and pairs with nothing.
     /// * The `Forward`s, `Either`s and `EitherUnknown`s of one callee, as [`CallGroups`] groups
     ///   them, need a bullet whose `as` clause names how the callee's errors are mapped, as
-    ///   [`Self::call_requirement`] describes, if they are all mapped the same way, and none
-    ///   otherwise. A bullet that another callee's obligation shares, such as a method's, may also
-    ///   name how one of its calls is mapped. Each callee is reported missing or mismatched once.
-    ///   In an `anyhow` fn, an `[anyhow::Error]` head also documents a call with an anyhow context,
-    ///   which may turn a `None` into an error.
+    ///   [`Self::call_requirement`] describes, if they are all mapped the same way into one target,
+    ///   and none otherwise. A bullet that another callee's obligation shares, such as a method's,
+    ///   may also name how one of its calls is mapped. Each callee is reported missing or
+    ///   mismatched once.
     /// * A bullet whose callee no obligation names is stale if [`Self::is_stale_forward`] holds.
     ///
     /// A call bullet whose callee is a code span that names no parameter of the fn documents its
@@ -405,7 +406,7 @@ impl FnCheck<'_, '_> {
             .flatten()
             .collect();
         for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
-            let Some(as_targets) = &bullet.as_targets else {
+            let Some(as_targets) = bullet.as_targets.as_deref() else {
                 continue;
             };
             if bullet.status != BulletStatus::Placed
@@ -522,9 +523,8 @@ impl FnCheck<'_, '_> {
     }
 
     /// Checks a `Forward`, an `Either` or an `EitherUnknown` that no call bullet is paired with. It
-    /// is documented by an `anyhow::Error` head if it is a context in an `anyhow` fn, and by a
-    /// misplaced head as [`Self::record_mapped_placement`] and [`Self::record_callee_placement`]
-    /// find it. Otherwise it is missing.
+    /// is documented by a misplaced head as [`Self::record_mapped_placement`] and
+    /// [`Self::record_callee_placement`] find it. Otherwise it is missing.
     fn check_call_without_bullet(
         &self,
         obligation_index: usize,
@@ -532,22 +532,7 @@ impl FnCheck<'_, '_> {
         coverage: &Coverage,
         state: &mut CheckState,
     ) {
-        if let ObligationKind::Forward {
-            mapping: Mapping::Context,
-            ..
-        } = &obligation.kind
-            && self.fn_item.is_anyhow
-        {
-            let anyhow_bullets = self.anyhow_error_bullets();
-            if !anyhow_bullets.is_empty() {
-                state.paired_directs.extend(&anyhow_bullets);
-                state.documenting_directs.extend(&anyhow_bullets);
-                return;
-            }
-        }
-        if let ObligationKind::Either { .. } = &obligation.kind
-            && self.record_mapped_placement(obligation_index, obligation, coverage, state)
-        {
+        if self.record_mapped_placement(obligation_index, obligation, coverage, state) {
             return;
         }
         if self.record_callee_placement(obligation_index, coverage, state) {
@@ -653,12 +638,18 @@ impl FnCheck<'_, '_> {
             obligations
                 .iter()
                 .enumerate()
-                .filter(move |(_, obligation)| {
-                    matches!(obligation.kind, ObligationKind::Either { .. }) == is_mapped
-                })
-                .flat_map(|(obligation_index, obligation)| {
-                    obligation.kind.errors().iter().enumerate().flat_map(
-                        move |(error_index, error)| {
+                .flat_map(move |(obligation_index, obligation)| {
+                    let errors = if is_mapped {
+                        obligation.kind.mapped_errors()
+                    } else if matches!(obligation.kind, ObligationKind::Either { .. }) {
+                        &[]
+                    } else {
+                        obligation.kind.errors()
+                    };
+                    errors
+                        .iter()
+                        .enumerate()
+                        .flat_map(move |(error_index, error)| {
                             error.paths().iter().map(move |path| KeyedPath {
                                 key: ErrorKey {
                                     obligation_index,
@@ -666,8 +657,7 @@ impl FnCheck<'_, '_> {
                                 },
                                 item: path,
                             })
-                        },
-                    )
+                        })
                 })
                 .collect()
         };
@@ -778,8 +768,9 @@ impl FnCheck<'_, '_> {
     ///   the other, as [`Self::documents_callee`] decides.
     ///
     /// A group's requirement is its members' common one, as [`Self::call_requirement`] decides
-    /// them, with targets compared as sets. A group whose members differ is mixed, and its bullet
-    /// takes no `as` clause.
+    /// them. Outside an `anyhow` fn, a group whose members differ, or with a member whose mapping
+    /// has more than one target, as [`ObligationKind::has_several_targets`] decides, is mixed, and
+    /// its bullet takes no `as` clause.
     ///
     /// # Returns
     ///
@@ -836,20 +827,23 @@ impl FnCheck<'_, '_> {
                 .push(*obligation_index);
         }
         for group in &mut call_groups.groups {
-            let mut requirements = group
+            let kinds: Vec<&ObligationKind> = group
                 .members
                 .iter()
-                .filter_map(|member| self.call_requirement(&obligations[*member].kind));
+                .map(|member| &obligations[*member].kind)
+                .collect();
+            let mut requirements = kinds.iter().filter_map(|kind| self.call_requirement(kind));
             let Some(first) = requirements.next() else {
                 continue;
             };
-            if requirements.all(|requirement| requirement.is_same_as(&first)) {
+            let has_several_targets =
+                !self.fn_item.is_anyhow && kinds.iter().any(|kind| kind.has_several_targets());
+            if !has_several_targets && requirements.all(|requirement| requirement == first) {
                 group.mode = CallGroupMode::Uniform(first);
                 continue;
             }
             let mut ways = Vec::new();
-            for member in &group.members {
-                let way = describe_way(&obligations[*member].kind);
+            for way in kinds.into_iter().flat_map(ObligationKind::ways) {
                 if !ways.contains(&way) {
                     ways.push(way);
                 }
@@ -937,8 +931,9 @@ impl FnCheck<'_, '_> {
     /// own, before its callee's group decides the bullet's requirement:
     ///
     /// * A `Forward` needs what its mapping needs, as [`Self::mapping_requirement`] describes.
-    /// * An `Either` needs the errors it maps into.
-    /// * An `EitherUnknown` needs an `as` clause with any targets.
+    /// * An `Either` needs the error it maps into, its one target, as [`target_requirement`]
+    ///   describes.
+    /// * An `EitherUnknown` needs an `as` clause with any one target.
     /// * In an `anyhow` fn, none needs an `as` clause.
     ///
     /// # Returns
@@ -952,9 +947,7 @@ impl FnCheck<'_, '_> {
             {
                 Some(AsRequirement::Absent)
             }
-            ObligationKind::Either { errors, .. } => Some(AsRequirement::Targets {
-                targets: mapped_targets(errors),
-            }),
+            ObligationKind::Either { errors, .. } => Some(target_requirement(errors)),
             ObligationKind::EitherUnknown { .. } => Some(AsRequirement::Unchecked),
             ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => None,
         }
@@ -962,27 +955,26 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// What the `as` clause must say for an error mapped by `mapping`: nothing in an `anyhow` fn or
-    /// if the error is unchanged, the type of a conversion or its variants, any target if the scan
-    /// can't name the type, `anyhow::Error` for an anyhow context, and the errors that an explicit
-    /// mapping maps into.
+    /// What the `as` clause must say for an error mapped by `mapping`: nothing in an `anyhow` fn,
+    /// if the error is unchanged or if it is mapped in more than one way, the type of a conversion
+    /// or one of its variants, any one target if the scan can't name the type, `anyhow::Error` for
+    /// an anyhow context, and the error that an explicit mapping maps into, as
+    /// [`target_requirement`] describes.
     fn mapping_requirement(&self, mapping: &Mapping) -> AsRequirement {
         if self.fn_item.is_anyhow {
             return AsRequirement::Absent;
         }
         match mapping {
-            Mapping::Into { errors } => AsRequirement::Targets {
-                targets: mapped_targets(errors),
-            },
-            Mapping::Unchanged => AsRequirement::Absent,
+            Mapping::Into { errors } => target_requirement(errors),
+            Mapping::Unchanged | Mapping::Several { .. } => AsRequirement::Absent,
             Mapping::Converted {
                 target: Some(target),
             } => AsRequirement::TypeOrVariants {
                 error_type: target.clone(),
             },
             Mapping::Converted { target: None } => AsRequirement::Unchecked,
-            Mapping::Context => AsRequirement::Targets {
-                targets: vec![vec![SymbolPath::anyhow_error()]],
+            Mapping::Context => AsRequirement::Target {
+                spellings: vec![SymbolPath::anyhow_error()],
             },
         }
     }
@@ -999,39 +991,25 @@ impl FnCheck<'_, '_> {
     /// # Returns
     ///
     /// Whether a bullet whose `as` clause has `as_targets`, or none if [`None`], fits
-    /// `requirement`. Targets fit when each documented target matches one of the required ones and
-    /// each required one is matched, or, for a type, when each documented target names the type or
-    /// one of its variants. A type, and a required `anyhow::Error`, is matched only by a path that
-    /// names the same type, as [`Self::names_same_type`] decides.
+    /// `requirement`. An `as` clause names one target: the target fits when it matches one of the
+    /// required target's spellings, or, for a type, when it names the type or one of its variants.
+    /// A type, and a required `anyhow::Error`, is matched only by a path that names the same type,
+    /// as [`Self::names_same_type`] decides.
     fn satisfies(&self, as_targets: Option<&[SymbolPath]>, requirement: &AsRequirement) -> bool {
         match (requirement, as_targets) {
-            (AsRequirement::Absent, None) | (AsRequirement::Unchecked, Some(_)) => true,
-            (AsRequirement::TypeOrVariants { error_type }, Some(documented)) => {
-                !documented.is_empty()
-                    && documented
-                        .iter()
-                        .all(|documented| self.names_type_or_variant(error_type, documented))
+            (AsRequirement::Absent, None) | (AsRequirement::Unchecked, Some([_])) => true,
+            (AsRequirement::TypeOrVariants { error_type }, Some([documented])) => {
+                self.names_type_or_variant(error_type, documented)
             }
-            (AsRequirement::Targets { targets }, Some(documented)) => {
+            (AsRequirement::Target { spellings }, Some([documented])) => {
                 let anyhow_error = SymbolPath::anyhow_error();
-                let matches = |required: &Vec<SymbolPath>, documented: &SymbolPath| {
-                    required.iter().any(|spelling| {
-                        if *spelling == anyhow_error {
-                            self.names_same_type(spelling, documented)
-                        } else {
-                            self.paths_match(spelling, documented)
-                        }
-                    })
-                };
-                !documented.is_empty()
-                    && targets.iter().all(|required| {
-                        documented
-                            .iter()
-                            .any(|documented| matches(required, documented))
-                    })
-                    && documented.iter().all(|documented| {
-                        targets.iter().any(|required| matches(required, documented))
-                    })
+                spellings.iter().any(|spelling| {
+                    if *spelling == anyhow_error {
+                        self.names_same_type(spelling, documented)
+                    } else {
+                        self.paths_match(spelling, documented)
+                    }
+                })
             }
             _ => false,
         }
@@ -1075,24 +1053,11 @@ impl FnCheck<'_, '_> {
             || self.is_loosely_paired(fact, documented)
     }
 
-    /// # Returns
-    ///
-    /// The indices of the direct bullets whose head is `anyhow::Error`.
-    fn anyhow_error_bullets(&self) -> Vec<usize> {
-        let anyhow_error = SymbolPath::anyhow_error();
-        self.section
-            .direct_bullets
-            .iter()
-            .enumerate()
-            .filter(|(_, bullet)| bullet.head == anyhow_error)
-            .map(|(bullet_index, _)| bullet_index)
-            .collect()
-    }
-
-    /// Finds a well-formed direct bullet, in either subsection, that names an error that the
-    /// `Either` `obligation` maps its callee's error into, and that names no error the body returns
-    /// directly: the bullet documents the mapped call as a head. The bullet is recorded in `state`
-    /// with the call bullet that replaces it, as the callee's group requires it.
+    /// Finds a well-formed direct bullet, in either subsection, that names an error that
+    /// `obligation` maps its callee's error into, as [`ObligationKind::mapped_errors`] gives them,
+    /// and that names no error the body returns directly: the bullet documents the mapped call as a
+    /// head. The bullet is recorded in `state` with the call bullet that replaces it, as the
+    /// callee's group requires it.
     ///
     /// # Returns
     ///
@@ -1104,10 +1069,10 @@ impl FnCheck<'_, '_> {
         coverage: &Coverage,
         state: &mut CheckState,
     ) -> bool {
-        let ObligationKind::Either { callee, errors } = &obligation.kind else {
+        let Some(callee) = obligation.kind.callee() else {
             return false;
         };
-        let Some(bullet_index) = (0..errors.len())
+        let Some(bullet_index) = (0..obligation.kind.mapped_errors().len())
             .flat_map(|error_index| {
                 sorted_docs(
                     &coverage.mapped,
@@ -1201,7 +1166,7 @@ impl FnCheck<'_, '_> {
         coverage: &Coverage,
         state: &mut CheckState,
     ) -> Option<Finding> {
-        let Mapping::Into { errors } = mapping else {
+        let (Mapping::Into { errors } | Mapping::Several { built: errors, .. }) = mapping else {
             return None;
         };
         let bullet_index = (0..self.section.direct_bullets.len()).find(|bullet_index| {
@@ -1273,7 +1238,7 @@ impl FnCheck<'_, '_> {
                     message: format!(
                         "{}, but its bullet {}; write \"{}\"{}",
                         self.describe_direct(error, mapping, &requirement, true),
-                        describe_as_clause(bullet.as_targets.as_ref()),
+                        describe_mismatched_as_clause(bullet.as_targets.as_deref(), &requirement),
                         direct_suggestion(suggested_head, &requirement),
                         placeholder_hint(&requirement)
                     ),
@@ -1308,7 +1273,10 @@ impl FnCheck<'_, '_> {
                     position: bullet.position,
                     message: format!(
                         "{description}, but its bullet {}; write \"{}\"{}",
-                        describe_as_clause(bullet.as_targets.as_ref()),
+                        describe_mismatched_as_clause(
+                            bullet.as_targets.as_deref(),
+                            group.requirement()
+                        ),
                         self.call_suggestion(&callee, group.requirement()),
                         placeholder_hint(group.requirement())
                     ),
@@ -2072,17 +2040,6 @@ impl FnCheck<'_, '_> {
                 ),
             });
         }
-        let option_hint = match &obligation.kind {
-            ObligationKind::Forward {
-                mapping: Mapping::Context,
-                ..
-            } if self.fn_item.is_anyhow => format!(
-                ", or \"* [`{}`] if ...\" under `{}` if it is an `Option`",
-                SymbolPath::anyhow_error(),
-                SubsectionKind::ReturnedDirectly.title()
-            ),
-            _ => String::new(),
-        };
         let description = match &group.mode {
             CallGroupMode::Uniform(_) => {
                 self.describe_call(&obligation.kind, &callee.display(), false)
@@ -2092,8 +2049,7 @@ impl FnCheck<'_, '_> {
         Some(Finding {
             position: obligation.position,
             message: format!(
-                "{description}, but `{}` has no bullet for it; add \
-                 \"{suggestion}\"{type_hint}{}{option_hint}",
+                "{description}, but `{}` has no bullet for it; add \"{suggestion}\"{type_hint}{}",
                 SubsectionKind::ForwardedFromCalls.title(),
                 placeholder_hint(requirement)
             ),
@@ -2103,9 +2059,11 @@ impl FnCheck<'_, '_> {
     /// # Returns
     ///
     /// The description of the `Direct` error `error`, mapped by `mapping`, whose bullet must fit
-    /// `requirement`, for messages. If `is_mismatch` is set outside an `anyhow` fn, an error
-    /// without a conversion says so, and so does an error that a `From` conversion of the file
-    /// respelled, with the error it was converted from.
+    /// `requirement`, for messages. Outside an `anyhow` fn, an error mapped in more than one way
+    /// lists the ways, as [`Mapping::ways`] words them. If `is_mismatch` is set outside an `anyhow`
+    /// fn, such an error says that it takes no `as` clause, an error without a conversion says so,
+    /// and so does an error that a `From` conversion of the file respelled, with the error it was
+    /// converted from.
     fn describe_direct(
         &self,
         error: &Spellings,
@@ -2116,6 +2074,17 @@ impl FnCheck<'_, '_> {
         let fn_name = &self.fn_item.name;
         let error_path = error.primary();
         let how = match (requirement, mapping) {
+            (_, Mapping::Several { .. }) if !self.fn_item.is_anyhow => {
+                let takes_no_as = if is_mismatch {
+                    ", which takes no `as` clause"
+                } else {
+                    ""
+                };
+                format!(
+                    ", mapped in more than one way ({}){takes_no_as}",
+                    join_words(&mapping.ways())
+                )
+            }
             (AsRequirement::Absent, _) if is_mismatch && !self.fn_item.is_anyhow => {
                 error.converted_from().map_or_else(
                     || " without converting it".to_owned(),
@@ -2149,7 +2118,8 @@ impl FnCheck<'_, '_> {
     ///
     /// The description of how the call obligation of `kind` maps its callee's error, with the
     /// callee spelled as `callee`, for messages. If `is_mismatch` is set, a forward without an
-    /// explicit mapping says so.
+    /// explicit mapping says so. A mapping in more than one way lists the ways, as
+    /// [`Self::describe_mixed`] does.
     fn describe_call(&self, kind: &ObligationKind, callee: &str, is_mismatch: bool) -> String {
         let fn_name = &self.fn_item.name;
         let mapping = match kind {
@@ -2194,6 +2164,7 @@ impl FnCheck<'_, '_> {
                 "`{fn_name}` maps errors from `{callee}` into {}",
                 join_links(&mapped_primaries(errors), " or ")
             ),
+            Mapping::Several { .. } => self.describe_mixed(&mapping.ways(), callee),
         }
     }
 
@@ -2262,35 +2233,15 @@ enum AsRequirement {
     #[default]
     Absent,
 
-    /// The bullet's `as` targets name exactly the `targets`, each by one of its spellings.
-    Targets { targets: Vec<Vec<SymbolPath>> },
+    /// The bullet's `as` clause names one target by one of its `spellings`.
+    Target { spellings: Vec<SymbolPath> },
 
-    /// The bullet's `as` targets name `error_type` or its variants, which an explicit conversion
-    /// into the type may build.
+    /// The bullet's `as` clause names `error_type` or one of its variants, which an explicit
+    /// conversion into the type may build.
     TypeOrVariants { error_type: SymbolPath },
 
-    /// The bullet has an `as` clause, whose targets aren't checked.
+    /// The bullet's `as` clause names one target, which isn't checked.
     Unchecked,
-}
-
-impl AsRequirement {
-    /// # Returns
-    ///
-    /// Whether `self` and `other` are the same requirement, with targets compared as sets.
-    fn is_same_as(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Targets { targets },
-                Self::Targets {
-                    targets: other_targets,
-                },
-            ) => {
-                targets.iter().all(|target| other_targets.contains(target))
-                    && other_targets.iter().all(|target| targets.contains(target))
-            }
-            _ => self == other,
-        }
-    }
 }
 
 /// What the check of one fn has found out about its bullets so far.
@@ -2448,7 +2399,7 @@ enum CallGroupMode {
     /// One way, which the members' common requirement describes.
     Uniform(AsRequirement),
 
-    /// More than one way, each once, for messages, as [`describe_way`] words them.
+    /// More than one way, each once, for messages, as [`ObligationKind::ways`] words them.
     Mixed { ways: Vec<String> },
 }
 
@@ -2514,8 +2465,9 @@ impl<'check> ObligationKey<'check> {
 ///
 /// The section's format findings, and a finding for a section in neither form, for the sentence
 /// next to a subsection, for other prose before the subsection, for each other subsection, for each
-/// forwarded call written under `Returned directly`, and, in an `anyhow` fn, for each well-formed
-/// bullet with an `as` clause.
+/// forwarded call written under `Returned directly`, and for each well-formed bullet with an `as`
+/// clause in an `anyhow` fn, or with an `as` clause that names more than one target in any other
+/// fn.
 fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Finding> {
     let level = section.level;
     let contract_forms = format!(
@@ -2581,15 +2533,30 @@ fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Findi
                     });
                 }
             }
+            let placed_with_as = section.direct_bullets.iter().filter(|bullet| {
+                bullet.status == BulletStatus::Placed && bullet.as_targets.is_some()
+            });
             if fn_item.is_anyhow {
+                findings
+                    .extend(placed_with_as.map(|bullet| anyhow_as_finding(&fn_item.name, bullet)));
+            } else {
                 findings.extend(
-                    section
-                        .direct_bullets
-                        .iter()
+                    placed_with_as
                         .filter(|bullet| {
-                            bullet.status == BulletStatus::Placed && bullet.as_targets.is_some()
+                            bullet
+                                .as_targets
+                                .as_ref()
+                                .is_some_and(|targets| targets.len() > 1)
                         })
-                        .map(|bullet| anyhow_as_finding(&fn_item.name, bullet)),
+                        .map(|bullet| Finding {
+                            position: bullet.position,
+                            message: format!(
+                                "an `as` clause names one target, but \"{}\" names more than one; \
+                                 write \"{}\" and name the targets in the free text",
+                                bullet.quoted(),
+                                direct_suggestion(&bullet.head, &AsRequirement::Absent)
+                            ),
+                        }),
                 );
             }
         }
@@ -2682,46 +2649,6 @@ fn unique_obligations(obligations: &[Obligation]) -> Vec<&Obligation> {
 
 /// # Returns
 ///
-/// How a call obligation of `kind` maps its callee's errors on their way out of the fn, for the
-/// messages of a callee whose errors leave in more than one way, such as "unmapped" or
-/// ``"mapped into [`Error::Io`]"``.
-fn describe_way(kind: &ObligationKind) -> String {
-    match kind {
-        ObligationKind::Forward {
-            mapping: Mapping::Unchanged,
-            ..
-        } => "unmapped".to_owned(),
-        ObligationKind::Forward {
-            mapping: Mapping::Context,
-            ..
-        } => format!("wrapped in an [`{}`]", SymbolPath::anyhow_error()),
-        ObligationKind::Forward {
-            mapping: Mapping::Converted {
-                target: Some(target),
-            },
-            ..
-        } => format!("converted into [`{target}`]"),
-        ObligationKind::Forward {
-            mapping: Mapping::Converted { target: None },
-            ..
-        } => "converted into an error type that `errors-doc` can't name".to_owned(),
-        ObligationKind::Forward {
-            mapping: Mapping::Into { errors },
-            ..
-        }
-        | ObligationKind::Either { errors, .. } => format!(
-            "mapped into {}",
-            join_links(&mapped_primaries(errors), " or ")
-        ),
-        ObligationKind::EitherUnknown { mapper, .. } => format!("mapped with {mapper}"),
-        ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => {
-            "returned directly".to_owned()
-        }
-    }
-}
-
-/// # Returns
-///
 /// The finding of `bullet`, a direct bullet with an `as` clause in the `anyhow` fn `fn_name`, at
 /// the bullet, which suggests the bullet without the clause.
 fn anyhow_as_finding(fn_name: &str, bullet: &DirectBullet) -> Finding {
@@ -2759,44 +2686,25 @@ fn join_links(paths: &[SymbolPath], separator: &str) -> String {
 
 /// # Returns
 ///
-/// The spellings of each target that a mapper maps errors into, as [`Spellings::paths`] gives them,
-/// once each.
-fn mapped_targets(errors: &[Spellings]) -> Vec<Vec<SymbolPath>> {
-    let mut targets: Vec<Vec<SymbolPath>> = Vec::new();
-    for error in errors {
-        let target = error.paths().to_vec();
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
+/// What the `as` clause must say for an error mapped into `errors`: their one target, as
+/// [`mapped_targets`] gives it, or no `as` clause if they name more than one.
+fn target_requirement(errors: &[Spellings]) -> AsRequirement {
+    match <[_; 1]>::try_from(mapped_targets(errors)) {
+        Ok([spellings]) => AsRequirement::Target { spellings },
+        Err(_) => AsRequirement::Absent,
     }
-    targets
 }
 
 /// # Returns
 ///
-/// The primary spelling of each target that a mapper maps errors into, as [`mapped_targets`] gives
-/// them.
-fn mapped_primaries(errors: &[Spellings]) -> Vec<SymbolPath> {
-    mapped_targets(errors)
-        .into_iter()
-        .filter_map(|target| target.into_iter().next())
-        .collect()
-}
-
-/// # Returns
-///
-/// The `as` clause that fits `requirement`, such as ``, as [`E::A`] or [`E::B`]``, with `[..]` for
-/// targets that aren't checked, or nothing if the bullet may take none.
+/// The `as` clause that fits `requirement`, such as ``, as [`E::A`]``, with `[..]` for a target
+/// that isn't checked, or nothing if the bullet may take none.
 fn as_clause_text(requirement: &AsRequirement) -> String {
     match requirement {
         AsRequirement::Absent => String::new(),
-        AsRequirement::Targets { targets } => {
-            let primaries: Vec<SymbolPath> = targets
-                .iter()
-                .filter_map(|spellings| spellings.first().cloned())
-                .collect();
-            format!(", as {}", join_links(&primaries, " or "))
-        }
+        AsRequirement::Target { spellings } => spellings
+            .first()
+            .map_or_default(|primary| format!(", as [`{primary}`]")),
         AsRequirement::TypeOrVariants { error_type } => format!(", as [`{error_type}`]"),
         AsRequirement::Unchecked => ", as [..]".to_owned(),
     }
@@ -2810,7 +2718,7 @@ const fn placeholder_hint(requirement: &AsRequirement) -> &'static str {
     match requirement {
         AsRequirement::Unchecked => ", naming what the errors become in place of `[..]`",
         AsRequirement::Absent
-        | AsRequirement::Targets { .. }
+        | AsRequirement::Target { .. }
         | AsRequirement::TypeOrVariants { .. } => "",
     }
 }
@@ -2819,11 +2727,29 @@ const fn placeholder_hint(requirement: &AsRequirement) -> &'static str {
 ///
 /// How a bullet's `as` clause with `as_targets`, or none if [`None`], reads in a message, such as
 /// ``says ", as [`E::A`]"``.
-fn describe_as_clause(as_targets: Option<&Vec<SymbolPath>>) -> String {
+fn describe_as_clause(as_targets: Option<&[SymbolPath]>) -> String {
     as_targets.map_or_else(
         || "has no `as` clause".to_owned(),
         |targets| format!("says \", as {}\"", join_links(targets, " or ")),
     )
+}
+
+/// # Returns
+///
+/// How the `as` clause with `as_targets` of a bullet that doesn't fit `requirement` reads in a
+/// message, as [`describe_as_clause`] words it. A clause that names more than one target, while
+/// `requirement` asks for one, says so.
+fn describe_mismatched_as_clause(
+    as_targets: Option<&[SymbolPath]>,
+    requirement: &AsRequirement,
+) -> String {
+    let description = describe_as_clause(as_targets);
+    if *requirement != AsRequirement::Absent && as_targets.is_some_and(|targets| targets.len() > 1)
+    {
+        format!("{description}, which names more than one target")
+    } else {
+        description
+    }
 }
 
 /// # Returns
@@ -3217,20 +3143,26 @@ mod tests {
         let several =
             "    call().map_err(|e| if e.a() { Error::A } else { Error::B })?;\n    Ok(())";
         assert_eq!(
-            mismatch(
-                "[`call`]'s errors, as [`Error::A`] or [`Error::B`].",
-                several
-            ),
+            mismatch("[`call`]'s errors.", several),
             Vec::<String>::new()
         );
-        assert_eq!(
-            mismatch("[`call`]'s errors, as [`Error::A`].", several),
-            [
-                "7:1: `subject` maps errors from `call` into [`Error::A`] or [`Error::B`], but \
-                 its bullet says \", as [`Error::A`]\"; write \"* [`call`]'s errors, as \
-                 [`Error::A`] or [`Error::B`].\""
-            ]
-        );
+        for (bullet, said) in [
+            (
+                "[`call`]'s errors, as [`Error::A`] or [`Error::B`].",
+                "[`Error::A`] or [`Error::B`]",
+            ),
+            ("[`call`]'s errors, as [`Error::A`].", "[`Error::A`]"),
+        ] {
+            assert_eq!(
+                mismatch(bullet, several),
+                [format!(
+                    "7:1: `subject` forwards errors from `call` in more than one way (mapped into \
+                     [`Error::A`] and mapped into [`Error::B`]), which takes no `as` clause, but \
+                     its bullet says \", as {said}\"; write \"* [`call`]'s errors.\""
+                )],
+                "`{bullet}`"
+            );
+        }
     }
 
     #[test]
@@ -3267,11 +3199,19 @@ mod tests {
     fn conversions_may_name_a_variant_of_their_target_type() {
         let into = "    call().map_err(Into::into)?;\n    Ok(())";
         assert_eq!(
+            mismatch("[`call`]'s errors, as [`Error::Db`].", into),
+            Vec::<String>::new()
+        );
+        assert_eq!(
             mismatch(
                 "[`call`]'s errors, as [`Error::Db`] or [`Error::Io`].",
                 into
             ),
-            Vec::<String>::new()
+            [
+                "7:1: `subject` converts errors from `call` into [`Error`], but its bullet says \
+                 \", as [`Error::Db`] or [`Error::Io`]\", which names more than one target; write \
+                 \"* [`call`]'s errors, as [`Error`].\""
+            ]
         );
         assert_eq!(
             mismatch("[`call`]'s errors, as [`Other::Db`].", into),
@@ -3990,13 +3930,11 @@ mod tests {
             checked(&subject(&heads, &[], method_mapped)),
             [
                 "7:1: [`Error::A`] is what `subject` maps `load`'s errors into; replace the \
-                 bullet with \"* [`<type>::load`]'s errors, as [`Error::A`] or [`Error::B`].\" \
-                 under `Forwarded from calls`, with the method's type or trait in place of \
-                 `<type>`",
+                 bullet with \"* [`<type>::load`]'s errors.\" under `Forwarded from calls`, with \
+                 the method's type or trait in place of `<type>`",
                 "8:1: [`Error::B`] is what `subject` maps `load`'s errors into, which \"* \
-                 [`<type>::load`]'s errors, as [`Error::A`] or [`Error::B`].\" documents under \
-                 `Forwarded from calls`; remove the bullet, with the method's type or trait in \
-                 place of `<type>`",
+                 [`<type>::load`]'s errors.\" documents under `Forwarded from calls`; remove the \
+                 bullet, with the method's type or trait in place of `<type>`",
             ]
         );
         let path_mapped =
@@ -4005,11 +3943,9 @@ mod tests {
             checked(&subject(&heads, &[], path_mapped)),
             [
                 "7:1: [`Error::A`] is what `subject` maps `load`'s errors into; replace the \
-                 bullet with \"* [`load`]'s errors, as [`Error::A`] or [`Error::B`].\" under \
-                 `Forwarded from calls`",
+                 bullet with \"* [`load`]'s errors.\" under `Forwarded from calls`",
                 "8:1: [`Error::B`] is what `subject` maps `load`'s errors into, which \"* \
-                 [`load`]'s errors, as [`Error::A`] or [`Error::B`].\" documents under `Forwarded \
-                 from calls`; remove the bullet",
+                 [`load`]'s errors.\" documents under `Forwarded from calls`; remove the bullet",
             ]
         );
     }
@@ -4590,7 +4526,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_a_helper_maps_a_bound_error_into_are_the_as_targets_of_its_call() {
+    fn errors_a_helper_maps_a_bound_error_into_are_documented_by_its_call() {
         let source_text = |direct: &[&str], calls: &[&str]| {
             format!(
                 "{}fn classify(error: E) -> Error {{\n    if large(&error) {{\n        return \
@@ -4608,15 +4544,11 @@ mod tests {
             checked(&source_text(&[payload_rejected], &[])),
             [
                 "7:1: [`Error::PayloadRejected`] is what `subject` maps `insert`'s errors into; \
-                 replace the bullet with \"* [`insert`]'s errors, as [`Error::Timeout`] or \
-                 [`Error::PayloadRejected`].\" under `Forwarded from calls`"
+                 replace the bullet with \"* [`insert`]'s errors.\" under `Forwarded from calls`"
             ]
         );
         assert_eq!(
-            checked(&source_text(
-                &[],
-                &["[`insert`]'s errors, as [`Error::Timeout`] or [`Error::PayloadRejected`]."]
-            )),
+            checked(&source_text(&[], &["[`insert`]'s errors."])),
             Vec::<String>::new()
         );
     }
@@ -5350,14 +5282,16 @@ mod tests {
                 &["[`anyhow::Error`] if connecting fails."],
                 &[]
             )),
-            Vec::<String>::new()
+            [
+                "10:27: `subject` forwards errors from `connect`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`connect`]'s errors.\""
+            ]
         );
         assert_eq!(
             checked(&context_fn(import, &[], &[])),
             [
                 "6:27: `subject` forwards errors from `connect`, but `Forwarded from calls` has \
-                 no bullet for it; add \"* [`connect`]'s errors.\", or \"* [`anyhow::Error`] if \
-                 ...\" under `Returned directly` if it is an `Option`"
+                 no bullet for it; add \"* [`connect`]'s errors.\""
             ]
         );
         let wrapping = "    connect().context(\"c\")?;\n    Ok(())";
@@ -6627,7 +6561,7 @@ mod tests {
     }
 
     #[test]
-    fn helpers_that_fail_the_pass_through_rules_need_as_targets() {
+    fn helpers_that_fail_the_pass_through_rules_are_mappers() {
         let source_text = |calls: &[&str]| {
             format!(
                 "async fn classify_async(error: Error) -> Error {{\n    if invalid(&error) {{\n    \
@@ -6642,17 +6576,17 @@ mod tests {
         };
         assert_eq!(
             checked(&source_text(&["[`insert`]'s errors."])),
-            [
-                "13:1: `subject` maps errors from `insert` into [`Error::Invalid`], but its \
-                 bullet has no `as` clause; write \"* [`insert`]'s errors, as \
-                 [`Error::Invalid`].\""
-            ]
+            Vec::<String>::new()
         );
         assert_eq!(
             checked(&source_text(&[
                 "[`insert`]'s errors, as [`Error::Invalid`]."
             ])),
-            Vec::<String>::new()
+            [
+                "13:1: `subject` forwards errors from `insert` in more than one way (mapped into \
+                 [`Error::Invalid`] and mapped another way), which takes no `as` clause, but its \
+                 bullet says \", as [`Error::Invalid`]\"; write \"* [`insert`]'s errors.\""
+            ]
         );
     }
     #[test]
@@ -6690,11 +6624,7 @@ mod tests {
         for body in [shadowed, mutated] {
             assert_eq!(
                 checked(&source_text(body, &["[`insert`]'s errors."])),
-                [
-                    "19:1: `subject` maps errors from `insert` into [`Error::Invalid`], but its \
-                     bullet has no `as` clause; write \"* [`insert`]'s errors, as \
-                     [`Error::Invalid`].\""
-                ],
+                Vec::<String>::new(),
                 "{body}"
             );
         }
@@ -7513,7 +7443,7 @@ mod tests {
             "///\n",
             "/// ## Forwarded from calls\n",
             "///\n",
-            "/// * [`load`]'s errors, as [`Outer::V`] or [`Outer::W`].\n",
+            "/// * [`load`]'s errors.\n",
             "pub fn two(n: usize) -> Result<u32, Outer> {\n",
             "    load(n).map_err(|e| if e.is_a() { Outer::V(Inner::A) } else { Outer::W(Inner::B) \
              })\n",
@@ -11724,7 +11654,7 @@ mod tests {
             (
                 "    load().map_err(|e| if e.a() { Error::A } else { Error::B })?;\n    \
                  load().map_err(Error::C)?;\n    Ok(())",
-                "mapped into [`Error::A`] or [`Error::B`] and mapped into [`Error::C`]",
+                "mapped into [`Error::A`], mapped into [`Error::B`] and mapped into [`Error::C`]",
             ),
             (
                 "    load()?;\n    load().map_err(Into::into)?;\n    Ok(())",
@@ -11827,8 +11757,8 @@ mod tests {
             checked(&subject(
                 &[],
                 &[
-                    "[`load`]'s errors, as [`Error::Io`].",
-                    "[`parse`]'s errors, as [`Error::Syntax`] or [`Error::Range`]."
+                    "[`parse`]'s errors.",
+                    "[`load`]'s errors, as [`Error::Io`]."
                 ],
                 body
             )),
@@ -11842,10 +11772,23 @@ mod tests {
             )),
             [
                 "7:1: `subject` maps errors from `load` into [`Error::Io`], but its bullet has no \
-                 `as` clause; write \"* [`load`]'s errors, as [`Error::Io`].\"",
-                "8:1: `subject` maps errors from `parse` into [`Error::Range`] or \
-                 [`Error::Syntax`], but its bullet has no `as` clause; write \"* [`parse`]'s \
-                 errors, as [`Error::Range`] or [`Error::Syntax`].\"",
+                 `as` clause; write \"* [`load`]'s errors, as [`Error::Io`].\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &[
+                    "[`load`]'s errors, as [`Error::Io`].",
+                    "[`parse`]'s errors, as [`Error::Syntax`] or [`Error::Range`]."
+                ],
+                body
+            )),
+            [
+                "8:1: `subject` forwards errors from `parse` in more than one way (mapped into \
+                 [`Error::Range`] and mapped into [`Error::Syntax`]), which takes no `as` clause, \
+                 but its bullet says \", as [`Error::Syntax`] or [`Error::Range`]\"; write \"* \
+                 [`parse`]'s errors.\""
             ]
         );
     }
@@ -12938,6 +12881,1095 @@ mod tests {
         assert_eq!(
             checked(source_text),
             ["3:1: `fail` returns nothing, so it can't fail; remove its `## Errors` section",]
+        );
+    }
+
+    #[test]
+    fn a_closures_return_value_is_a_target_and_free_text_may_name_the_targets() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::Other`].\n",
+            "pub fn run3() -> Result<(), Error> {\n",
+            "    load().map_err(|err| {\n",
+            "        if is_missing(&err) {\n",
+            "            return Error::NotFound;\n",
+            "        }\n",
+            "        Error::Other\n",
+            "    })?;\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, mapped into [`Error::NotFound`] when the item is missing \
+             and into\n",
+            "///   [`Error::Other`] otherwise.\n",
+            "pub fn run3_fixed() -> Result<(), Error> {\n",
+            "    load().map_err(|err| {\n",
+            "        if is_missing(&err) {\n",
+            "            return Error::NotFound;\n",
+            "        }\n",
+            "        Error::Other\n",
+            "    })?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `run3` forwards errors from `load` in more than one way (mapped into \
+                 [`Error::Other`] and mapped into [`Error::NotFound`]), which takes no `as` \
+                 clause, but its bullet says \", as [`Error::Other`]\"; write \"* [`load`]'s \
+                 errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_conversion_branch_is_a_target_of_its_own() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::NotFound`].\n",
+            "pub fn run() -> Result<(), Error> {\n",
+            "    load().map_err(|err| if is_missing(&err) { Error::NotFound } else { err.into() \
+             })?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `run` forwards errors from `load` in more than one way (mapped into \
+                 [`Error::NotFound`] and mapped another way), which takes no `as` clause, but its \
+                 bullet says \", as [`Error::NotFound`]\"; write \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_early_return_defeats_the_conversion_shortcut() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error`].\n",
+            "pub fn early_return() -> Result<(), Error> {\n",
+            "    load().map_err(|err| {\n",
+            "        if is_missing(&err) {\n",
+            "            return Error::NotFound;\n",
+            "        }\n",
+            "        err.into()\n",
+            "    })?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `early_return` forwards errors from `load` in more than one way (mapped \
+                 into [`Error::NotFound`] and mapped another way), which takes no `as` clause, \
+                 but its bullet says \", as [`Error`]\"; write \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_or_list_of_a_match_closure_is_rejected() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::NotFound`] or [`Error::Other`].\n",
+            "pub fn run() -> Result<(), Error> {\n",
+            "    load().map_err(|err| match err.kind() {\n",
+            "        Kind::Missing => Error::NotFound,\n",
+            "        _ => Error::Other,\n",
+            "    })\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `run` forwards errors from `load` in more than one way (mapped into \
+                 [`Error::NotFound`] and mapped into [`Error::Other`]), which takes no `as` \
+                 clause, but its bullet says \", as [`Error::NotFound`] or [`Error::Other`]\"; \
+                 write \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mapper_fn_with_a_return_takes_no_as_clause() {
+        let source_text = concat!(
+            "/// Inserts a row.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`insert`]'s errors, as [`Error::Timeout`] or [`Error::PayloadRejected`].\n",
+            "pub fn insert_row(row: Row) -> Result<(), Error> {\n",
+            "    insert(row).map_err(classify)\n",
+            "}\n",
+            "\n",
+            "fn classify(error: DbError) -> Error {\n",
+            "    if error.is_too_large() {\n",
+            "        return Error::PayloadRejected;\n",
+            "    }\n",
+            "    Error::Timeout\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `insert_row` forwards errors from `insert` in more than one way (mapped \
+                 into [`Error::Timeout`] and mapped into [`Error::PayloadRejected`]), which takes \
+                 no `as` clause, but its bullet says \", as [`Error::Timeout`] or \
+                 [`Error::PayloadRejected`]\"; write \"* [`insert`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_bullet_of_a_multi_target_mapping_takes_no_as_clause() {
+        let source_text = concat!(
+            "/// Inserts a row.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Empty`] if `row` is empty.\n",
+            "pub fn insert_row(row: Row) -> Result<(), Error> {\n",
+            "    if row.is_empty() {\n",
+            "        return Err(Error::Empty);\n",
+            "    }\n",
+            "    insert(row).map_err(classify)\n",
+            "}\n",
+            "\n",
+            "fn classify(error: DbError) -> Error {\n",
+            "    if error.is_too_large() {\n",
+            "        return Error::PayloadRejected;\n",
+            "    }\n",
+            "    Error::Timeout\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:5: `insert_row` forwards errors from `insert` in more than one way (mapped \
+                 into [`Error::Timeout`] and mapped into [`Error::PayloadRejected`]), but \
+                 `Forwarded from calls` has no bullet for it; add \"* [`insert`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn one_target_through_branches_returns_diverging_arms_and_conversions_keeps_its_as_clause() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::Load`].\n",
+            "/// * [`store`]'s errors, as [`Error::Store`].\n",
+            "/// * [`send`]'s errors, as [`Error`].\n",
+            "pub fn run() -> Result<(), Error> {\n",
+            "    load().map_err(|err| {\n",
+            "        if err.is_fatal() {\n",
+            "            return Error::Load(err.to_string());\n",
+            "        }\n",
+            "        Error::Load(String::new())\n",
+            "    })?;\n",
+            "    send().map_err(|err| err.into())?;\n",
+            "    store().map_err(|err| match err.kind() {\n",
+            "        Kind::Io => Error::Store(err),\n",
+            "        _ => unreachable!(),\n",
+            "    })\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_one_target_mapper_without_an_as_clause_is_told_to_add_it() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn run() -> Result<(), Error> {\n",
+            "    load().map_err(|err| Error::Load(err))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `run` maps errors from `load` into [`Error::Load`], but its bullet has no \
+                 `as` clause; write \"* [`load`]'s errors, as [`Error::Load`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_let_closure_passed_as_a_mapper_reads_its_returns() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::NotFound`] or [`Error::Other`].\n",
+            "pub fn run() -> Result<(), Error> {\n",
+            "    let to_error = |err: Inner| {\n",
+            "        if err.is_missing() {\n",
+            "            return Error::NotFound;\n",
+            "        }\n",
+            "        Error::Other\n",
+            "    };\n",
+            "    load().map_err(to_error)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `run` forwards errors from `load` in more than one way (mapped into \
+                 [`Error::Other`] and mapped into [`Error::NotFound`]), which takes no `as` \
+                 clause, but its bullet says \", as [`Error::NotFound`] or [`Error::Other`]\"; \
+                 write \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_err_arm_mapped_by_a_multi_target_helper_takes_no_as_clause() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::A`] or [`Error::B`].\n",
+            "pub fn run() -> Result<(), Error> {\n",
+            "    match load() {\n",
+            "        Ok(()) => Ok(()),\n",
+            "        Err(e) => Err(to_error(e)),\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "fn to_error(e: Inner) -> Error {\n",
+            "    if e.is_a() { Error::A } else { Error::B }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `run` forwards errors from `load` in more than one way (mapped into \
+                 [`Error::A`] and mapped into [`Error::B`]), which takes no `as` clause, but its \
+                 bullet says \", as [`Error::A`] or [`Error::B`]\"; write \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_join_error_mapped_by_a_multi_target_closure_takes_no_as_clause() {
+        let source_text = concat!(
+            "/// Joins the worker.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`tokio::task::JoinError`], as [`Error::Panicked`] or [`Error::Cancelled`], if \
+             the task fails.\n",
+            "pub async fn join_listed() -> Result<(), Error> {\n",
+            "    let handle = tokio::spawn(async { work() });\n",
+            "    handle\n",
+            "        .await\n",
+            "        .map_err(|e| if e.is_panic() { Error::Panicked } else { Error::Cancelled \
+             })?;\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Joins the worker.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`tokio::task::JoinError`] if the task fails, mapped into [`Error::Panicked`] \
+             or\n",
+            "///   [`Error::Cancelled`].\n",
+            "pub async fn join_fixed() -> Result<(), Error> {\n",
+            "    let handle = tokio::spawn(async { work() });\n",
+            "    handle\n",
+            "        .await\n",
+            "        .map_err(|e| if e.is_panic() { Error::Panicked } else { Error::Cancelled \
+             })?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `join_listed` returns [`tokio::task::JoinError`] directly, mapped in more \
+                 than one way (mapped into [`Error::Panicked`] and mapped into \
+                 [`Error::Cancelled`]), which takes no `as` clause, but its bullet says \", as \
+                 [`Error::Panicked`] or [`Error::Cancelled`]\"; write \"* \
+                 [`tokio::task::JoinError`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_unwrapped_under_a_multi_target_mapper_take_no_as_clause() {
+        let source_text = concat!(
+            "/// Loads with retries.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::Empty`] if `id` is 0.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "/// * [`retry`]'s errors.\n",
+            "pub fn run(id: u64) -> Result<(), Error> {\n",
+            "    retry(|| {\n",
+            "        if id == 0 {\n",
+            "            return Err(Inner::Empty);\n",
+            "        }\n",
+            "        load(id)\n",
+            "    })\n",
+            "    .map_err(to_error)\n",
+            "}\n",
+            "\n",
+            "fn to_error(e: Inner) -> Error {\n",
+            "    if e.is_a() { Error::A } else { Error::B }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_head_for_a_variant_that_a_multi_target_mapper_builds_is_reported_for_removal() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::NotFound`] if the item is missing.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn run() -> Result<(), Error> {\n",
+            "    load().map_err(|e| if e.is_missing() { Error::NotFound } else { Error::Other \
+             })?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Error::NotFound`] is what `run` maps `load`'s errors into, which \"* \
+                 [`load`]'s errors.\" documents under `Forwarded from calls`; remove the bullet",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_conversion_names_one_target() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::A`] or [`Error::B`].\n",
+            "/// * [`store`]'s errors, as [`Error`].\n",
+            "pub fn run() -> Result<(), Error> {\n",
+            "    load().map_err(Into::into)?;\n",
+            "    store().map_err(Into::into)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `run` converts errors from `load` into [`Error`], but its bullet says \", \
+                 as [`Error::A`] or [`Error::B`]\", which names more than one target; write \"* \
+                 [`load`]'s errors, as [`Error`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unresolved_mapper_takes_one_unchecked_target() {
+        let source_text = concat!(
+            "/// Sends.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`send`]'s errors, as [`Status`].\n",
+            "/// * [`recv`]'s errors, as [`Status`] or [`Other`].\n",
+            "pub fn run() -> Result<(), Status> {\n",
+            "    send().map_err(other::to_status)?;\n",
+            "    recv().map_err(other::to_status)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: `run` maps errors from `recv` with `other::to_status`, which `errors-doc` \
+                 can't resolve, but its bullet says \", as [`Status`] or [`Other`]\", which names \
+                 more than one target; write \"* [`recv`]'s errors, as [..].\", naming what the \
+                 errors become in place of `[..]`",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_built_variant_beside_an_unresolved_call_or_a_passed_on_error_is_more_than_one_target() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::NotFound`].\n",
+            "pub fn unknown_branch() -> Result<(), Error> {\n",
+            "    load().map_err(|err| if is_missing(&err) { Error::NotFound } else { \
+             other::convert(err) })\n",
+            "}\n",
+            "\n",
+            "/// Stores.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`store`]'s errors, as [`Error::NotFound`].\n",
+            "pub fn identity_branch() -> Result<(), Error> {\n",
+            "    store().map_err(|err| if is_missing(&err) { Error::NotFound } else { err })\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `unknown_branch` forwards errors from `load` in more than one way (mapped \
+                 into [`Error::NotFound`] and mapped another way), which takes no `as` clause, \
+                 but its bullet says \", as [`Error::NotFound`]\"; write \"* [`load`]'s errors.\"",
+                "18:1: `identity_branch` forwards errors from `store` in more than one way \
+                 (mapped into [`Error::NotFound`] and mapped another way), which takes no `as` \
+                 clause, but its bullet says \", as [`Error::NotFound`]\"; write \"* [`store`]'s \
+                 errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pass_through_helper_with_a_return_keeps_its_rule() {
+        let source_text = concat!(
+            "/// Inserts a row.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`DbError::PayloadRejected`] if the row is too large.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`insert`]'s errors.\n",
+            "pub fn insert_row(row: Row) -> Result<(), DbError> {\n",
+            "    insert(row).map_err(classify)\n",
+            "}\n",
+            "\n",
+            "fn classify(error: DbError) -> DbError {\n",
+            "    if error.is_too_large() {\n",
+            "        return DbError::PayloadRejected;\n",
+            "    }\n",
+            "    error\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_error_factory_reads_no_return() {
+        let source_text = concat!(
+            "/// Checks.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::B`] if the check fails.\n",
+            "pub fn check(x: bool) -> Result<(), Error> {\n",
+            "    let fail = || {\n",
+            "        if x {\n",
+            "            return Error::A;\n",
+            "        }\n",
+            "        Error::B\n",
+            "    };\n",
+            "    Err(fail())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_multi_target_mapping_beside_an_unmapped_forward_lists_every_way() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Error::Other`].\n",
+            "pub fn mixed() -> Result<(), Error> {\n",
+            "    load()?;\n",
+            "    load().map_err(|err| if is_missing(&err) { Error::NotFound } else { Error::Other \
+             })?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `mixed` forwards errors from `load` in more than one way (unmapped, mapped \
+                 into [`Error::NotFound`] and mapped into [`Error::Other`]), which takes no `as` \
+                 clause, but its bullet says \", as [`Error::Other`]\"; write \"* [`load`]'s \
+                 errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_trait_contracts_as_clause_names_one_target() {
+        let source_text = concat!(
+            "pub trait Store {\n",
+            "    /// Loads.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Returned directly\n",
+            "    ///\n",
+            "    /// * [`Inner::Bad`], as [`Error::A`] or [`Error::B`], if bad.\n",
+            "    fn load(&self) -> Result<(), Error>;\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:5: an `as` clause names one target, but \"[`Inner::Bad`], as [`Error::A`] or \
+                 [`Error::B`]\" names more than one; write \"* [`Inner::Bad`] if ...\" and name \
+                 the targets in the free text",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_head_written_for_ensure_documents_no_context_call() {
+        let source_text = concat!(
+            "use anyhow::Context;\n",
+            "\n",
+            "/// Loads the config.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if `enabled` is false.\n",
+            "fn load(enabled: bool, path: &std::path::Path) -> anyhow::Result<String> {\n",
+            "    anyhow::ensure!(enabled, \"disabled\");\n",
+            "    let text = std::fs::read_to_string(path).context(\"failed to read\")?;\n",
+            "    Ok(text)\n",
+            "}\n",
+            "\n",
+            "/// Loads the config.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if `enabled` is false.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`std::fs::read_to_string`]'s errors.\n",
+            "fn load_fixed(enabled: bool, path: &std::path::Path) -> anyhow::Result<String> {\n",
+            "    anyhow::ensure!(enabled, \"disabled\");\n",
+            "    let text = std::fs::read_to_string(path).context(\"failed to read\")?;\n",
+            "    Ok(text)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:71: `load` forwards errors from `std::fs::read_to_string`, but `Forwarded \
+                 from calls` has no bullet for it; add \"* [`std::fs::read_to_string`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_option_callee_under_a_context_is_a_forward() {
+        let source_text = concat!(
+            "use anyhow::{Context, Result};\n",
+            "\n",
+            "fn find(id: u64) -> Option<u64> {\n",
+            "    (id != 0).then_some(id)\n",
+            "}\n",
+            "\n",
+            "/// Finds the entry.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if no entry has `id`.\n",
+            "fn by_head(id: u64) -> Result<u64> {\n",
+            "    find(id).with_context(|| format!(\"no entry {id}\"))\n",
+            "}\n",
+            "\n",
+            "/// Finds the entry.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`find`]'s errors, when no entry has `id`.\n",
+            "fn by_call(id: u64) -> Result<u64> {\n",
+            "    find(id).with_context(|| format!(\"no entry {id}\"))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "15:5: `by_head` forwards errors from `find`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`find`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_context_on_var_os_needs_its_call_bullet() {
+        let source_text = concat!(
+            "use anyhow::Context;\n",
+            "use anyhow::Result;\n",
+            "\n",
+            "/// Connects to the server.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if `SERVER_URL` isn't set.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`connect`]'s errors.\n",
+            "fn connect_from_env() -> Result<Connection> {\n",
+            "    let url = std::env::var_os(\"SERVER_URL\").context(\"`SERVER_URL` isn't \
+             set\")?;\n",
+            "    connect(&url).context(\"failed to connect\")\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "16:79: `connect_from_env` forwards errors from `std::env::var_os`, but \
+                 `Forwarded from calls` has no bullet for it; add \"* [`std::env::var_os`]'s \
+                 errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn bound_calls_and_err_arm_contexts_are_forwards_and_heads_document_built_errors() {
+        let source_text = concat!(
+            "use anyhow::Context;\n",
+            "\n",
+            "/// Reads the file.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if reading or parsing fails.\n",
+            "fn read(path: &std::path::Path) -> anyhow::Result<Config> {\n",
+            "    let result = std::fs::read_to_string(path);\n",
+            "    let text = result.context(\"failed to read\")?;\n",
+            "    match parse(&text) {\n",
+            "        Ok(config) => Ok(config),\n",
+            "        Err(err) => Err(err.context(\"failed to parse\")),\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "/// Starts the server.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if:\n",
+            "///   * `port` is 0;\n",
+            "///   * `host` is empty;\n",
+            "///   * `name` is [`None`]; or\n",
+            "///   * the mode is unknown.\n",
+            "fn start(host: &str, port: u16, name: Option<&str>, mode: u8) -> anyhow::Result<()> \
+             {\n",
+            "    if port == 0 {\n",
+            "        anyhow::bail!(\"port 0 is not allowed\");\n",
+            "    }\n",
+            "    anyhow::ensure!(!host.is_empty(), \"the host is empty\");\n",
+            "    let _name = name.ok_or_else(|| anyhow::anyhow!(\"no name\"))?;\n",
+            "    if mode > 2 {\n",
+            "        return Err(anyhow::anyhow!(\"unknown mode {mode}\"));\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:48: `read` forwards errors from `std::fs::read_to_string`, but `Forwarded \
+                 from calls` has no bullet for it; add \"* [`std::fs::read_to_string`]'s errors.\"",
+                "13:11: `read` forwards errors from `parse`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`parse`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn anyhow_fns_take_no_as_clause_and_typed_fns_keep_their_context_rule() {
+        let source_text = concat!(
+            "use anyhow::Context;\n",
+            "\n",
+            "/// Reads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`std::fs::read_to_string`]'s errors, as [`anyhow::Error`].\n",
+            "fn read(path: &std::path::Path) -> anyhow::Result<String> {\n",
+            "    std::fs::read_to_string(path).context(\"failed to read\")\n",
+            "}\n",
+            "\n",
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn run() -> anyhow::Result<()> {\n",
+            "    load().map_err(|err| if is_missing(&err) { Error::NotFound } else { Error::Other \
+             })?;\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "/// Reads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`std::fs::read_to_string`]'s errors, as [`anyhow::Error`].\n",
+            "fn read_typed(path: &std::path::Path) -> Result<String, Error> {\n",
+            "    let text = std::fs::read_to_string(path).context(\"failed to read\")?;\n",
+            "    Ok(text)\n",
+            "}\n",
+            "\n",
+            "/// Unwraps the ID.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if `id` is [`None`].\n",
+            "fn unwrap_id(id: Option<u64>) -> anyhow::Result<u64> {\n",
+            "    id.context(\"no ID\")\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:1: `read` is an `anyhow` fn, whose bullets take no `as` clause, but \
+                 \"[`std::fs::read_to_string`]'s errors, as [`anyhow::Error`]\" has one; write \
+                 \"* [`std::fs::read_to_string`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_context_on_a_call_in_an_anyhow_fn_needs_the_call_bullet() {
+        let anyhow_fn = |calls: &[&str], body: &str| {
+            subject(&["[`anyhow::Error`] if loading fails."], calls, body)
+                .replace("Result<(), Error>", "anyhow::Result<()>")
+        };
+        for (body, position) in
+            [
+                ("    load().context(\"c\")?;\n    Ok(())", "9:24"),
+                ("    load().with_context(|| \"c\")?;\n    Ok(())", "9:32"),
+                ("    load().await.context(\"c\")?;\n    Ok(())", "9:30"),
+                (
+                    "    let result = load();\n    result.context(\"c\")?;\n    Ok(())",
+                    "10:24",
+                ),
+                (
+                    "    let Err(e) = load() else {\n        return Ok(());\n    };\n    \
+                     Err(e).context(\"c\")",
+                    "9:18",
+                ),
+                (
+                    "    match load() {\n        Ok(()) => Ok(()),\n        Err(e) => \
+                     Err(e.context(\"c\")),\n    }",
+                    "9:11",
+                ),
+                (
+                    "    if let Err(e) = load() {\n        anyhow::bail!(e);\n    }\n    Ok(())",
+                    "9:21",
+                ),
+                (
+                    "    if let Err(e) = load() {\n        return Err(anyhow::anyhow!(e));\n    \
+                     }\n    Ok(())",
+                    "9:21",
+                ),
+                (
+                    "    match load() {\n        Err(e) if e.is_retryable() => Ok(()),\n        \
+                     result => result.context(\"c\"),\n    }",
+                    "9:11",
+                ),
+            ]
+        {
+            assert_eq!(
+                checked(&anyhow_fn(&[], body)),
+                [format!(
+                    "{position}: `subject` forwards errors from `load`, but `Forwarded from \
+                     calls` has no bullet for it; add \"* [`load`]'s errors.\""
+                )],
+                "`{body}`"
+            );
+            assert_eq!(
+                checked(&anyhow_fn(&["[`load`]'s errors."], body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+        for (body, column) in [
+            ("    retry(|| load().context(\"c\"))?;\n    Ok(())", 34),
+            (
+                "    retry(|| -> Result<(), Error> { load() }).context(\"c\")?;\n    Ok(())",
+                60,
+            ),
+        ] {
+            assert_eq!(
+                checked(&anyhow_fn(&[], body)),
+                ["retry", "load"].map(|callee| format!(
+                    "9:{column}: `subject` forwards errors from `{callee}`, but `Forwarded from \
+                     calls` has no bullet for it; add \"* [`{callee}`]'s errors.\""
+                )),
+                "`{body}`"
+            );
+            assert_eq!(
+                checked(&anyhow_fn(
+                    &["[`load`]'s errors.", "[`retry`]'s errors."],
+                    body
+                )),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn contexts_outside_anyhow_fns_keep_their_as_clause() {
+        let body = "    let text = load().context(\"c\")?;\n    Ok(text)";
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`load`]'s errors, as [`anyhow::Error`]."],
+                body
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`load`]'s errors."], body)),
+            [
+                "7:1: `subject` wraps errors from `load` in an [`anyhow::Error`], but its bullet \
+                 has no `as` clause; write \"* [`load`]'s errors, as [`anyhow::Error`].\""
+            ]
+        );
+    }
+
+    #[test]
+    fn as_clauses_naming_more_than_one_target_are_reported_for_each_requirement() {
+        assert_eq!(
+            checked(&subject(
+                &["[`DbError::Corrupted`], as [`Error::Db`] or [`Error::Io`], if corrupted."],
+                &[],
+                "    Err(DbError::Corrupted.into())"
+            )),
+            [
+                "7:1: `subject` returns [`DbError::Corrupted`] directly, converted into \
+                 [`Error`], but its bullet says \", as [`Error::Db`] or [`Error::Io`]\", which \
+                 names more than one target; write \"* [`DbError::Corrupted`], as [`Error`], if \
+                 ...\""
+            ]
+        );
+        let mapped = "    load().map_err(Error::Io)";
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`load`]'s errors, as [`Error::Io`] or [`Error::Db`]."],
+                mapped
+            )),
+            [
+                "7:1: `subject` maps errors from `load` into [`Error::Io`], but its bullet says \
+                 \", as [`Error::Io`] or [`Error::Db`]\", which names more than one target; write \
+                 \"* [`load`]'s errors, as [`Error::Io`].\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`load`]'s errors, as [`Error::Io`] or [`Error::Io`]."],
+                mapped
+            )),
+            [
+                "7:1: `subject` maps errors from `load` into [`Error::Io`], but its bullet says \
+                 \", as [`Error::Io`] or [`Error::Io`]\", which names more than one target; write \
+                 \"* [`load`]'s errors, as [`Error::Io`].\""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_direct_error_mapped_in_several_ways_lists_them() {
+        let body = "    let handle = tokio::spawn(async { work() });\n    handle\n        \
+                    .await\n        .map_err(|e| if e.is_panic() { Error::Panicked } else { \
+                    e.into() })?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &[], body)),
+            [
+                "8:76: `subject` returns [`tokio::task::JoinError`] directly, mapped in more than \
+                 one way (mapped into [`Error::Panicked`] and mapped another way), but `Returned \
+                 directly` has no bullet for it; add \"* [`tokio::task::JoinError`] if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`tokio::task::JoinError`] if the task fails."],
+                &[],
+                body
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn trait_contracts_with_one_target_or_in_anyhow_fns_keep_their_findings() {
+        let contract = |bullet: &str, return_type: &str| {
+            format!(
+                "pub trait Store {{\n    /// Loads.\n    ///\n    /// # Errors\n    ///\n    /// \
+                 ## Returned directly\n    ///\n    /// * {bullet}\n    fn load(&self) -> \
+                 {return_type};\n}}\n"
+            )
+        };
+        assert_eq!(
+            checked(&contract(
+                "[`Inner::Bad`], as [`Error::A`], if bad.",
+                "Result<(), Error>"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&contract(
+                "[`Inner::Bad`] if bad, mapped into [`Error::A`] or [`Error::B`].",
+                "Result<(), Error>"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&contract(
+                "[`Inner::Bad`], as [`Error::A`] or [`Error::B`], if bad.",
+                "anyhow::Result<()>"
+            )),
+            [
+                "8:5: `load` is an `anyhow` fn, whose bullets take no `as` clause, but \
+                 \"[`Inner::Bad`], as [`Error::A`] or [`Error::B`]\" has one; write \"* \
+                 [`Inner::Bad`] if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multi_target_mapping_in_an_anyhow_fn_keeps_the_plain_message() {
+        let body = "    load()?;\n    load().map_err(|e| if e.a() { Error::A } else { Error::B \
+                    })?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &[], body).replace("Result<(), Error>", "anyhow::Result<()>")),
+            [
+                "5:11: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_head_for_a_target_of_a_direct_error_mapped_in_several_ways_names_the_error() {
+        let body = "    let handle = tokio::spawn(async { work() });\n    \
+                    handle.await.map_err(|e| if e.is_panic() { Error::Panicked } else { \
+                    Error::Cancelled })?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Panicked`] if the task panics."],
+                &[],
+                body
+            )),
+            [
+                "7:1: [`Error::Panicked`] is what `subject` maps [`tokio::task::JoinError`] into; \
+                 replace the bullet with \"* [`tokio::task::JoinError`] if ...\""
+            ]
         );
     }
 }
