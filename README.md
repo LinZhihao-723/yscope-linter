@@ -331,6 +331,42 @@ its name or code.
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#34](https://github.com/y-scope/yscope-linter/issues/34) attributes a call's errors to its callee
+> only, lets local bindings shadow same-file fns, and takes a variant mapper's `as` target from the
+> variant. A run that passed before may fail:
+>
+> * A fn path or a callable parameter passed by name to a call is no longer a spelling of the call.
+>   So `helper(a, b).await?`, `retry(3, grpc_call, is_ok).await` and
+>   `cell.get_or_try_init(Self::init).await?` require a bullet for `helper`, `retry` and
+>   `OnceCell::get_or_try_init`, and a bullet for the argument, such as ``[`Self::init`]'s errors.``
+>   or ``* `grpc_call`'s errors.``, is reported as stale. A closure or an async block passed to a
+>   call is still unwrapped, and a spawned task still forwards a fn it runs by name, as in
+>   `spawn_blocking(compute)`.
+> * A bullet for a callable parameter is kept only when the fn hands the parameter to a spawn fn by
+>   name, as in `tracker.spawn(body)`. One that the body only mentions, such as a parameter that it
+>   stores or passes to another call, is reported as stale.
+> * A parameter or a local binding in effect, such as a `let`, a `for` or `match` arm pattern, or a
+>   closure's parameter, shadows a same-file fn of the same name, and a fn of a nested module, such
+>   as one in `#[cfg(test)] mod tests`, is out of scope for an unqualified name. So the `event` of
+>   `for event in events { planner.plan_event(event)?; }` is no longer a fn of the file, and
+>   requires a bullet for `plan_event`, and a shadowed mapper, as in `for wrap in mappers`, is
+>   resolved as an unknown one, whose `as` clause takes any target. Of two fns in scope, the one of
+>   the innermost module wins.
+> * The `as` target of a mapper that builds a tuple variant is the variant, whatever its arguments
+>   build. So `.map_err(|_| WireError::Overflow(String::new()))` requires
+>   ``as [`WireError::Overflow`]``, where ``as [`String`]`` passed, and
+>   `.map_err(|_| Outer::V(Inner::X))` requires ``as [`Outer::V`]``, where ``as [`Inner::X`]``
+>   passed. An error returned directly in a variant keeps its inner error as its head.
+>
+> To migrate: replace a bullet for an argument passed by name with a bullet for the callee, or pass
+> a closure that calls the argument to keep documenting its errors; remove the callable-parameter
+> bullets reported as stale; and rewrite the `as` clauses to the targets the findings name. See
+> [Closures passed to a call](docs/rules/errors-doc.md#closures-passed-to-a-call),
+> [Helpers](docs/rules/errors-doc.md#helpers),
+> [The `as` clause](docs/rules/errors-doc.md#the-as-clause) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >

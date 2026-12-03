@@ -56,6 +56,14 @@ pub struct FileIndex<'ast> {
     /// type.
     inherent_fns: HashMap<String, HashSet<String>>,
 
+    /// The names of the inline modules around each module of the file, outermost first, by the
+    /// module's index. The file's root module has index 0.
+    module_paths: Vec<Vec<String>>,
+
+    /// The indices into [`Self::module_paths`] of the inline modules around the item the walk is
+    /// in, innermost last.
+    module_stack: Vec<usize>,
+
     /// The impl self types and traits around the item the walk is in.
     owner_stack: Vec<Owner<'ast>>,
 }
@@ -65,7 +73,10 @@ impl<'ast> FileIndex<'ast> {
     ///
     /// The index of `syntax_tree`.
     pub fn build(syntax_tree: &'ast syn::File) -> Self {
-        let mut file_index = Self::default();
+        let mut file_index = Self {
+            module_paths: vec![Vec::new()],
+            ..Self::default()
+        };
         file_index.visit_file(syntax_tree);
         file_index
     }
@@ -75,6 +86,38 @@ impl<'ast> FileIndex<'ast> {
     /// The fns named `name` anywhere in the file.
     pub fn helper_fns(&self, name: &str) -> &[HelperFn<'ast>] {
         self.helper_fns.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Finds the free fns named `name` that an unqualified call in the inline module at
+    /// `module_path` may call: those declared in that module or in a module around it, from the
+    /// innermost such module that declares one.
+    ///
+    /// # Returns
+    ///
+    /// The fns.
+    pub fn free_fns_in_scope(&self, name: &str, module_path: &[String]) -> Vec<HelperFn<'ast>> {
+        let in_scope: Vec<(usize, HelperFn<'ast>)> = self
+            .helper_fns(name)
+            .iter()
+            .filter(|helper_fn| helper_fn.kind == HelperKind::Free)
+            .filter_map(|helper_fn| {
+                let fn_module_path = self
+                    .module_paths
+                    .get(helper_fn.module_index)
+                    .map_or(&[][..], Vec::as_slice);
+                module_path
+                    .starts_with(fn_module_path)
+                    .then_some((fn_module_path.len(), *helper_fn))
+            })
+            .collect();
+        let Some(innermost) = in_scope.iter().map(|(depth, _)| *depth).max() else {
+            return Vec::new();
+        };
+        in_scope
+            .into_iter()
+            .filter(|(depth, _)| *depth == innermost)
+            .map(|(_, helper_fn)| helper_fn)
+            .collect()
     }
 
     /// # Returns
@@ -297,12 +340,14 @@ impl<'ast> FileIndex<'ast> {
         }
     }
 
-    /// Records a fn body under its name, owned by the innermost impl or trait.
+    /// Records a fn body under its name, owned by the innermost impl or trait, in the innermost
+    /// inline module.
     fn add_helper_fn(&mut self, sig: &'ast syn::Signature, block: &'ast syn::Block) {
         let (owner, kind) = self
             .owner_stack
             .last()
             .map_or((None, HelperKind::Free), |owner| (owner.ident, owner.kind));
+        let module_index = self.module_stack.last().copied().unwrap_or_default();
         self.helper_fns
             .entry(sig.ident.to_string())
             .or_default()
@@ -311,6 +356,7 @@ impl<'ast> FileIndex<'ast> {
                 kind,
                 sig,
                 block,
+                module_index,
             });
     }
 
@@ -339,6 +385,20 @@ impl<'ast> FileIndex<'ast> {
 }
 
 impl<'ast> Visit<'ast> for FileIndex<'ast> {
+    fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
+        let enclosing = self.module_stack.last().copied().unwrap_or_default();
+        let mut module_path = self
+            .module_paths
+            .get(enclosing)
+            .cloned()
+            .unwrap_or_default();
+        module_path.push(item_mod.ident.to_string());
+        self.module_stack.push(self.module_paths.len());
+        self.module_paths.push(module_path);
+        syn::visit::visit_item_mod(self, item_mod);
+        self.module_stack.pop();
+    }
+
     fn visit_item_impl(&mut self, item_impl: &'ast syn::ItemImpl) {
         self.add_from_impl(item_impl);
         self.add_inherent_fns(item_impl);
@@ -455,8 +515,13 @@ pub struct HelperFn<'ast> {
 
     /// The kind of item the fn is declared in.
     pub kind: HelperKind,
+
     pub sig: &'ast syn::Signature,
     pub block: &'ast syn::Block,
+
+    /// The index of the inline module the fn is declared in, as [`FileIndex::free_fns_in_scope`]
+    /// reads it.
+    module_index: usize,
 }
 
 impl<'ast> HelperFn<'ast> {
@@ -685,6 +750,57 @@ mod tests {
         assert_eq!(kinds("nested"), [HelperKind::Free]);
         assert_eq!(kinds("implemented"), [HelperKind::TraitImpl]);
         assert_eq!(kinds("inner"), [HelperKind::Free]);
+    }
+
+    #[test]
+    fn free_fns_in_scope_follow_inline_modules() {
+        let syntax_tree = syn::parse_file(concat!(
+            "fn wrap() {}\n",
+            "fn root_only() {}\n",
+            "impl S { fn method() {} }\n",
+            "mod inner {\n",
+            "    fn wrap() {}\n",
+            "    fn method() {}\n",
+            "    mod deeper { fn deep() {} }\n",
+            "}\n",
+            "mod other { fn other_only() { fn local() {} } }\n",
+        ))
+        .expect("valid file");
+        let file_index = FileIndex::build(&syntax_tree);
+        let module_path = |path: &[&str]| -> Vec<String> {
+            path.iter().map(|segment| (*segment).to_owned()).collect()
+        };
+        let in_scope = |name: &str, path: &[&str]| -> Vec<Vec<String>> {
+            file_index
+                .free_fns_in_scope(name, &module_path(path))
+                .iter()
+                .map(|helper_fn| file_index.module_paths[helper_fn.module_index].clone())
+                .collect()
+        };
+        assert_eq!(in_scope("wrap", &[]), [module_path(&[])]);
+        assert_eq!(in_scope("wrap", &["inner"]), [module_path(&["inner"])]);
+        assert_eq!(
+            in_scope("wrap", &["inner", "deeper"]),
+            [module_path(&["inner"])]
+        );
+        assert_eq!(in_scope("wrap", &["other"]), [module_path(&[])]);
+        assert_eq!(
+            in_scope("root_only", &["inner", "deeper"]),
+            [module_path(&[])]
+        );
+        assert_eq!(in_scope("method", &[]), Vec::<Vec<String>>::new());
+        assert_eq!(in_scope("method", &["inner"]), [module_path(&["inner"])]);
+        assert_eq!(in_scope("deep", &["inner"]), Vec::<Vec<String>>::new());
+        assert_eq!(
+            in_scope("deep", &["inner", "deeper"]),
+            [module_path(&["inner", "deeper"])]
+        );
+        assert_eq!(
+            in_scope("other_only", &["inner"]),
+            Vec::<Vec<String>>::new()
+        );
+        assert_eq!(in_scope("local", &["other"]), [module_path(&["other"])]);
+        assert_eq!(in_scope("missing", &[]), Vec::<Vec<String>>::new());
     }
 
     #[test]

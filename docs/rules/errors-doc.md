@@ -795,11 +795,11 @@ fn load_state(db: &Db) -> Result<State, Error> {
 A call to a helper fn of the same file inside `Err(..)`, such as `Err(transport_error(..))`, is
 resolved one level deep when it is an error-building helper:
 
-* **Location:** it is a free fn of the same file, called by an unqualified name that no parameter,
-  local binding or `let` closure shadows, or an inherent fn of the fn's own type called as
-  `Self::name(..)` or by the type's own name, such as `Lexer::name(..)` inside `impl Lexer`. A `let`
-  closure, a trait method, a trait impl method and a method called as `self.name(..)` aren't. A
-  `let` closure whose value is an error is an [error factory](#what-builds-an-error) instead.
+* **Location:** it is a free fn of the same file in scope for an unqualified name, as described
+  below, or an inherent fn of the fn's own type called as `Self::name(..)` or by the type's own
+  name, such as `Lexer::name(..)` inside `impl Lexer`. A `let` closure, a trait method, a trait impl
+  method and a method called as `self.name(..)` aren't. A `let` closure whose value is an error is
+  an [error factory](#what-builds-an-error) instead.
 * **Signature:** it isn't `async` or generic over a constant, and returns a type path that names no
   type parameter, not a `Result`, an `Option`, a `Box`, a reference or `impl Trait`.
 * **Body:** each of its tail and `return` values, through blocks, `if` and `match`, is an error it
@@ -874,6 +874,45 @@ fn send(channel: &Channel, message: &str) -> Result<(), Error> {
 ```console
 $ yscope-linter example.rs
 example.rs:14:16: DOC002 errors-doc: `send` returns the [`Error`] that `transport_error` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `transport_error` builds, or "* [`Error`] if ..."
+```
+
+An unqualified name, such as the `transport_error` of `transport_error(..)` or the `wrap` of
+`.map_err(wrap)`, names a free fn of the file only when it is in scope:
+
+* The fn is declared in the inline module of the calling fn, or else in the nearest inline module
+  around it that declares a fn of that name. A fn of a nested module, such as one in a
+  `#[cfg(test)] mod tests`, is out of scope.
+* No parameter of the fn and no local binding in effect at the name has that name. A `let`, a `for`
+  pattern, a `match` arm's pattern, an `if let` or `while let` pattern and a closure's parameter
+  shadow the fn from their binding until their block, loop, arm or closure ends, so the initializer
+  of `let wrap = wrap(e);` still names the fn.
+
+Any other unqualified name is resolved as one that the file doesn't declare, such as a mapper that
+the rule can't resolve:
+
+```rust
+fn wrap(error: io::Error) -> Error {
+    Error::Wrapped(error)
+}
+
+/// Loads with each of the source's mappers.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`load`]'s errors.
+fn load_mapped(source: &Source) -> Result<(), Error> {
+    for wrap in source.mappers() {
+        load().map_err(wrap)?;
+    }
+    Ok(())
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:11:1: DOC002 errors-doc: `load_mapped` maps errors from `load` with `wrap`, which `errors-doc` can't resolve, but its bullet has no `as` clause; write "* [`load`]'s errors, as [..].", naming what the errors become in place of `[..]`
 ```
 
 ## Errors forwarded from calls
@@ -1017,12 +1056,13 @@ rule checks its targets against the mapping:
 | `call()?`, a tail `call()`, `Err(e) => Err(e)` (an implicit `From` through `?`, or none) | none |
 | `.map_err(E::V)`, `.map_err(\|e\| E::V(e))`, `Err(e) => Err(E::V(e))`, `.or_else(\|e\| Err(E::V(e)))` | ``as [`E::V`]`` |
 | a closure mapper that builds several variants | ``as [`E::A`] or [`E::B`]`` |
+| a mapper that builds a tuple variant around another value, `.map_err(\|e\| E::V(T::new(e)))`, `.map_err(\|_\| E::V(Inner::X))`, `Err(e) => Err(E::V(T::new(e)))` | ``as [`E::V`]`` |
 | `.map_err(Into::into)`, `.map_err(From::from)`, `.map_err(Box::new)`, `\|e\| e.into()`, `Err(e) => Err(e.into())` | ``as [`E`]``, the fn's error type, or variants of it |
 | `.map_err(X::from)`, `\|e\| X::from(e)`, `Err(e) => Err(X::from(e))` | ``as [`X`]``, or variants of it |
 | `.map_err(\|e\| e)` | none |
 | `.context(..)`, `.with_context(..)`, `Err(e.context(..))`, `Err(e).context(..)`, `Err(anyhow!(e))`, `bail!(e)` in a non-`anyhow` fn | ``as [`anyhow::Error`]`` |
 | the same in an [`anyhow` fn](#anyhow-fns) | none |
-| a mapper the rule can't resolve, such as a fn in another file or a fn qualified by a module, `.map_err(other::to_status)` | ``as [..]`` with at least one link, whose targets aren't checked |
+| a mapper the rule can't resolve, such as a fn in another file, a fn qualified by a module or a name that no fn in scope has, `.map_err(other::to_status)` | ``as [..]`` with at least one link, whose targets aren't checked |
 
 An implicit conversion through `?` gets no `as`, because the rule can't check it: it would need the
 callee's error type and the `From` impls in other files. A mapping the reader should see is written
@@ -1032,6 +1072,33 @@ checked.
 A target spelled as the mapper spells it is accepted, and so is the variant that a `From` conversion
 of the same file builds from it. A target that isn't a link, such as a literal `[..]`, gets a format
 finding.
+
+The target of a mapper that builds a tuple variant is the variant, whatever its arguments build. A
+constructor or a variant nested in the arguments, such as the `Detail` of
+`WireError::Overflow(Detail::new(e))`, is never the target:
+
+```rust
+/// Converts the length.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`u32::try_from`]'s errors, as [`Detail`].
+pub fn wire_length(n: usize) -> Result<u32, WireError> {
+    u32::try_from(n).map_err(|e| WireError::Overflow(Detail::new(e)))
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: `wire_length` maps errors from `u32::try_from` into [`WireError::Overflow`], but its bullet says ", as [`Detail`]"; write "* [`u32::try_from`]'s errors, as [`WireError::Overflow`]."
+```
+
+The same holds for a mapped join failure, such as the ``[`tokio::task::JoinError`], as
+[`Error::Join`]`` of `.map_err(|e| Error::Join(Detail::new(e)))`. An error returned directly in a
+wrapping variant keeps its inner error as its head instead, as in
+``[`Inner::X`], as [`Outer::V`]`` for `Err(Outer::V(Inner::X))`.
 
 The fn's error type `E` is the path of the `Result`'s error type without its generic arguments, so a
 conversion in a fn that returns `Result<T, Box<dyn Error>>` takes ``as [`Box`]``.
@@ -1149,9 +1216,7 @@ fn queue_upload(&self, job: Job) -> Result<(), Error> {
 
 A closure or an async block passed to a call is part of the fn when the call's error leaves it, as
 [Closures passed to a call](#closures-passed-to-a-call) describes, and so is what a spawned task
-runs when the fn awaits the task, as [Spawned tasks](#spawned-tasks) describes. A fn path passed as
-a callable, such as the `Self::init` of `get_or_try_init(Self::init)`, is another spelling of the
-call instead, so ``[`Self::init`]'s errors.`` documents the call too.
+runs when the fn awaits the task, as [Spawned tasks](#spawned-tasks) describes.
 
 An async block that the fn awaits directly, such as `async { .. }.await?`, runs in place too: its
 `?` sites, `return`s and value are the fn's own, and its value leaves the fn where the `.await`
@@ -1613,6 +1678,42 @@ An `allow(errors-doc)` doesn't confirm an opaque site in the closure. Such a sit
 depth, so it needs its own `allow(errors-doc-opaque)`, and a confirmed one needs
 [`Forwarded from values`](#forwarded-from-values).
 
+A fn path or a callable parameter passed by name isn't unwrapped, and it isn't the call either: only
+the callee forwards the call's errors, since the callee's own docs cover what it does with its
+arguments. So `helper(a, b).await?`, `retry(3, grpc_call, is_ok).await` and
+`cell.get_or_try_init(Self::init).await?` need a bullet for `helper`, `retry` and
+`OnceCell::get_or_try_init`, and a bullet for an argument is stale:
+
+```rust
+/// Calls the service.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * `grpc_call`'s errors.
+/// * [`is_ok`]'s errors.
+async fn call(grpc_call: impl FnMut() -> Fut) -> Result<Reply, Status> {
+    retry(3, grpc_call, is_ok).await
+}
+
+fn is_ok(status: &Status) -> bool {
+    status.ok()
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: "`grpc_call`'s errors" names a function whose errors `call` never forwards
+example.rs:8:1: DOC002 errors-doc: "[`is_ok`]'s errors" names a function whose errors `call` never forwards
+example.rs:10:5: DOC002 errors-doc: `call` forwards errors from `retry`, but `Forwarded from calls` has no bullet for it; add "* [`retry`]'s errors."
+```
+
+The fix replaces both bullets with ``* [`retry`]'s errors.``. To document the errors of an argument
+beside the call's bullet, pass a closure that calls it, such as
+`retry(3, || async { grpc_call().await }, is_ok)`, which is unwrapped as above. A `let` closure
+passed by name is unwrapped too.
+
 These calls keep rules of their own and don't unwrap their closures:
 
 * A call that runs a closure in place, such as `std::thread::scope(|_| ..)`, as above.
@@ -1625,6 +1726,10 @@ These calls keep rules of their own and don't unwrap their closures:
 * A spawn fn with one argument, such as `tokio::spawn(..)` or `spawn_blocking(..)`, which [Spawned
   tasks](#spawned-tasks) traces, and the fns that run a closure elsewhere, `spawn_scoped`,
   `spawn_local` and `spawn_on`.
+
+These adaptors, sinks and spawn fns have no errors of their own, so they still forward a fn named to
+them: `load().and_then(parse)?` and `items.map(parse).collect::<Result<_, _>>()?` forward `parse`,
+and a traced `spawn_blocking(compute).await??` forwards `compute`.
 
 ### Spawned tasks
 
@@ -1649,14 +1754,16 @@ are attributed by fixed rules:
   traced join under `.expect(..)` or `.unwrap()`, such as a tail `handle.join().expect(..)` or
   `tokio::spawn(..).await.unwrap()?`, where the join error panics and needs no bullet. What the task
   runs is documented by kind: a call, such as `spawn(run_indexer(cfg))`, forwards `run_indexer`, and
-  so does a variable bound to a call, or a fn path that the file declares, that is qualified or that
-  names a callable parameter, such as `spawn_blocking(compute)` with a `compute` of the file. A
+  so does a variable bound to a call, or a fn path that is qualified, that names a callable
+  parameter, or that names a free fn of the file in scope, as [Helpers](#helpers) describes, such as
+  `spawn_blocking(compute)` with a `compute` of the file. A
   closure or an async block, such as `spawn(async move { .. })` or `spawn_blocking(move || ..)`, is
   unwrapped like one that runs in place: its exits are documented in the fn's subsections. The
   [future wrappers](#future-wrappers) around what the task runs don't count, so
   `spawn(run_indexer(cfg).in_current_span())` forwards `run_indexer` too. A task that runs anything
-  else, such as a field, an imported fn named by an unqualified path, or a closure or an async block
-  inside a macro's arguments, as in `spawn(pin!(async { .. }))`, is an opaque site.
+  else, such as a field, an imported fn named by an unqualified path, a fn of a nested module or a
+  local binding, or a closure or an async block inside a macro's arguments, as in
+  `spawn(pin!(async { .. }))`, is an opaque site.
 * **Traceable** means: the spawn fn or method is called with one argument, the call is the awaited
   or joined expression itself, as in `tokio::spawn(..).await`, or is bound with `let` and awaited or
   joined in the same fn, also through a reference, as in `(&mut handle).await`, and the `.await` or
@@ -1887,8 +1994,8 @@ example.rs:19:11: DOC002 errors-doc: `insert_row` forwards errors from `insert`,
 
 The rule treats a fn as a pass-through helper only when all of these hold, so it never has to guess:
 
-* **Location:** as for an [error-building helper](#helpers), a free fn of the same file called by an
-  unqualified name, or an inherent fn of the fn's own type called as `Self::name(..)` or by the
+* **Location:** as for an [error-building helper](#helpers), a free fn of the same file in scope for
+  an unqualified name, or an inherent fn of the fn's own type called as `Self::name(..)` or by the
   type's own name.
 * **Signature:** it isn't `async`, generic over a constant or generic in its return type, and
   exactly one parameter's type is spelled exactly like its return type, as in
@@ -2240,12 +2347,17 @@ A bullet is kept in these cases:
 * The function is forwarded inside a closure or an `async` block that the fn doesn't run, such as
   the `upload` of a task spawned with `tokio::spawn(async move { upload().await?; Ok(()) });` and
   never awaited.
-* It names, in a code span, a callable parameter of the fn that the body mentions.
+* It names, in a code span, a callable parameter of the fn that the body hands to a spawn fn by
+  name, as in `let handle = tracker.spawn(body);`, whose task may run beyond the fn.
 * It names the same-name fn that a trait impl method calls through `Self::`, its type or `self.`,
   and the file has no inherent fn of that name. See [Recursion](#recursion).
 
 A function that the body only mentions is stale even beside an opaque site, and its errors go under
 [`Forwarded from values`](#forwarded-from-values). This includes:
+
+* A fn path or a callable parameter passed by name to a call, such as the `grpc_call` and `is_ok` of
+  `retry(3, grpc_call, is_ok)`, as [Closures passed to a call](#closures-passed-to-a-call)
+  describes, and a callable parameter that the body stores, as in `self.hooks.push(hook)`.
 
 * A function whose task another fn spawns.
 * A future of `select!` or `tokio::join!(..)`, whose result reaches the fn as a value.
@@ -2563,6 +2675,25 @@ name, spawned tasks, future wrappers, pass-through helpers and error factories:
   `load().map_err(wrap)?` with `let wrap = |e| Error::Wrap(e);` after `let e = Error::A;`, rewrite
   its `as` clause to the target the finding names.
 
+A section may also get new findings from the attribution of calls to their callees, from the scope
+of unqualified names and from the `as` targets of variant mappers:
+
+* For a fn path or a callable parameter passed by name to a call, as in `helper(a, b).await?`,
+  `retry(3, grpc_call, is_ok)` or `cell.get_or_try_init(Self::init).await?`, replace the
+  argument's bullet, now reported as stale, with a bullet for the callee, such as
+  ``[`OnceCell::get_or_try_init`]'s errors.``. To keep documenting the argument's errors, pass a
+  closure that calls it, as [Closures passed to a call](#closures-passed-to-a-call) describes.
+* Remove a bullet for a callable parameter that the body only mentions, such as one it stores or
+  passes to a call, unless the fn hands it to a spawn fn by name.
+* For a name that a local binding shadows, or a fn of a nested module, such as the `wrap` of
+  `for wrap in mappers { load().map_err(wrap)?; }` or a helper in `#[cfg(test)] mod tests`, write
+  the callee and `as` clause the findings name: a bullet for the binding's name or the nested fn is
+  stale, and a mapper that the rule now can't resolve needs an `as` clause with any target.
+* For a mapper that builds a tuple variant, such as
+  `.map_err(|e| WireError::Overflow(Detail::new(e)))`, replace an `as` target that names something
+  in the variant's arguments, such as ``[`Detail`]``, ``[`String`]`` or an inner variant, with the
+  variant, ``[`WireError::Overflow`]``, as the finding suggests.
+
 ## Known limits and when to suppress
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
@@ -2592,16 +2723,14 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   required under `Returned directly`. Make every branch an error to have them checked. A binding of
   the factory's name inside the `Err(..)` argument or the `.ok_or_else(|| ..)` closure that calls
   it, such as a `let`, a `match` arm or an `if let` pattern, as in
-  `Err(match x { Some(f) => f(), None => f() })`, or a `while let` pattern around the call, doesn't
-  hide the factory, so the call is read as building the factory's error. Rename the inner binding.
+  `Err(match x { Some(f) => f(), None => f() })`, doesn't hide the factory, so the call is read as
+  building the factory's error. Rename the inner binding.
 * An adaptor applied to an awaited async block, as in `async { load().await }.await.map_err(..)`,
   also behind a [future wrapper](#future-wrappers), is read as building its mapped errors
   directly, so the fn is told to add ``* [`Error::Io`] if ..`` under `Returned directly` instead of
   ``* [`load`]'s errors, as [`Error::Io`].``. Map the call inside the block instead. In the same
   way, `.collect::<Result<..>>().map_err(..)` maps the errors of `collect`, not of the calls whose
   items it collects.
-* A fn path passed to a call as a callable, such as `Self::init` in `get_or_try_init(Self::init)`,
-  isn't unwrapped: it is another spelling of the call, which a bullet for either documents.
 * Closures and async blocks inside macro bodies, such as those of `select!` arms or `try_join!`
   futures, aren't unwrapped when passed to a call. So an async block or a closure inside `pin!(..)`
   isn't unwrapped when it is passed to a call, and a task that runs one is an opaque site. Use
@@ -2623,7 +2752,9 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * A `let` closure passed or called by name is unwrapped with the bindings in effect at the call, not
   at its definition. So in `let f = || load(); let f = || { f()?; store() }; f()?`, the inner `f()`
   names the closure being unwrapped, which isn't unwrapped again: it forwards the callee of that
-  closure's value, `store`, and `load` isn't required.
+  closure's value, `store`, and `load` isn't required. In the same way, a local binding in effect
+  at the call shadows a same-file fn that the unwrapped closure names, and one in effect at its
+  definition doesn't.
 * A `let` closure called in return positions more than once contributes its errors at its first call
   in the order the rule reads the body, which reads the fn's tail after its statements. So in
   `match x { 0 => inner(1), _ => return inner(2) }` as the tail, the findings are at
@@ -2638,8 +2769,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   callee, so the collected value is an opaque site, and a bullet for `fs::read` is stale. A `match`
   on a call of such a binding that passes the error on, as in
   `match read(p) { Err(e) => return Err(e), .. }`, has an opaque site at `Err(e)` beside the call's
-  finding. A name that the rule doesn't know as a local binding, such as one that a `while let`
-  pattern binds, is taken as a fn path when a `let` binds it and the `let`'s name is called.
+  finding. A name that the rule doesn't know as a local binding, such as one that a `select!` arm
+  binds, is taken as a fn path when a `let` binds it and the `let`'s name is called.
 * An async block bound with `let` and passed to a call by name, as in
   `let fut = async { .. }; call(fut)`, isn't unwrapped: its calls are nested callees, and its errors
   aren't required. Pass the block inline.
@@ -2661,10 +2792,23 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   ``[`sqlx::Error`]`` or ``[`io::Error`]`` in a `Result<T, Error>` fn, is taken as the own type, so
   it is never stale, even beside an opaque site or in a fn that returns no error.
 * Query builder types are known only for the `sqlx` fns listed above.
-* A callable argument named by an unqualified path that the file doesn't declare, such as
-  `execute(cfg, imported_fn)`, isn't a spelling of the call. Forward `execute`. In the same way, a
-  spawned task that runs such a path, as in `spawn_blocking(imported_fn)`, is an opaque site, and a
-  bullet for `imported_fn` is stale. Qualify the path, or confirm the site.
+* A spawned task that runs a fn named by an unqualified path that no fn of the file in scope has,
+  as in `spawn_blocking(imported_fn)`, is an opaque site, and a bullet for `imported_fn` is stale.
+  Qualify the path, or confirm the site.
+* A future or a fn passed by name to `timeout(..)` or to a fn that runs a closure in place, such as
+  the `fut` of `timeout(d, fut).await??` or the `compute` of `block_in_place(compute)`, isn't seen
+  through, so the call forwards `timeout` or `block_in_place`, and the outer `?` of
+  `timeout(d, fut).await??` is an opaque site. Pass an async block or a closure, as in
+  `timeout(d, async { fut.await }).await??` or `block_in_place(|| compute())`.
+* The bindings of `select!` arms don't shadow a same-file fn, so the `load().map_err(wrap)?` of an
+  arm `Some(wrap) = rx.recv() => ..` maps into what the file's `wrap` builds. Rename the binding.
+* The scope of an unqualified name is read from the file's inline modules only. A fn of a module
+  around the calling fn is in scope without a `use super::*;`, and a `use` of a nested module's fn,
+  as in `use inner::wrap;`, isn't followed, so such a name is resolved as one that the file doesn't
+  declare. A fn item declared in another fn's body is in scope in its whole module.
+* A constructor wrapped in a variant and returned directly, as in
+  `Err(WireError::Overflow(String::new()))`, is read as an inner error, so the rule asks for
+  ``[`String`], as [`WireError::Overflow`]``. ``[`WireError::Overflow`] if ..`` documents it too.
 * A call of a closure's own parameter inside a closure that is part of the fn, such as the `cb()` of
   `let run = |cb: &dyn Fn() -> Result<..>| cb(); run(&|| load())`, forwards `cb`, which no bullet
   can link. Call the fn that the passed closure calls directly, or suppress the statement with an

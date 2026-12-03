@@ -105,6 +105,7 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 | A returned variable, field, index or dereference | `result` at the fn's tail |
 | An awaited task that `errors-doc` can't trace to its spawn call, with its join error | `handle.await?` on a parameter, a field or an item of a collection, `Listener::spawn(a, b).await?` |
 | The outer `?` of `x??`, except for `timeout(..)` and a traced task | `handle.await??` on an untraced handle |
+| The outer `?` of a traced task that runs what `errors-doc` can't name, such as a field, an imported fn named by an unqualified path, a fn of a nested module or a local binding | `tokio::task::spawn_blocking(compute).await??` with a `compute` of `#[cfg(test)] mod tests` |
 | A returned `x?`, whose value is the `Result` inside `x`, except for `timeout(..)`, a traced task and `Err(..)?` | `handle.await.map_err(Error::Join)?` at the fn's tail, on an untraced handle |
 | A call whose callee can't be named | `(self.callback)(..)?` |
 | A `try_join!` future that isn't a call, a macro or an async block | `fut` in `tokio::try_join!(fut, load())?` |

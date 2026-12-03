@@ -617,6 +617,42 @@ mod tests {
     }
 
     #[test]
+    fn tasks_that_run_a_fn_out_of_scope_are_sites() {
+        let compute = "fn compute() -> Result<u8, Error> {\n    Ok(1)\n}\n";
+        let run = concat!(
+            "/// Computes.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`tokio::task::JoinError`] if the task panics.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`compute`]'s errors.\n",
+            "pub async fn run() -> Result<u8, Error> {\n",
+            "    let value = tokio::task::spawn_blocking(compute).await??;\n",
+            "    Ok(value)\n",
+            "}\n",
+        );
+        for module in ["#[cfg(test)]\nmod tests", "mod inner"] {
+            assert_eq!(
+                checked(&format!("{run}{module} {{\n{compute}}}\n")),
+                [
+                    "13:60: `tokio::task::spawn_blocking(..).await??` forwards the error that the \
+                     task itself returns, which `errors-doc` can't attribute; confirm that `# \
+                     Errors` documents its errors with `// yscope-linter: \
+                     allow(errors-doc-opaque): <reason>` on its statement, or name its source, \
+                     such as with `.map_err(..)`"
+                ],
+                "`{module}`"
+            );
+        }
+        assert_eq!(checked(&format!("{run}{compute}")), Vec::<String>::new());
+    }
+
+    #[test]
     fn sites_in_let_closures_called_by_name_are_at_the_fn_depth() {
         assert_eq!(
             checked(&subject(
