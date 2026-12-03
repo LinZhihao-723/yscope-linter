@@ -478,18 +478,27 @@ reported as missing.
 ///   * <condition>; or
 ///   * <condition>.
 /// * [`X::V`], as [`E`], if <condition>.
+/// * [`T`] returned from `param` if <condition>.
+/// * [`T`] returned from [`path::to::func`], as [`E`], if <condition>.
 ```
 
 * A bullet starts with a link to the error it documents, its head. One error per bullet: two
   variants with the same condition get two bullets.
+* A `returned from` clause after the head, ` returned from ` followed by a parameter in a code span
+  or a link to a function, names the callable that builds the error, when the rule can't read its
+  body. See [Builders the rule can't read](#builders-the-rule-cant-read). An `as` clause follows the
+  callable.
 * An `as` clause, `, as ` followed by one link, names the one target that the error is explicitly
   converted or mapped into. See [Conversions](#conversions) and [The `as` clause](#the-as-clause).
   An error mapped into more than one target takes none, and an [`anyhow` fn](#anyhow-fns)'s bullets
   take none.
-* What follows the head or the `as` clause is free text, which isn't read: ` if ..`, ` when ..`,
-  ` for any other error.`, or `:` with condition sub-bullets. The links in it document nothing.
-  Free text right after the head that starts with `, as [` is read as an `as` clause, so name
-  targets there in other words, such as ``, mapped into [`E::A`] or [`E::B`]``.
+* What follows the head, the `returned from` clause or the `as` clause is free text, which isn't
+  read: ` if ..`, ` when ..`, ` for any other error.`, or `:` with condition sub-bullets. The links
+  in it document nothing. Free text right after the head that starts with `, as [` is read as an
+  `as` clause, so name targets there in other words, such as ``, mapped into [`E::A`] or [`E::B`]``.
+  `returned from` right after the head is reserved for the clause, so free text can't start with
+  it: ``[`Error::Empty`] returned from the cache`` names no callable and is reported, while
+  ``[`Error::Empty`] if the cache returns no value`` is free text.
 
 A link is any of these:
 
@@ -648,8 +657,12 @@ These build a directly returned error:
 * `Err(Error::Variant)`, `Err(Error::Variant(..))` and `Err(Error::Variant { .. })`.
 * `.ok_or(Error::Variant)` and `.ok_or_else(|| Error::Variant)`. The receiver is an `Option`, so
   nothing is forwarded.
-* A constructor call `Type::ctor(..)`, such as `Status::internal(..)` or
-  `syn::Error::new_spanned(..)`. A head `Type`, `Type::Ctor` or `Type::ctor` documents it.
+* A constructor call `Type::ctor(..)` of a constructor fn that the file declares, such as
+  `Status::internal(..)` beside an `impl Status` of the file that declares `internal`. A head
+  `Type`, `Type::Ctor` or `Type::ctor` documents it. A constructor fn of another file, such as
+  `syn::Error::new_spanned(..)`, is a [builder the rule can't read](#builders-the-rule-cant-read).
+* A call of a callable parameter of the fn, or of a fn of another file, which is a [builder the rule
+  can't read](#builders-the-rule-cant-read) too.
 * A conversion of one of these with `.map_err(..)`, such as
   `Err(Error::Variant).map_err(Into::into)?`, which returns the variant as `Err(Error::Variant)?`
   does.
@@ -912,6 +925,10 @@ An error converted on its way out is documented in the converted form, ``[`X::V`
   is told to name the converted variant. In an [`anyhow` fn](#anyhow-fns), the file's conversions
   are never applied.
 * In an [`anyhow` fn](#anyhow-fns), no conversion takes an `as` clause.
+* An error that a [builder the rule can't read](#builders-the-rule-cant-read) builds is documented
+  by its type before the conversion, with its `as` clause after the `returned from` clause, such as
+  ``[`Inner`] returned from `too_large`, as [`Error`]`` for `Err(too_large().into())`. The file's
+  conversions don't respell it, so a `#[from]` variant doesn't document it.
 
 ```rust
 /// Loads the state.
@@ -1040,13 +1057,15 @@ example.rs:15:16: DOC002 errors-doc: `send` returns [`Error::Transport`] directl
 The fix is ``* [`Error::Transport`] if the channel is closed.`` under `Returned directly`, in place
 of the `transport_error` bullet.
 
-Any other helper makes only the type of its error known, such as one in another file, an `async`
-one, a `self.` method or one whose body calls another helper. So does a method of a variable bound
-to a call, of a parameter or of a field of `self` that isn't a conversion, an error adaptor or a
-value method, such as `Err(reader.corrupt(..))` or `.ok_or_else(|| reader.corrupt(..))`, which the
-rule treats as a helper too. A helper in `.ok_or(helper(..))`, `.ok_or_else(|| helper(..))` and a
-block-bodied `.ok_or_else(|| { ..; helper(..) })` is resolved the same way, and so is one whose
-error the fn binds with `let` and returns later, such as the `error` of
+A fn of another file, whose body the rule can't read, is a [builder the rule can't
+read](#builders-the-rule-cant-read), which a bullet names. Any other helper of the file makes only
+the type of its error known, such as an `async` one, a `self.` method or one whose body calls
+another helper. So does a method of a variable bound to a call, of a parameter or of a field of
+`self` that isn't a conversion, an error adaptor or a value method, such as
+`Err(reader.corrupt(..))` or `.ok_or_else(|| reader.corrupt(..))`, which the rule treats as a helper
+too. A helper in `.ok_or(helper(..))`, `.ok_or_else(|| helper(..))` and a block-bodied
+`.ok_or_else(|| { ..; helper(..) })` is resolved the same way, and so is one whose error the fn
+binds with `let` and returns later, such as the `error` of
 `let error = self.error_here(..); .. return Err(error);`. The error still needs a bullet:
 
 * When the helper fns of the file agree on a return type, a head that names the type or one of its
@@ -1116,6 +1135,150 @@ fn load_mapped(source: &Source) -> Result<(), Error> {
 $ yscope-linter example.rs
 example.rs:11:1: DOC002 errors-doc: `load_mapped` maps errors from `load` with `wrap`, which `errors-doc` can't resolve, but its bullet has no `as` clause; write "* [`load`]'s errors, as [..].", naming what the errors become in place of `[..]`
 ```
+
+### Builders the rule can't read
+
+When the body returns an error that a callable builds, the bullet names the error that the callable
+builds if the rule can read the callable's body: a [helper](#helpers) or a constructor fn of the
+file, or a `let` closure such as an [error factory](#what-builds-an-error). Otherwise, the bullet
+names the callable in a `returned from` clause, ``* [`T`] returned from <callable> if ..``, since
+the error it builds can't be named, and the rule checks the clause. Such a builder is:
+
+* A callable parameter of the fn that no local binding shadows, such as the `not_found` of
+  `not_found: impl FnOnce() -> Error`. The clause names it in a code span, `` `not_found` ``, as a
+  [`Forwarded from calls` bullet](#forwarded-from-calls-bullets) does.
+* A fn or an associated fn that the file doesn't declare, such as `errors::not_found(..)`,
+  `ExecutorError::incompatible_version(..)` of a type declared in another file, or
+  `std::io::Error::other(..)`. The clause links it, as ``[`errors::not_found`]``, and the link is
+  matched as a call bullet's is, through the file's `use` items, as [Calls](#calls) describes.
+
+The file declares a fn by how the call spells it, not by its type:
+
+* A one-segment name, when a free fn of that name is in scope, as [Helpers](#helpers) describes.
+* `Self::f`, or `T::f` for an upper camel case `T`, when an `impl` or a trait of the file for the
+  fn's own type, or for `T`, declares `f`.
+* `module::f`, when the file has a free fn `f`, in any inline module.
+
+The head is a type, which the bullet may also name by one of its variants:
+
+* Where the error leaves the fn itself without a conversion, in `return Err(..)`, a tail
+  `Err(..)` or `.ok_or_else(..)`, or an `Err` arm, the compiler fixes its type to the fn's error
+  type, so the head names that type.
+* At a `?`, under `.into()` or another explicit conversion, and in a closure or an async block that
+  isn't the fn's own, such as one passed to a call or run by a task, the head of a callable
+  parameter's error names the type that its bound declares, such as `Inner` for
+  `impl FnOnce(u32) -> Inner`, and the head of another builder's error isn't checked.
+
+The rule applies wherever such a callable builds the error: `Err(f(..))`, `.ok_or(f(..))`,
+`.ok_or_else(f)`, `.ok_or_else(&f)`, `.ok_or_else(|| f(..))`, an `Err` arm, and a name bound with
+`let` to `f(..)` and returned later, as in `let error = errors::too_large(9); .. Err(error)`. An
+explicit conversion takes an `as` clause after the callable, as [Conversions](#conversions)
+describes. A builder called only in a closure or an async block that isn't the fn's own, such as a
+task's, needs no bullet, and a bullet for it isn't stale.
+
+```rust
+/// Waits.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Other::Mongo`] if the job doesn't exist.
+///
+/// ## Forwarded from calls
+///
+/// * `read`'s errors.
+pub fn wait2(
+    read: impl FnOnce() -> Result<Option<u32>, Error>,
+    not_found: impl FnOnce() -> Error,
+) -> Result<u32, Error> {
+    let Some(v) = read()? else {
+        return Err(not_found());
+    };
+    Ok(v)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: [`Other::Mongo`] is documented under `Returned directly`, but `wait2` never returns it directly; remove the bullet, or document the call that returns it under `Forwarded from calls`
+example.rs:17:16: DOC002 errors-doc: `wait2` returns the error that `not_found` builds, but `Returned directly` has no bullet for it; add "* [`Error`] returned from `not_found` if ..."
+```
+
+``* [`Error`] returned from `not_found` if the job doesn't exist.`` documents it: the caller decides
+which error `not_found` builds, and the compiler fixes its type to `Error`. Under a conversion, the
+head is the parameter's declared output type:
+
+```rust
+/// Finds a value.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Error`] returned from `not_found` if the value is missing.
+/// * [`Inner`] returned from `too_large` if the value is too large.
+pub fn find(
+    id: u32,
+    not_found: impl FnOnce(u32) -> Inner,
+    too_large: impl FnOnce() -> Inner,
+) -> Result<u32, Error> {
+    let v = lookup(id).ok_or_else(|| not_found(id))?;
+    if v > 9 {
+        return Err(too_large().into());
+    }
+    Ok(v)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: `find` returns the error that `not_found` builds, of type [`Inner`], but its bullet names [`Error`]; write "* [`Inner`] returned from `not_found` if ..."
+example.rs:8:1: DOC002 errors-doc: `find` returns the error that `too_large` builds, converted into [`Error`], but its bullet has no `as` clause; write "* [`Inner`] returned from `too_large`, as [`Error`], if ..."
+```
+
+A bullet without the clause, whose head may name the error, is reported with the clause to add,
+and one bullet stands for one builder. A builder of another file whose error's type is unknown is
+suggested with the type of a constructor fn `Type::ctor`, or with a placeholder:
+
+```rust
+use crate::errors;
+
+/// Finds a value.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`ExecutorError`] if `id` is zero.
+/// * [`ExecutorError::IncompatibleVersion`] if `id` is one.
+pub fn find(id: u32) -> Result<u32, ExecutorError> {
+    if id == 0 {
+        return Err(errors::not_found(id));
+    }
+    if id == 1 {
+        return Err(ExecutorError::incompatible_version(id, 2));
+    }
+    let v = lookup(id).ok_or_else(|| errors::missing(id))?;
+    Ok(v)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:9:1: DOC002 errors-doc: `find` returns the error that `errors::not_found` builds, but its bullet has no `returned from` clause; write "* [`ExecutorError`] returned from [`errors::not_found`] if ..."
+example.rs:10:1: DOC002 errors-doc: `find` returns the error that `ExecutorError::incompatible_version` builds, but its bullet has no `returned from` clause; write "* [`ExecutorError`] returned from [`ExecutorError::incompatible_version`] if ..."
+example.rs:18:24: DOC002 errors-doc: `find` returns the error that `errors::missing` builds, but `Returned directly` has no bullet for it; add "* [`<type>`] returned from [`errors::missing`] if ...", with the type that `errors::missing` returns in place of `<type>`
+```
+
+A same-file fn, a `let` closure, a method such as `reader.corrupt(..)` or `self.invalid(..)`, a
+`T::new()` of a type parameter `T`, and a constructor fn bound with `let`, such as `to_decode_error`
+after `let to_decode_error = DecodeError::new;`, take no clause: a bullet names the error they
+build, or its type, as [Helpers](#helpers) and [What builds an error](#what-builds-an-error)
+describe. A `returned from` clause for one of them is [stale](#stale-returned-directly-bullets).
+So is one for a callable that builds no error the fn returns. A callable passed to `.map_err(..)`,
+such as the `Status::internal` of `.map_err(|e| Status::internal(e.to_string()))`, maps a call's
+error, which the call's bullet documents with an `as` clause.
 
 ## Errors forwarded from calls
 
@@ -2701,7 +2864,8 @@ site:
   expression that builds the fn's error, as [What builds an error](#what-builds-an-error) describes,
   and a call whose callee can't be named, such as `(self.callback)(..)?`.
 * `.map_err(f)`, `.context(..)` or `.ok_or_else(f)` on a value, where the rule can't resolve what it
-  builds.
+  builds. A callable parameter or a fn of another file named in `.ok_or_else(f)` builds its error,
+  as [Builders the rule can't read](#builders-the-rule-cant-read) describes, so it is no site.
 
 These need no bullet under `Returned directly` or `Forwarded from calls`: their errors go under
 [`Forwarded from values`](#forwarded-from-values). Each site is reported by
@@ -2923,6 +3087,10 @@ How a bullet must name a call depends on how the call names its callee:
 | `self.f()` of a method that the file doesn't define for the fn's own type, such as one reached through `Deref` or a trait of another file | Any qualified bullet, such as ``[`Inner::f`]``. The findings suggest ``[`Self::f`]``. |
 | A method call on another receiver, such as `self.store.load(id)`, and the last method of a chain | Any qualified bullet, such as ``[`Store::load`]``. The receiver's type is unknown, so the qualifier isn't checked. |
 | A path that doesn't resolve, a path through a type parameter, a callable parameter or a local binding | The same last segment and, if the call is qualified, a qualified bullet with the same second-to-last segment, or both names of `Self`. |
+
+The callable of a `returned from` clause is matched in the same way: a link with the call of a fn,
+as a call bullet is, and a code span with a callable parameter of the same name. A link never names
+a parameter, and a code span names a fn only to be told to link it.
 
 Two full paths are equal when they are the same path. The linter doesn't know the file's own module
 path, so a rooted path is also equal to a path that is relative to the module, when it ends with
@@ -3228,7 +3396,7 @@ where its value could still leave the fn as the error keeps a head that names it
 that the body assigns and returns later, a `break` value, an error that the body hands to a call, to
 a carrier such as `ControlFlow::Break(..)` or to a macro the rule doesn't parse, and an error built
 in a closure whose result a chain returns. A head that names a type is kept by a path under it, so
-``[`syn::Error`]`` is kept by `syn::Error::new_spanned(..)`.
+``[`syn::Error`]`` is kept by a `syn::Error::new_spanned(..)` that the body hands to a call.
 
 A path written as data of an error that the fn builds keeps nothing. An error the fn builds is one
 it returns directly, as [What builds an error](#what-builds-an-error) lists them, or one that it
@@ -3291,6 +3459,36 @@ head is in the [wrong place](#wrong-placement).
 
 A head that names a function the body forwards, such as ``[`load`] if loading fails``, is never an
 error. Next to the call's bullet it is reported for removal; without it, it is in the wrong place.
+
+A bullet with a `returned from` clause is stale when the body returns no error that the callable it
+names builds, as [Builders the rule can't read](#builders-the-rule-cant-read) describes, unless the
+callable builds an error in a closure or an async block that isn't the fn's own, such as a task's.
+A clause that names a same-file fn or a `let` closure is stale too, since the variant it builds is
+named instead. A clause that names another callable than the one that builds an otherwise
+undocumented error is reported once, with the bullet to write.
+
+```rust
+/// Takes a connection.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Error::Closed`] if the pool is closed.
+/// * [`Error`] returned from `on_missing` if the pool is empty.
+pub fn take(is_closed: bool, on_missing: impl Fn() -> Error) -> Result<(), Error> {
+    if is_closed {
+        return Err(Error::Closed);
+    }
+    drop(on_missing);
+    Ok(())
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:8:1: DOC002 errors-doc: "[`Error`] returned from `on_missing`" names `on_missing` as the builder of an error, but `take` returns no error that `on_missing` builds; remove the bullet, or, for a fn of this file or a `let` closure, name the variant it builds
+```
 
 ### Bullets that document nothing
 
@@ -3428,6 +3626,8 @@ belongs to, and documents what it names, so the body's error isn't reported as m
   replaces it.
 * Beside the call's bullet, such a head under `Forwarded from calls` is reported for removal, as
   under [`Returned directly`](#stale-returned-directly-bullets).
+* A bullet with a [`returned from` clause](#builders-the-rule-cant-read) under `Forwarded from
+  calls` documents the error that the callable builds.
 
 ```rust
 /// Runs the job.
@@ -3489,8 +3689,10 @@ documented.
 | `` `f` wraps errors from `g` in an [`anyhow::Error`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`anyhow::Error`]." `` | `.context(..)` on `g`'s error outside an `anyhow` fn. | Add the bullet with its `as` clause. |
 | `` `f` maps errors from `g` with `m`, which `errors-doc` can't resolve, but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [..].", naming what the errors become in place of `[..]` `` | The mapper `m` can't be resolved. | Add the bullet, with an `as` clause that links what `m` builds. |
 | `` can't tell whether `g` can fail: add "* [`g`]'s errors." if it can, or declare the closure's return type, as in `\|..\| -> T { .. }`, if it can't `` | The value of a closure passed to a call whose error leaves the fn is a call of `g`, whose return type the rule can't read, as [Closure values](#closure-values) describes. The bullet takes the `as` clause of the outer call's adaptor. | Add the bullet if `g` can fail, or declare the closure's return type, such as `\|\| -> T { g(..) }`, or pass `g`'s path in place of the closure. |
-| `` `f` returns the [`E`] that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds, or "* [`E`] if ..." `` | `Err(h(..))` returns an error that the helper `h` builds, and the scan can't resolve which. `E` is `h`'s return type. | Add a bullet for the error `h` builds. |
-| `` `f` returns an error that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds `` | The same, when `h`'s return type isn't known, such as for a helper in another file. | Add a bullet for the error `h` builds. |
+| `` `f` returns the [`E`] that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds, or "* [`E`] if ..." `` | `Err(h(..))` returns an error that the [helper](#helpers) `h` of the file builds, and the scan can't resolve which. `E` is `h`'s return type. | Add a bullet for the error `h` builds. |
+| `` `f` returns an error that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds `` | The same, when `h`'s return type isn't known, such as for a method `reader.corrupt(..)`. | Add a bullet for the error `h` builds. |
+| `` `f` returns the error that `b` builds, but `Returned directly` has no bullet for it; add "* [`E`] returned from `b` if ..." `` | The body returns an error that `b`, a [builder the rule can't read](#builders-the-rule-cant-read), builds, and no bullet names `b`. `E` is the error's type, or the `Type` of a constructor fn `Type::ctor`. A callable parameter is a code span, and a fn is a link, such as ``[`errors::not_found`]``. A conversion adds its `as` clause, after ", converted into [`E`]" in the description. | Add the bullet. |
+| `` `f` returns the error that `b` builds, but `Returned directly` has no bullet for it; add "* [`<type>`] returned from [`b`] if ...", with the type that `b` returns in place of `<type>` `` | The same, when the error's type isn't known. | Add the bullet, with the type that `b` returns as the head. |
 | `` `f` can fail, but its `# Errors` section has no subsection; document its errors under `## Returned directly` and `## Forwarded from calls` `` | A section without subsections, in a fn whose body has an error source. | Add the subsections. |
 | `` `f` can fail, but its `# Errors` section has no subsection; document the errors of the values it forwards under `## Forwarded from values` `` | The same, in a fn whose only error sources are [opaque sites](#opaque-sites) at its own depth. A fn whose only opaque sites are in nested scopes, such as closures, gets no finding. | Add the subsection. |
 
@@ -3563,6 +3765,18 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` forwards errors from `insert` i
 | `` "[`S::g`]'s errors, as [`E::V`]" documents nothing: `f` forwards errors from `S::g` without mapping them explicitly; remove the bullet `` | A bullet for a method call that another bullet with a different qualifier also documents, whose `as` clause fits none of the calls. See [Bullets that document nothing](#bullets-that-document-nothing). The message describes each way the body maps the calls' errors. | Remove the bullet. |
 | `` "[`E::A`], as [`X`]" documents nothing: `f` returns [`E::A`] directly without converting it; remove the bullet `` | The same for a direct bullet. | Remove the bullet. |
 | `` "`attempt`'s errors" names a closure, which is never a callee; document the calls whose errors `attempt` returns, which `f` forwards `` | A call bullet that names a closure the body binds with `let`, linked or in a code span. | Document the closure's calls. |
+| `` "[`E`] returned from `b`" names `b` as the builder of an error, but `f` returns no error that `b` builds; remove the bullet, or, for a fn of this file or a `let` closure, name the variant it builds `` | A [`returned from` clause](#builders-the-rule-cant-read) that names no builder of an error the fn returns, such as a parameter that the fn only passes on, a same-file fn or a `let` closure. | Remove the bullet, or name the variant that the fn or closure builds. |
+| `` [`E`] returned from `b` documents an error rather than a forwarded call; move it to `Returned directly` `` | A bullet with a `returned from` clause under `Forwarded from calls`. | Move the bullet. |
+
+### `returned from` clauses
+
+| Message | Cause | Fix |
+| ------- | ----- | --- |
+| `` `f` returns the error that `b` builds, but its bullet has no `returned from` clause; write "* [`E`] returned from `b` if ..." `` | A bullet in the old form without the clause, for an error that a [builder the rule can't read](#builders-the-rule-cant-read) builds: the first bullet, in bullet order, that documents nothing else and whose head names the error's type, the fn's error type or a variant of either, or any head when the error's type is unknown. The suggestion and its hints are those of the missing finding. A bullet with a format finding documents the error silently. | Write the suggested bullet. |
+| `` `f` returns the error that `b` builds, but its bullet says "returned from `c`"; write "* [`E`] returned from `b` if ..." `` | The first bullet whose clause names a callable that builds no error the fn returns, with a head that fits, while no bullet names `b`. | Name the builder. |
+| `` `f` returns the error that `b` builds, of type [`E`], but its bullet names [`H`]; write "* [`E`] returned from `b` if ..." `` | A bullet that names `b` with a head that names neither `E` nor a variant of it. | Fix the head. |
+| `` `f` returns the error that `b` builds, converted into [`E`], but its bullet has no `as` clause; write "* [`T`] returned from `b`, as [`E`], if ..." `` | A bullet that names `b` without the `as` clause of an explicit conversion, or with one that doesn't fit, as for a head. | Fix the `as` clause. |
+| `` a code span names a parameter, but `f` has no parameter `b`; link the function, as "* [`E`] returned from [`b`] if ..." `` | A clause that names a fn in a code span. | Link the function. |
 
 ### Format findings
 
@@ -3578,6 +3792,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` forwards errors from `insert` i
 | `` `## Forwarded from values` documents nothing; describe the errors of the values that `f` forwards `` | An empty `Forwarded from values` subsection in a fn with an [opaque site](#spawned-tasks-and-other-opaque-sites) at its own depth, which [`errors-doc-opaque`](errors-doc-opaque.md) requires the subsection for once the site is confirmed. | Describe the values' errors in it. |
 | `` start the bullet with a link to the error it documents, such as "* [`Error::NotFound`] if ..." `` | A `Returned directly` bullet without a linked head. | Link the error. |
 | `` a bullet documents one error; write a bullet for each of [`E::A`] and [`E::B`] `` | Several heads in one bullet. | Split the bullet. |
+| `` `returned from` names the callable that builds the error; follow it with a parameter in a code span or a link to a function, such as "* [`Error`] returned from `not_found` if ..." `` | `returned from` after a head, followed by neither a link nor a one-segment code span. The head documents what it names. | Name the callable, or reword free text that starts with `returned from`. |
 | `` this bullet names no function; write "* [`path::to::func`]'s errors." `` | A `Forwarded from calls` bullet that doesn't start with a link or a code span. | Name the function. |
 | `` this bullet names no function; write "* `decode`'s errors." `` | The same, when a code span in the bullet names a parameter of the fn. | Forward the parameter with a code span. |
 | `` a code span names a parameter, but `f` has no parameter `load`; link the function, as "* [`load`]'s errors." `` | A `Forwarded from calls` bullet that starts with a code span naming no parameter of the fn. | Link the function. |
@@ -3893,6 +4108,31 @@ fns](#contexts-and-anyhow-fns):
   over by hand, since the rule doesn't report it as stale. For a method call, the finding suggests
   ``[`<type>::method`]``, to be qualified by the method's type or trait.
 
+A section may also get new findings from naming the [builders the rule can't
+read](#builders-the-rule-cant-read):
+
+* Re-spell the head of an error that a constructor fn of another file builds, such as
+  ``[`ExecutorError`]``, ``[`ExecutorError::IncompatibleVersion`]`` or
+  ``[`ExecutorError::incompatible_version`]`` for `Err(ExecutorError::incompatible_version(..))`,
+  as ``[`ExecutorError`] returned from [`ExecutorError::incompatible_version`] if ..``, and the
+  same for `Status::internal(..)`, `std::io::Error::other(..)`, `anyhow::Error::msg(..)` or
+  `syn::Error::new_spanned(..)` in a building position.
+* Re-spell the head of an error that a fn of another file or a callable parameter builds, such as
+  ``[`Error`] if ..`` for `Err(errors::not_found(id))` or `Err(not_found())`, as
+  ``[`Error`] returned from [`errors::not_found`] if ..`` or
+  ``[`Error`] returned from `not_found` if ..``, with the head that the finding names, the fn's
+  error type where the error is returned without a conversion. A head that named the error's type
+  loosely, such as another type's variant, is now stale.
+* Re-spell the head of such an error that the file's `From` conversion respelled, such as
+  ``[`Error::Db`]`` for `Err(DbError::corrupted(1).into())`, as
+  ``[`DbError`] returned from [`DbError::corrupted`], as [`Error`], if ..``, and without the `as`
+  clause at a `?`.
+* For `.ok_or_else(f)` and `.ok_or_else(&f)` of a callable parameter or a fn of another file,
+  remove the `allow(errors-doc-opaque)` now reported as unused (`LNT003`), and `## Forwarded from
+  values` if nothing else needs it, and add the bullet that the finding names.
+* Reword free text that starts with `returned from` right after a head, such as
+  ``[`Error::Empty`] returned from the cache``, now reported as a clause without a callable.
+
 ## Known limits and when to suppress
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
@@ -3912,6 +4152,22 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   * A method of an error received as a value, such as `Err(error.in_archive(..))` after
     `if let Some(error) = run.error.take()`.
 * A `break Err(..)` value of a loop is neither checked nor an opaque site.
+* Whether the file declares a [builder](#builders-the-rule-cant-read) is decided by the call's
+  spelling, not by its type: a derived, trait-provided or macro-generated fn of a type of the file,
+  such as `Error::default()`, counts as one of another file, and a module-qualified call, such as
+  `errors::not_found(..)`, counts as one of the file whenever the file has a free fn of that name,
+  in any module, which leaves it a [helper](#helpers) that the rule may not resolve. A method that
+  builds an error, such as `reader.corrupt(..)` or `self.invalid(..)`, a `T::new()` of a type
+  parameter `T`, a constructor fn bound with `let`, such as `let f = Type::ctor;`, and a same-file
+  helper or `let` closure whose value calls a builder of another file keep a head without a clause,
+  as before. A callable parameter whose bound's output names a type parameter, such as
+  `F: Fn() -> E`, has no declared type at a `?`, so its head isn't checked there, and in a return
+  position the fn's error type `E` is required, which rustdoc can't link. A `returned from` clause
+  in a trait method declaration's contract isn't compared with anything.
+* An old bullet without a `returned from` clause is taken for the first builder whose type its head
+  fits, in bullet order, so with several builders and several old bullets the suggestion may land
+  on another bullet than the one meant. Each bullet still gets a fitting replacement. Where the
+  error's type is unknown, any head that documents nothing else is taken.
 * An [error factory](#what-builds-an-error) is read by its value only, through blocks, `if` and
   `match`. A `return` in its body isn't read, so `|| { if c { return Error::A; } Error::B }` builds
   only `Error::B`: write the value as an `if` instead. A mapper's `return` values are targets, as

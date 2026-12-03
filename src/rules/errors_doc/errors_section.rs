@@ -29,6 +29,9 @@ pub const FORWARDED_FROM_VALUES: &str = "Forwarded from values";
 /// implementations document their errors.
 pub const IMPLEMENTATIONS_SENTENCE: &str = "Implementations document their errors.";
 
+/// The phrase after a head that starts the clause naming the callable that builds the error.
+pub const RETURNED_FROM: &str = " returned from";
+
 /// What a fn's `# Errors` section documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorsSection {
@@ -52,6 +55,10 @@ pub struct ErrorsSection {
 
     /// The bullets that document an error the fn returns directly.
     pub direct_bullets: Vec<DirectBullet>,
+
+    /// The bullets that document an error that a callable whose body `errors-doc` can't read
+    /// builds.
+    pub builder_bullets: Vec<BuilderBullet>,
 
     /// The bullets that document a call whose errors the fn forwards.
     pub call_bullets: Vec<CallBullet>,
@@ -174,7 +181,61 @@ impl DirectBullet {
         format!(
             "[`{}`]{}",
             self.head,
-            quoted_as_clause(self.as_targets.as_ref())
+            quoted_as_clause(self.as_targets.as_deref())
+        )
+    }
+}
+
+/// A bullet that documents an error that a callable builds, by its type and the callable, such as
+/// ``* [`Error`] returned from `not_found` if ...`` or
+/// ``* [`Inner`] returned from [`errors::too_large`], as [`Error`], if ...``.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuilderBullet {
+    /// The link the bullet starts with.
+    pub head: SymbolPath,
+
+    /// Whether the head as written starts with `::`, `crate` or `super`.
+    pub is_rooted: bool,
+
+    /// The function in a link, or the parameter in a code span, that `returned from` names.
+    pub builder: SymbolPath,
+
+    /// Whether the builder as written starts with `::`, `crate` or `super`.
+    pub is_builder_rooted: bool,
+
+    /// Whether the clause names the builder in a bare code span rather than a link.
+    pub is_code_span: bool,
+
+    /// The targets of the bullet's `, as [..]` clause, or [`None`] if it has none.
+    pub as_targets: Option<Vec<SymbolPath>>,
+
+    pub status: BulletStatus,
+    pub position: Position,
+}
+
+impl BuilderBullet {
+    /// # Returns
+    ///
+    /// The clause's builder as written: a link, such as ``[`errors::not_found`]``, or a code span,
+    /// such as `` `not_found` ``.
+    pub fn builder_reference(&self) -> String {
+        if self.is_code_span {
+            format!("`{}`", self.builder)
+        } else {
+            format!("[`{}`]", self.builder)
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The bullet's head, `returned from` clause and `as` clause as written, such as
+    /// ``[`Inner`] returned from `too_large`, as [`Error`]``.
+    pub fn quoted(&self) -> String {
+        format!(
+            "[`{}`]{RETURNED_FROM} {}{}",
+            self.head,
+            self.builder_reference(),
+            quoted_as_clause(self.as_targets.as_deref())
         )
     }
 }
@@ -221,7 +282,7 @@ impl CallBullet {
         format!(
             "{}{CALL_WORDING}{}",
             self.reference(),
-            quoted_as_clause(self.as_targets.as_ref())
+            quoted_as_clause(self.as_targets.as_deref())
         )
     }
 }
@@ -286,6 +347,10 @@ pub enum FormatFindingKind {
 
     /// A `Returned directly` bullet names several errors, such as ``[`A`] or [`B`] if ...``.
     MultipleHeads { heads: Vec<SymbolPath> },
+
+    /// A `Returned directly` bullet's `returned from` names no parameter in a one-segment code span
+    /// and no linked function.
+    UnnamedBuilder,
 
     /// A `Forwarded from calls` bullet names no function. `code_names` are the one-segment bare
     /// code spans in it, such as `` `decode` ``, which may name a callable parameter.
@@ -365,6 +430,7 @@ pub fn parse(doc_lines: &[DocLine]) -> Option<ErrorsSection> {
             preamble_prose: preamble.prose.clone(),
             subsections: Vec::new(),
             direct_bullets: Vec::new(),
+            builder_bullets: Vec::new(),
             call_bullets: Vec::new(),
             format_findings: doc_section
                 .duplicate_headers
@@ -415,6 +481,20 @@ pub fn misspelled_header(doc_lines: &[DocLine]) -> Option<DocSection> {
         return None;
     }
     section::find(doc_lines, "Errors:").or_else(|| section::find(doc_lines, "Errors :"))
+}
+
+/// # Returns
+///
+/// An `as` clause with `as_targets` as written, such as ``, as [`E::A`] or [`E::B`]``, or nothing
+/// if [`None`].
+pub fn quoted_as_clause(as_targets: Option<&[SymbolPath]>) -> String {
+    as_targets.map_or_default(|targets| {
+        let links: Vec<String> = targets
+            .iter()
+            .map(|target| format!("[`{target}`]"))
+            .collect();
+        format!("{AS_CLAUSE}{}", links.join(" or "))
+    })
 }
 
 /// The condition markers that may follow a direct error's head.
@@ -582,6 +662,8 @@ impl SectionReader<'_> {
     /// * Any other bullet that doesn't start with a link to a path gets a format finding.
     /// * Several heads joined by `or`, `and` or commas get a format finding, and document each
     ///   head.
+    /// * A head followed by `returned from` documents an error that a callable builds, as
+    ///   [`Self::read_builder_bullet`] reads it.
     /// * Otherwise the link is the head, optionally followed by an `as` clause. What follows is
     ///   free text, which isn't read, nor are the sub-bullets.
     fn read_direct_bullet(&mut self, bullet: &Bullet, status: BulletStatus) {
@@ -619,15 +701,72 @@ impl SectionReader<'_> {
             }
             return;
         }
+        if let Some(builder_start) = returned_from_end(text, head_end) {
+            self.read_builder_bullet(bullet, &references, head, builder_start, status);
+            return;
+        }
         let as_clause = as_clause(text, &references, head_end);
-        let status = match &as_clause {
-            Some(clause) if clause.has_unlinked_target => {
-                self.push_finding(FormatFindingKind::UnlinkedAsTarget, bullet.position);
-                BulletStatus::Malformed
-            }
-            _ => status,
-        };
+        let status = self.as_clause_status(as_clause.as_ref(), status, bullet);
         self.push_direct(head, as_clause.map(|clause| clause.targets), status, bullet);
+    }
+
+    /// Reads a bullet written under `Returned directly` whose `head` is followed by
+    /// `returned from`, with `status` if it is well formed. The `references` are those of the
+    /// bullet's text, and the callable starts at byte offset `builder_start`:
+    ///
+    /// * A callable that is neither a link to a path nor a one-segment code span gets a format
+    ///   finding, and the head documents what it names, as a malformed direct bullet.
+    /// * Otherwise the callable is the builder, optionally followed by an `as` clause. What follows
+    ///   is free text, which isn't read, nor are the sub-bullets.
+    fn read_builder_bullet(
+        &mut self,
+        bullet: &Bullet,
+        references: &[Reference],
+        head: WrittenPath,
+        builder_start: usize,
+        status: BulletStatus,
+    ) {
+        let builder_reference = references
+            .iter()
+            .find(|reference| reference.start == builder_start);
+        let (Some(builder), Some(builder_reference)) =
+            (path_at(references, builder_start, true), builder_reference)
+        else {
+            self.push_finding(FormatFindingKind::UnnamedBuilder, bullet.position);
+            self.push_direct(head, None, BulletStatus::Malformed, bullet);
+            return;
+        };
+        let as_clause = as_clause(&bullet.text, references, builder_reference.end);
+        let status = self.as_clause_status(as_clause.as_ref(), status, bullet);
+        self.section.builder_bullets.push(BuilderBullet {
+            head: head.path,
+            is_rooted: head.is_rooted,
+            builder: builder.path,
+            is_builder_rooted: builder.is_rooted,
+            is_code_span: builder_reference.kind == ReferenceKind::BareCode,
+            as_targets: as_clause.map(|clause| clause.targets),
+            status,
+            position: bullet.position,
+        });
+    }
+
+    /// # Returns
+    ///
+    /// The status of `bullet`, whose `as` clause is `as_clause`, if it has one, and whose status is
+    /// `status` otherwise: malformed if the clause names a target that isn't a linked path, which
+    /// gets a format finding.
+    fn as_clause_status(
+        &mut self,
+        as_clause: Option<&AsClause>,
+        status: BulletStatus,
+        bullet: &Bullet,
+    ) -> BulletStatus {
+        if as_clause.is_some_and(|clause| clause.has_unlinked_target) {
+            self.push_finding(FormatFindingKind::UnlinkedAsTarget, bullet.position);
+            BulletStatus::Malformed
+        } else {
+            status
+        }
     }
 
     /// Reads a bullet written under `Forwarded from calls`, with `status` if it is well formed:
@@ -636,8 +775,9 @@ impl SectionReader<'_> {
     ///   format finding.
     /// * Several functions joined by `or`, `and` or commas get a format finding, and are each
     ///   documented.
-    /// * A link followed by a condition marker, a `:`, an `as` clause or nothing documents an error
-    ///   returned directly. It is read by [`Self::read_direct_bullet`] and is misplaced.
+    /// * A link followed by a condition marker, a `:`, an `as` clause, `returned from` or nothing
+    ///   documents an error returned directly. It is read by [`Self::read_direct_bullet`] and is
+    ///   misplaced.
     /// * The reference must be followed by `'s errors`, optionally by an `as` clause, and then by
     ///   nothing, a `.` or free text after a comma, which isn't read, nor are the sub-bullets.
     ///   Otherwise the bullet gets a format finding, and documents the function it names.
@@ -685,6 +825,7 @@ impl SectionReader<'_> {
                     || rest == "."
                     || rest.trim_end() == ":"
                     || rest.starts_with(AS_CLAUSE)
+                    || returned_from_end(text, callee_end).is_some()
                     || CONDITION_MARKERS
                         .iter()
                         .any(|marker| rest.starts_with(marker)));
@@ -818,16 +959,23 @@ fn path_at(references: &[Reference], start: usize, allows_code: bool) -> Option<
 
 /// # Returns
 ///
-/// An `as` clause with `as_targets` as written, such as ``, as [`E::A`] or [`E::B`]``, or nothing
-/// if [`None`].
-fn quoted_as_clause(as_targets: Option<&Vec<SymbolPath>>) -> String {
-    as_targets.map_or_default(|targets| {
-        let links: Vec<String> = targets
-            .iter()
-            .map(|target| format!("[`{target}`]"))
-            .collect();
-        format!("{AS_CLAUSE}{}", links.join(" or "))
-    })
+/// The byte offset in `text` of what follows the `returned from` phrase that starts at byte offset
+/// `start`, and the whitespace after the phrase, or [`None`] if no such phrase starts there. The
+/// phrase is the words `returned` and `from`, each after whitespace, and followed by whitespace or
+/// by the end of `text`.
+fn returned_from_end(text: &str, start: usize) -> Option<usize> {
+    let mut rest = text.get(start..)?;
+    for word in ["returned", "from"] {
+        let trimmed = rest.trim_start();
+        if trimmed.len() == rest.len() {
+            return None;
+        }
+        rest = trimmed.strip_prefix(word)?;
+        if rest.starts_with(|character: char| !character.is_whitespace()) {
+            return None;
+        }
+    }
+    Some(text.len() - rest.trim_start().len())
 }
 
 /// # Returns
@@ -1210,6 +1358,203 @@ mod tests {
             ]
         );
         assert_eq!(section.format_findings, []);
+    }
+
+    #[test]
+    fn returned_from_clauses_parse_their_builder_and_as_clause() {
+        let section = section(&under(
+            RETURNED_DIRECTLY,
+            &[
+                "[`Error`] returned from `not_found` if the job doesn't exist.",
+                "[`Error::NotFound`] returned from [`errors::not_found`] if `id` is zero.",
+                "[`Status`] returned from [`crate::status::internal`], as [`Error`], if x.",
+                "[`Inner`] returned\n  from `too_large`, as [`A`] or [`B`].",
+                "[`E`] returned from [`make`](crate::errors::make)",
+            ],
+        ));
+        assert_eq!(section.direct_bullets, []);
+        assert_eq!(section.format_findings, []);
+        assert_eq!(
+            section
+                .builder_bullets
+                .iter()
+                .map(|bullet| (
+                    bullet.head.to_string(),
+                    bullet.builder.to_string(),
+                    bullet.is_code_span,
+                    bullet.is_builder_rooted,
+                    bullet.as_targets.clone(),
+                    bullet.status
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "Error".to_owned(),
+                    "not_found".to_owned(),
+                    true,
+                    false,
+                    None,
+                    BulletStatus::Placed
+                ),
+                (
+                    "Error::NotFound".to_owned(),
+                    "errors::not_found".to_owned(),
+                    false,
+                    false,
+                    None,
+                    BulletStatus::Placed
+                ),
+                (
+                    "Status".to_owned(),
+                    "status::internal".to_owned(),
+                    false,
+                    true,
+                    Some(paths(&["Error"])),
+                    BulletStatus::Placed
+                ),
+                (
+                    "Inner".to_owned(),
+                    "too_large".to_owned(),
+                    true,
+                    false,
+                    Some(paths(&["A", "B"])),
+                    BulletStatus::Placed
+                ),
+                (
+                    "E".to_owned(),
+                    "make".to_owned(),
+                    false,
+                    false,
+                    None,
+                    BulletStatus::Placed
+                ),
+            ]
+        );
+        assert_eq!(
+            section
+                .builder_bullets
+                .iter()
+                .map(BuilderBullet::quoted)
+                .collect::<Vec<_>>(),
+            [
+                "[`Error`] returned from `not_found`",
+                "[`Error::NotFound`] returned from [`errors::not_found`]",
+                "[`Status`] returned from [`status::internal`], as [`Error`]",
+                "[`Inner`] returned from `too_large`, as [`A`] or [`B`]",
+                "[`E`] returned from [`make`]",
+            ]
+        );
+    }
+
+    #[test]
+    fn returned_from_without_a_named_builder_gets_a_format_finding_and_keeps_its_head() {
+        let section = section(&under(
+            RETURNED_DIRECTLY,
+            &[
+                "[`Error`] returned from the callback if the job doesn't exist.",
+                "[`Error`] returned from `errors::not_found` if x.",
+                "[`Error`] returned from",
+                "[`Error`] returned  from [`f`], as [..], if x.",
+            ],
+        ));
+        assert_eq!(
+            finding_kinds(&section),
+            [
+                (FormatFindingKind::UnnamedBuilder, 5),
+                (FormatFindingKind::UnnamedBuilder, 6),
+                (FormatFindingKind::UnnamedBuilder, 7),
+                (FormatFindingKind::UnlinkedAsTarget, 8),
+            ]
+        );
+        assert_eq!(
+            direct_heads(&section),
+            [
+                ("Error".to_owned(), None),
+                ("Error".to_owned(), None),
+                ("Error".to_owned(), None),
+            ]
+        );
+        assert!(
+            section
+                .direct_bullets
+                .iter()
+                .all(|bullet| bullet.status == BulletStatus::Malformed)
+        );
+        assert_eq!(
+            section
+                .builder_bullets
+                .iter()
+                .map(|bullet| (bullet.builder.to_string(), bullet.status))
+                .collect::<Vec<_>>(),
+            [("f".to_owned(), BulletStatus::Malformed)]
+        );
+    }
+
+    #[test]
+    fn returned_from_is_reserved_only_right_after_a_single_head() {
+        let section = section(&under(
+            RETURNED_DIRECTLY,
+            &[
+                "[`Error::Empty`] if returned from the cache without a value.",
+                "[`Error`] returnedfrom `f` if x.",
+                "[`Error`] returned fromage `f` if x.",
+                "[`Error`], as [`Outer`], returned from `f` if x.",
+                "[`A`] or [`B`] returned from `f` if x.",
+            ],
+        ));
+        assert_eq!(section.builder_bullets, []);
+        assert_eq!(
+            direct_heads(&section),
+            [
+                ("Error::Empty".to_owned(), None),
+                ("Error".to_owned(), None),
+                ("Error".to_owned(), None),
+                ("Error".to_owned(), Some(paths(&["Outer"]))),
+                ("A".to_owned(), None),
+                ("B".to_owned(), None),
+            ]
+        );
+        assert_eq!(
+            finding_kinds(&section),
+            [(
+                FormatFindingKind::MultipleHeads {
+                    heads: paths(&["A", "B"])
+                },
+                9
+            )]
+        );
+    }
+
+    #[test]
+    fn returned_from_bullets_under_forwarded_from_calls_are_misplaced() {
+        let section = section(&under(
+            FORWARDED_FROM_CALLS,
+            &[
+                "[`Error`] returned from `not_found` if the value is missing.",
+                "[`Error`] returned from the callback.",
+            ],
+        ));
+        assert_eq!(section.call_bullets, []);
+        assert_eq!(
+            section
+                .builder_bullets
+                .iter()
+                .map(|bullet| (bullet.builder.to_string(), bullet.status))
+                .collect::<Vec<_>>(),
+            [("not_found".to_owned(), BulletStatus::Misplaced)]
+        );
+        assert_eq!(
+            finding_kinds(&section),
+            [(FormatFindingKind::UnnamedBuilder, 6)]
+        );
+        assert_eq!(
+            section
+                .direct_bullets
+                .iter()
+                .map(|bullet| bullet.status)
+                .collect::<Vec<_>>(),
+            [BulletStatus::Malformed]
+        );
     }
 
     #[test]

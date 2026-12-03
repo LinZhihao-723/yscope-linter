@@ -22,12 +22,14 @@ use crate::rules::errors_doc::body::Spellings;
 use crate::rules::errors_doc::body::mapped_primaries;
 use crate::rules::errors_doc::body::mapped_targets;
 use crate::rules::errors_doc::errors_section;
+use crate::rules::errors_doc::errors_section::BuilderBullet;
 use crate::rules::errors_doc::errors_section::BulletStatus;
 use crate::rules::errors_doc::errors_section::CallBullet;
 use crate::rules::errors_doc::errors_section::DirectBullet;
 use crate::rules::errors_doc::errors_section::ErrorsSection;
 use crate::rules::errors_doc::errors_section::FormatFindingKind;
 use crate::rules::errors_doc::errors_section::IMPLEMENTATIONS_SENTENCE;
+use crate::rules::errors_doc::errors_section::RETURNED_FROM;
 use crate::rules::errors_doc::errors_section::SectionShape;
 use crate::rules::errors_doc::errors_section::SubsectionKind;
 use crate::rules::errors_doc::file_index::FileIndex;
@@ -153,6 +155,9 @@ impl Checker {
 /// whose type `errors-doc` can't name.
 const TYPE_PLACEHOLDER_HINT: &str = ", with the method's type or trait in place of `<type>`";
 
+/// The placeholder of a type that `errors-doc` can't name in a suggestion.
+const TYPE_PLACEHOLDER: &str = "<type>";
+
 /// One mismatch, before it becomes a [`Diagnostic`].
 struct Finding {
     position: Position,
@@ -256,6 +261,7 @@ impl FnCheck<'_, '_> {
         for (obligation_index, obligation) in obligations.iter().enumerate() {
             self.check_obligation(obligation_index, obligation, &coverage, &mut state);
         }
+        self.check_builders(&obligations, &coverage, &mut state);
 
         let mut findings = self.fn_path_binding_call_findings();
         for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
@@ -449,6 +455,451 @@ impl FnCheck<'_, '_> {
         }
     }
 
+    /// Checks the `ReturnedFrom` obligations against the builder bullets, whose `returned from`
+    /// clause names a builder, and records the findings in `state`. A builder bullet names an
+    /// obligation's builder as [`Self::names_builder`] decides, and documents it if it isn't well
+    /// formed, or if its head and its `as` clause fit, as [`Self::documents_builder`] decides. An
+    /// obligation that no bullet documents is checked by [`Self::check_undocumented_builder`], and
+    /// the builder bullets are then checked by [`Self::builder_bullet_findings`].
+    fn check_builders(
+        &self,
+        obligations: &[&Obligation],
+        coverage: &Coverage,
+        state: &mut CheckState,
+    ) {
+        let bullets = &self.section.builder_bullets;
+        let built_errors: Vec<BuiltError<'_>> = obligations
+            .iter()
+            .filter_map(|obligation| match &obligation.kind {
+                ObligationKind::ReturnedFrom {
+                    builder,
+                    error_type,
+                    mapping,
+                } => Some(BuiltError {
+                    builder,
+                    error_type: error_type.as_ref(),
+                    mapping,
+                    position: obligation.position,
+                }),
+                _ => None,
+            })
+            .collect();
+        let candidates: Vec<Vec<usize>> = built_errors
+            .iter()
+            .map(|built_error| {
+                (0..bullets.len())
+                    .filter(|bullet_index| {
+                        self.names_builder(&bullets[*bullet_index], built_error.builder)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut builder_check = BuilderCheck {
+            named: candidates.iter().flatten().copied().collect(),
+            ..BuilderCheck::default()
+        };
+        let mut documented = Vec::with_capacity(built_errors.len());
+        for (built_error, candidates) in built_errors.iter().zip(&candidates) {
+            let documenting: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|bullet_index| self.documents_builder(&bullets[*bullet_index], built_error))
+                .collect();
+            documented.push(!documenting.is_empty());
+            builder_check.used.extend(documenting);
+        }
+        for ((built_error, candidates), is_documented) in
+            built_errors.iter().zip(&candidates).zip(documented)
+        {
+            if !is_documented {
+                self.check_undocumented_builder(
+                    built_error,
+                    candidates,
+                    coverage,
+                    &mut builder_check,
+                    state,
+                );
+            }
+        }
+        state
+            .findings
+            .extend(self.builder_bullet_findings(&builder_check));
+    }
+
+    /// Checks `built_error`, which no builder bullet documents, while `candidates` name its
+    /// builder, and records the bullets it reports or adopts in `builder_check`, and its finding in
+    /// `state`:
+    ///
+    /// * If some bullet names its builder, the first one that documents no other obligation and has
+    ///   no finding is reported with the bullet to write. It is missing if there is none.
+    /// * Otherwise it takes, in this order: the first well-formed builder bullet that names no
+    ///   builder of the body, whose head fits, which is reported for its clause; the first direct
+    ///   bullet in the old form without the clause, as [`Self::old_builder_bullet`] finds it, which
+    ///   is reported with the clause to add if it is well formed. It is missing if there is none.
+    fn check_undocumented_builder(
+        &self,
+        built_error: &BuiltError<'_>,
+        candidates: &[usize],
+        coverage: &Coverage,
+        builder_check: &mut BuilderCheck,
+        state: &mut CheckState,
+    ) {
+        let bullets = &self.section.builder_bullets;
+        if !candidates.is_empty() {
+            let mismatched = candidates.iter().copied().find(|bullet_index| {
+                !builder_check.used.contains(bullet_index)
+                    && !builder_check.reported.contains(bullet_index)
+            });
+            let finding = mismatched.map_or_else(
+                || self.missing_builder_finding(built_error),
+                |bullet_index| {
+                    builder_check.reported.insert(bullet_index);
+                    self.builder_mismatch_finding(built_error, &bullets[bullet_index])
+                },
+            );
+            state.findings.push(finding);
+            return;
+        }
+        let wrong_clause = (0..bullets.len()).find(|bullet_index| {
+            let bullet = &bullets[*bullet_index];
+            bullet.status == BulletStatus::Placed
+                && !builder_check.named.contains(bullet_index)
+                && !builder_check.reported.contains(bullet_index)
+                && !self.names_nested_builder(bullet)
+                && self.fits_builder_head(built_error.error_type, &bullet.head)
+        });
+        if let Some(bullet_index) = wrong_clause {
+            builder_check.reported.insert(bullet_index);
+            let bullet = &bullets[bullet_index];
+            state.findings.push(Finding {
+                position: bullet.position,
+                message: format!(
+                    "{}, but its bullet says \"returned from {}\"; write \"{}\"{}",
+                    self.describe_built(built_error),
+                    bullet.builder_reference(),
+                    self.builder_suggestion(built_error),
+                    self.builder_hint(built_error)
+                ),
+            });
+            return;
+        }
+        let Some(bullet_index) =
+            self.old_builder_bullet(built_error, coverage, builder_check, state)
+        else {
+            state
+                .findings
+                .push(self.missing_builder_finding(built_error));
+            return;
+        };
+        builder_check.adopted_directs.insert(bullet_index);
+        let bullet = &self.section.direct_bullets[bullet_index];
+        if bullet.status == BulletStatus::Placed {
+            state.reported_directs.insert(bullet_index);
+            state.findings.push(Finding {
+                position: bullet.position,
+                message: format!(
+                    "{}, but its bullet has no `{}` clause; write \"{}\"{}",
+                    self.describe_built(built_error),
+                    RETURNED_FROM.trim_start(),
+                    self.builder_suggestion(built_error),
+                    self.builder_hint(built_error)
+                ),
+            });
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The first direct bullet, in bullet order, that may be the old form of the bullet of
+    /// `built_error`, without a `returned from` clause: a bullet whose head fits as
+    /// [`Self::fits_old_builder_head`] decides, which `builder_check` records as adopted by no
+    /// other obligation, and which documents nothing else and has no finding in `state` or
+    /// `coverage`, or [`None`] if there is none.
+    fn old_builder_bullet(
+        &self,
+        built_error: &BuiltError<'_>,
+        coverage: &Coverage,
+        builder_check: &BuilderCheck,
+        state: &CheckState,
+    ) -> Option<usize> {
+        (0..self.section.direct_bullets.len()).find(|bullet_index| {
+            !builder_check.adopted_directs.contains(bullet_index)
+                && !state.paired_directs.contains(bullet_index)
+                && !state.reported_directs.contains(bullet_index)
+                && !coverage.mapped.paired_docs.contains(bullet_index)
+                && !coverage.callee_heads.paired_docs.contains(bullet_index)
+                && self.fits_old_builder_head(
+                    built_error.error_type,
+                    &self.section.direct_bullets[*bullet_index].head,
+                )
+        })
+    }
+
+    /// Finds the builder bullets that `builder_check` doesn't record as reported, but that have a
+    /// finding:
+    ///
+    /// * One under `Forwarded from calls`, which documents what it names, is told to move.
+    /// * A well-formed one that names no builder of the body is stale, unless it names a builder of
+    ///   an error that leaves a closure or an async block of the body.
+    /// * A well-formed one that names a fn in a code span is told to link it.
+    /// * In an `anyhow` fn, a well-formed one with an `as` clause is told to drop it.
+    ///
+    /// # Returns
+    ///
+    /// A finding for each such bullet.
+    fn builder_bullet_findings(&self, builder_check: &BuilderCheck) -> Vec<Finding> {
+        let fn_name = &self.fn_item.name;
+        let mut findings = Vec::new();
+        for (bullet_index, bullet) in self.section.builder_bullets.iter().enumerate() {
+            if builder_check.reported.contains(&bullet_index) {
+                continue;
+            }
+            let message = match bullet.status {
+                BulletStatus::Misplaced => format!(
+                    "{} documents an error rather than a forwarded call; move it to `{}`",
+                    bullet.quoted(),
+                    SubsectionKind::ReturnedDirectly.title()
+                ),
+                BulletStatus::Placed
+                    if !builder_check.named.contains(&bullet_index)
+                        && !self.names_nested_builder(bullet) =>
+                {
+                    format!(
+                        "\"{}\" names `{}` as the builder of an error, but `{fn_name}` returns no \
+                         error that `{}` builds; remove the bullet, or, for a fn of this file or \
+                         a `let` closure, name the variant it builds",
+                        bullet.quoted(),
+                        bullet.builder,
+                        bullet.builder
+                    )
+                }
+                BulletStatus::Placed
+                    if builder_check.named.contains(&bullet_index)
+                        && bullet.is_code_span
+                        && !self
+                            .fn_item
+                            .param_names
+                            .iter()
+                            .any(|param_name| param_name == bullet.builder.last()) =>
+                {
+                    format!(
+                        "a code span names a parameter, but `{fn_name}` has no parameter `{}`; \
+                         link the function, as \"{}\"",
+                        bullet.builder,
+                        builder_bullet_suggestion(
+                            &bullet.head.to_string(),
+                            &format!("[`{}`]", bullet.builder),
+                            &errors_section::quoted_as_clause(bullet.as_targets.as_deref())
+                        )
+                    )
+                }
+                BulletStatus::Placed if self.fn_item.is_anyhow && bullet.as_targets.is_some() => {
+                    anyhow_as_message(
+                        fn_name,
+                        &bullet.quoted(),
+                        &builder_bullet_suggestion(
+                            &bullet.head.to_string(),
+                            &bullet.builder_reference(),
+                            "",
+                        ),
+                    )
+                }
+                BulletStatus::Placed | BulletStatus::Malformed => continue,
+            };
+            findings.push(Finding {
+                position: bullet.position,
+                message,
+            });
+        }
+        findings
+    }
+
+    /// # Returns
+    ///
+    /// Whether the clause of `bullet` names `builder`: a callable parameter in a code span of its
+    /// name, or a fn in a link or a code span whose path documents the call, as
+    /// [`Self::documents_callee`] decides.
+    fn names_builder(&self, bullet: &BuilderBullet, builder: &CalleePath) -> bool {
+        match builder.form {
+            CallForm::Local => bullet.is_code_span && bullet.builder == builder.path,
+            CallForm::Path
+            | CallForm::Generic
+            | CallForm::Method
+            | CallForm::SelfMethod
+            | CallForm::OwnMethod => self.documents_callee(
+                builder,
+                &self.resolved_bullet(&bullet.builder, bullet.is_builder_rooted),
+            ),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// Whether the clause of `bullet` names the builder of an error that leaves a closure or an
+    /// async block of the body, as [`Self::names_builder`] decides.
+    fn names_nested_builder(&self, bullet: &BuilderBullet) -> bool {
+        self.facts
+            .nested_builders
+            .iter()
+            .any(|nested_builder| self.names_builder(bullet, nested_builder))
+    }
+
+    /// # Returns
+    ///
+    /// Whether `bullet`, which names the builder of `built_error`, documents it: it isn't well
+    /// formed, or its head fits the error's type, as [`Self::fits_builder_head`] decides, and its
+    /// `as` clause fits the error's mapping.
+    fn documents_builder(&self, bullet: &BuilderBullet, built_error: &BuiltError<'_>) -> bool {
+        bullet.status != BulletStatus::Placed
+            || (self.fits_builder_head(built_error.error_type, &bullet.head)
+                && self.fits(
+                    bullet.as_targets.as_deref(),
+                    &self.builder_requirement(built_error),
+                ))
+    }
+
+    /// # Returns
+    ///
+    /// Whether `head` names an error of `error_type`, the type or one of its variants, or any error
+    /// if the type is unknown.
+    fn fits_builder_head(&self, error_type: Option<&SymbolPath>, head: &SymbolPath) -> bool {
+        error_type.is_none_or(|error_type| self.names_type_or_variant(error_type, head))
+    }
+
+    /// # Returns
+    ///
+    /// Whether `head`, the head of a direct bullet without a `returned from` clause, may be the old
+    /// form of the bullet of an error of `error_type`: it names the type, the fn's own error type
+    /// or a variant of either, or anything if the error's type is unknown.
+    fn fits_old_builder_head(&self, error_type: Option<&SymbolPath>, head: &SymbolPath) -> bool {
+        self.fits_builder_head(error_type, head)
+            || self
+                .fn_item
+                .own_error_type
+                .as_ref()
+                .is_some_and(|own_error_type| self.names_type_or_variant(own_error_type, head))
+    }
+
+    /// # Returns
+    ///
+    /// What the `as` clause of the bullet of `built_error` must say, as
+    /// [`Self::mapping_requirement`] describes for its mapping.
+    fn builder_requirement(&self, built_error: &BuiltError<'_>) -> AsRequirement {
+        self.mapping_requirement(built_error.mapping)
+    }
+
+    /// # Returns
+    ///
+    /// The description of `built_error` for messages, such as
+    /// ``"`f` returns the error that `not_found` builds, converted into [`Error`]"``.
+    fn describe_built(&self, built_error: &BuiltError<'_>) -> String {
+        format!(
+            "`{}` returns the error that `{}` builds{}",
+            self.fn_item.name,
+            built_error.builder.display(),
+            self.describe_mapping(
+                None,
+                built_error.mapping,
+                &self.builder_requirement(built_error),
+                false
+            )
+        )
+    }
+
+    /// # Returns
+    ///
+    /// The finding of `built_error`, which no bullet documents, at its obligation.
+    fn missing_builder_finding(&self, built_error: &BuiltError<'_>) -> Finding {
+        Finding {
+            position: built_error.position,
+            message: format!(
+                "{}, but `{}` has no bullet for it; add \"{}\"{}",
+                self.describe_built(built_error),
+                SubsectionKind::ReturnedDirectly.title(),
+                self.builder_suggestion(built_error),
+                self.builder_hint(built_error)
+            ),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The finding of `bullet`, which names the builder of `built_error` but doesn't document it,
+    /// at the bullet: its head if it doesn't fit, and its `as` clause otherwise.
+    fn builder_mismatch_finding(
+        &self,
+        built_error: &BuiltError<'_>,
+        bullet: &BuilderBullet,
+    ) -> Finding {
+        let requirement = self.builder_requirement(built_error);
+        let mismatch = match built_error.error_type {
+            Some(error_type) if !self.fits_builder_head(Some(error_type), &bullet.head) => {
+                format!(
+                    "`{}` returns the error that `{}` builds, of type [`{error_type}`]{}, but its \
+                     bullet names [`{}`]",
+                    self.fn_item.name,
+                    built_error.builder.display(),
+                    self.describe_mapping(None, built_error.mapping, &requirement, false),
+                    bullet.head
+                )
+            }
+            _ => format!(
+                "{}, but its bullet {}",
+                self.describe_built(built_error),
+                describe_mismatched_as_clause(bullet.as_targets.as_deref(), &requirement)
+            ),
+        };
+        Finding {
+            position: bullet.position,
+            message: format!(
+                "{mismatch}; write \"{}\"{}",
+                self.builder_suggestion(built_error),
+                self.builder_hint(built_error)
+            ),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The bullet that documents `built_error`, such as
+    /// ``* [`Inner`] returned from `too_large`, as [`Error`], if ...``. Its head is the error's
+    /// type, else the type of a constructor fn `Type::ctor`, else the placeholder `<type>`. Its
+    /// builder is a code span for a callable parameter and a link otherwise.
+    fn builder_suggestion(&self, built_error: &BuiltError<'_>) -> String {
+        let builder = built_error.builder;
+        let reference = if builder.form == CallForm::Local {
+            format!("`{}`", builder.path)
+        } else {
+            format!("[`{}`]", builder.suggested())
+        };
+        let head = suggested_builder_head(built_error)
+            .map_or_else(|| TYPE_PLACEHOLDER.to_owned(), |head| head.to_string());
+        builder_bullet_suggestion(
+            &head,
+            &reference,
+            &as_clause_text(&self.builder_requirement(built_error)),
+        )
+    }
+
+    /// # Returns
+    ///
+    /// The hints that follow the suggestion of [`Self::builder_suggestion`] for `built_error`: for
+    /// the `<type>` placeholder of its head, and for the `[..]` placeholder of its `as` clause.
+    fn builder_hint(&self, built_error: &BuiltError<'_>) -> String {
+        let type_hint = if suggested_builder_head(built_error).is_none() {
+            format!(
+                ", with the type that `{}` returns in place of `{TYPE_PLACEHOLDER}`",
+                built_error.builder.display()
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{type_hint}{}",
+            placeholder_hint(&self.builder_requirement(built_error))
+        )
+    }
+
     /// Checks one obligation against the bullets it is paired with, records the bullets that
     /// document it in `state`, and records a finding or a mismatch if none does.
     fn check_obligation(
@@ -505,6 +956,7 @@ impl FnCheck<'_, '_> {
                 state.paired_directs.extend(&bullets);
                 state.documenting_directs.extend(&bullets);
             }
+            ObligationKind::ReturnedFrom { .. } => {}
             ObligationKind::Forward { .. }
             | ObligationKind::Either { .. }
             | ObligationKind::EitherUnknown { .. } => {
@@ -949,7 +1401,9 @@ impl FnCheck<'_, '_> {
             }
             ObligationKind::Either { errors, .. } => Some(target_requirement(errors)),
             ObligationKind::EitherUnknown { .. } => Some(AsRequirement::Unchecked),
-            ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => None,
+            ObligationKind::Direct { .. }
+            | ObligationKind::HelperError { .. }
+            | ObligationKind::ReturnedFrom { .. } => None,
         }
     }
 
@@ -1503,15 +1957,14 @@ impl FnCheck<'_, '_> {
             }
             match self.head_mention(obligations, &bullet.head) {
                 HeadMention::MayBeError => continue,
-                HeadMention::ErrorData(error) => {
+                HeadMention::ErrorData(error_head) => {
                     state.reported_directs.insert(bullet_index);
                     findings.push(Finding {
                         position: bullet.position,
                         message: format!(
-                            "[`{}`] names data of [`{}`], which is the head of the error that \
-                             `{fn_name}` builds; remove the bullet",
-                            bullet.head,
-                            error.primary()
+                            "[`{}`] names data of [`{error_head}`], which is the head of the \
+                             error that `{fn_name}` builds; remove the bullet",
+                            bullet.head
                         ),
                     });
                     continue;
@@ -1773,20 +2226,21 @@ impl FnCheck<'_, '_> {
     ///
     /// # Type Parameters
     ///
-    /// * `'obligation` - The lifetime of the obligations.
+    /// * `'check` - The lifetime of the check and of the obligations.
     ///
     /// # Returns
     ///
     /// * [`HeadMention::MayBeError`] if some matching path may be an error of the fn.
     /// * [`HeadMention::ErrorData`] if every matching path is data of an error that the fn builds,
-    ///   with the first error, in obligation order, whose spellings hold the outermost such
-    ///   constructor of the first matching path.
+    ///   with the head of the first error, in obligation order, whose spellings hold the outermost
+    ///   such constructor of the first matching path. An error that a constructor fn `Type::ctor`
+    ///   whose body the scan can't read builds, a `ReturnedFrom`, is headed by `Type`.
     /// * [`HeadMention::Unmentioned`] if no path matches.
-    fn head_mention<'obligation>(
-        &self,
-        obligations: &[&'obligation Obligation],
+    fn head_mention<'check>(
+        &'check self,
+        obligations: &[&'check Obligation],
         documented: &SymbolPath,
-    ) -> HeadMention<'obligation> {
+    ) -> HeadMention<'check> {
         let scope = &self.fn_item.scope;
         if self
             .facts
@@ -1800,11 +2254,24 @@ impl FnCheck<'_, '_> {
             .iter()
             .flat_map(|obligation| obligation.kind.built_errors())
             .collect();
-        let built_error_of = |constructor: &SymbolPath| {
-            built_errors
+        let built_error_of = |constructor: &'check SymbolPath| {
+            let built_error = built_errors
                 .iter()
                 .copied()
                 .find(|error| error.paths().contains(constructor))
+                .map(Spellings::primary);
+            built_error.or_else(|| {
+                obligations
+                    .iter()
+                    .any(|obligation| match &obligation.kind {
+                        ObligationKind::ReturnedFrom { builder, .. } => {
+                            builder.form == CallForm::Path
+                                && builder.path.parent().as_ref() == Some(constructor)
+                        }
+                        _ => false,
+                    })
+                    .then_some(constructor)
+            })
         };
         let mut first_error = None;
         for data_mention in &self.facts.data_mentions {
@@ -2071,9 +2538,28 @@ impl FnCheck<'_, '_> {
         requirement: &AsRequirement,
         is_mismatch: bool,
     ) -> String {
-        let fn_name = &self.fn_item.name;
-        let error_path = error.primary();
-        let how = match (requirement, mapping) {
+        format!(
+            "`{}` returns [`{}`] directly{}",
+            self.fn_item.name,
+            error.primary(),
+            self.describe_mapping(error.converted_from(), mapping, requirement, is_mismatch)
+        )
+    }
+
+    /// # Returns
+    ///
+    /// How an error that the fn returns directly is mapped by `mapping`, whose bullet must fit
+    /// `requirement`, for the end of a description, such as ``", converted into [`E`]"``, or
+    /// nothing if it is unchanged, as [`Self::describe_direct`] describes it. `converted_from` is
+    /// the error that a `From` conversion of the file respelled, if one did.
+    fn describe_mapping(
+        &self,
+        converted_from: Option<&SymbolPath>,
+        mapping: &Mapping,
+        requirement: &AsRequirement,
+        is_mismatch: bool,
+    ) -> String {
+        match (requirement, mapping) {
             (_, Mapping::Several { .. }) if !self.fn_item.is_anyhow => {
                 let takes_no_as = if is_mismatch {
                     ", which takes no `as` clause"
@@ -2085,8 +2571,8 @@ impl FnCheck<'_, '_> {
                     join_words(&mapping.ways())
                 )
             }
-            (AsRequirement::Absent, _) if is_mismatch && !self.fn_item.is_anyhow => {
-                error.converted_from().map_or_else(
+            (AsRequirement::Absent, _) if is_mismatch && !self.fn_item.is_anyhow => converted_from
+                .map_or_else(
                     || " without converting it".to_owned(),
                     |converted_from| {
                         format!(
@@ -2094,8 +2580,7 @@ impl FnCheck<'_, '_> {
                              file, which needs no `as`"
                         )
                     },
-                )
-            }
+                ),
             (AsRequirement::Absent, _) => String::new(),
             (_, Mapping::Into { errors }) => {
                 format!(
@@ -2110,8 +2595,7 @@ impl FnCheck<'_, '_> {
                 },
             ) => format!(", converted into [`{target}`]"),
             _ => ", converted into an error type that `errors-doc` can't name".to_owned(),
-        };
-        format!("`{fn_name}` returns [`{error_path}`] directly{how}")
+        }
     }
 
     /// # Returns
@@ -2136,7 +2620,9 @@ impl FnCheck<'_, '_> {
                      can't resolve"
                 );
             }
-            ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => {
+            ObligationKind::Direct { .. }
+            | ObligationKind::HelperError { .. }
+            | ObligationKind::ReturnedFrom { .. } => {
                 return format!("`{fn_name}` returns errors directly");
             }
         };
@@ -2214,16 +2700,46 @@ impl FnCheck<'_, '_> {
 ///
 /// # Type Parameters
 ///
-/// * `'obligation` - The lifetime of the obligations whose errors the body builds.
-enum HeadMention<'obligation> {
+/// * `'check` - The lifetime of the obligations and the facts that hold the head.
+enum HeadMention<'check> {
     /// Somewhere its value may be an error of the fn.
     MayBeError,
 
-    /// Only as data of errors that the fn builds, with the first of those errors.
-    ErrorData(&'obligation Spellings),
+    /// Only as data of errors that the fn builds, with the head of the first of those errors.
+    ErrorData(&'check SymbolPath),
 
     /// Nowhere.
     Unmentioned,
+}
+
+/// What the check of the builder bullets has found out about them so far, by bullet index, as
+/// [`FnCheck::check_builders`] records it.
+#[derive(Default)]
+struct BuilderCheck {
+    /// The builder bullets that name the builder of an obligation.
+    named: HashSet<usize>,
+
+    /// The builder bullets that document an obligation.
+    used: HashSet<usize>,
+
+    /// The builder bullets that have a finding.
+    reported: HashSet<usize>,
+
+    /// The direct bullets that document an obligation in the old form, without a `returned from`
+    /// clause.
+    adopted_directs: HashSet<usize>,
+}
+
+/// An error that a `ReturnedFrom` obligation returns, with its builder.
+///
+/// # Type Parameters
+///
+/// * `'check` - The lifetime of the obligation.
+struct BuiltError<'check> {
+    builder: &'check CalleePath,
+    error_type: Option<&'check SymbolPath>,
+    mapping: &'check Mapping,
+    position: Position,
 }
 
 /// What the `as` clause of a bullet must say.
@@ -2436,6 +2952,11 @@ enum ObligationKey<'check> {
         helper: &'check Spellings,
         error_type: &'check Option<SymbolPath>,
     },
+    ReturnedFrom {
+        builder: &'check CalleePath,
+        error_type: &'check Option<SymbolPath>,
+        mapping: &'check Mapping,
+    },
 }
 
 impl<'check> ObligationKey<'check> {
@@ -2453,6 +2974,15 @@ impl<'check> ObligationKey<'check> {
             ObligationKind::HelperError { helper, error_type } => {
                 Self::HelperError { helper, error_type }
             }
+            ObligationKind::ReturnedFrom {
+                builder,
+                error_type,
+                mapping,
+            } => Self::ReturnedFrom {
+                builder,
+                error_type,
+                mapping,
+            },
         }
     }
 }
@@ -2754,6 +3284,32 @@ fn describe_mismatched_as_clause(
 
 /// # Returns
 ///
+/// The head that the bullet of `built_error` is suggested with: the error's type, or the type of a
+/// constructor fn `Type::ctor`, or [`None`] if neither is known.
+fn suggested_builder_head(built_error: &BuiltError<'_>) -> Option<SymbolPath> {
+    built_error.error_type.cloned().or_else(|| {
+        let builder = built_error.builder;
+        (builder.form != CallForm::Local)
+            .then(|| builder.path.parent())
+            .flatten()
+            .filter(|parent| is_upper_camel_case(parent.last()))
+    })
+}
+
+/// # Returns
+///
+/// A builder bullet with the head `head`, the builder `reference` as written and the `as` clause
+/// `as_clause`, which may be empty, such as ``* [`E`] returned from [`f`], as [`O`], if ...``.
+fn builder_bullet_suggestion(head: &str, reference: &str, as_clause: &str) -> String {
+    if as_clause.is_empty() {
+        format!("* [`{head}`]{RETURNED_FROM} {reference} if ...")
+    } else {
+        format!("* [`{head}`]{RETURNED_FROM} {reference}{as_clause}, if ...")
+    }
+}
+
+/// # Returns
+///
 /// The direct bullet for `head` with an `as` clause that fits `requirement`, such as
 /// ``* [`X::V`], as [`E`], if ...``.
 fn direct_suggestion(head: &SymbolPath, requirement: &AsRequirement) -> String {
@@ -2834,6 +3390,11 @@ fn format_message(
             "a bullet documents one error; write a bullet for each of {}",
             join_links(heads, " and ")
         ),
+        FormatFindingKind::UnnamedBuilder => "`returned from` names the callable that builds the \
+                                              error; follow it with a parameter in a code span or \
+                                              a link to a function, such as \"* [`Error`] \
+                                              returned from `not_found` if ...\""
+            .to_owned(),
         FormatFindingKind::UnnamedCall { code_names } => unnamed_call_message(code_names, fn_item),
         FormatFindingKind::ForwardNamesType { path } => format!(
             "\"[`{path}`]'s errors\" names a type, not a function; name the function whose errors \
@@ -5712,7 +6273,10 @@ mod tests {
                  `transport_error` builds, or \"* [`Error`] if ...\""
             ]
         );
+    }
 
+    #[test]
+    fn helpers_of_other_files_need_a_returned_from_bullet_with_the_fns_error_type() {
         let elsewhere = |direct: &[&str]| {
             subject(
                 direct,
@@ -5724,37 +6288,75 @@ mod tests {
         assert_eq!(
             checked(&elsewhere(&[])),
             [
-                "6:16: `subject` returns an error that `errors::transport` builds, but `Returned \
-                 directly` has no bullet for it; add a bullet for the variant `errors::transport` \
-                 builds"
+                "6:16: `subject` returns the error that `errors::transport` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`Error`] returned from \
+                 [`errors::transport`] if ...\""
             ]
         );
         assert_eq!(
-            checked(&elsewhere(&["[`io::Error`] if the channel is closed."])),
+            checked(&elsewhere(&["[`Error`] returned from \
+                                  [`errors::transport`] if the channel is \
+                                  closed."])),
             Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&elsewhere(&["[`Error::Transport`] returned from \
+                                  [`errors::transport`] if the channel is \
+                                  closed."])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&elsewhere(&[
+                "[`Status::Internal`] if the channel is closed."
+            ])),
+            [
+                "7:1: [`Status::Internal`] is documented under `Returned directly`, but `subject` \
+                 never returns it directly; remove the bullet, or document the call that returns \
+                 it under `Forwarded from calls`",
+                "10:16: `subject` returns the error that `errors::transport` builds, but \
+                 `Returned directly` has no bullet for it; add \"* [`Error`] returned from \
+                 [`errors::transport`] if ...\""
+            ]
         );
     }
 
     #[test]
-    fn unresolved_helpers_building_ok_or_errors_need_a_bullet_for_their_error_type() {
+    fn helpers_of_other_files_building_ok_or_errors_need_a_returned_from_bullet() {
+        let suggestion = "\"* [`<type>`] returned from [`errors::transport`] if ...\", with the \
+                          type that `errors::transport` returns in place of `<type>`";
         for body in [
             "    let v = x.ok_or_else(|| errors::transport(\"closed\"))?;\n    Ok(())",
             "    let v = x.ok_or_else(|| {\n        log();\n        \
              errors::transport(\"closed\")\n    })?;\n    Ok(())",
             "    let v = x.ok_or(errors::transport(\"closed\"))?;\n    Ok(())",
+            "    let v = x.ok_or_else(errors::transport)?;\n    Ok(())",
         ] {
             assert_eq!(
                 checked(&subject(&[], &[], body)),
-                [
-                    "5:15: `subject` returns the [`Error`] that `errors::transport` builds, but \
-                     `Returned directly` has no bullet for it; add a bullet for the variant \
-                     `errors::transport` builds, or \"* [`Error`] if ...\""
-                ],
+                [format!(
+                    "5:15: `subject` returns the error that `errors::transport` builds, but \
+                     `Returned directly` has no bullet for it; add {suggestion}"
+                )],
                 "`{body}`"
             );
             assert_eq!(
                 checked(&subject(
                     &["[`Error`] if the channel is closed."],
+                    &[],
+                    body
+                )),
+                [format!(
+                    "7:1: `subject` returns the error that `errors::transport` builds, but its \
+                     bullet has no `returned from` clause; write {suggestion}"
+                )],
+                "`{body}`"
+            );
+            assert_eq!(
+                checked(&subject(
+                    &[
+                        "[`TransportError`] returned from [`errors::transport`] if the channel is \
+                         closed."
+                    ],
                     &[],
                     body
                 )),
@@ -10566,6 +11168,12 @@ mod tests {
             "    }\n",
             "    Err(Outer::S { cause: Inner::X })\n",
             "}\n",
+            "\n",
+            "impl Status {\n",
+            "    fn internal(cause: Inner) -> Self {\n",
+            "        Self(cause)\n",
+            "    }\n",
+            "}\n",
         );
         assert_eq!(
             checked(source_text),
@@ -11193,6 +11801,9 @@ mod tests {
         assert_eq!(
             checked(source_text),
             [
+                "7:1: `read` returns the error that `std::io::Error::other` builds, but its \
+                 bullet has no `returned from` clause; write \"* [`std::io::Error`] returned from \
+                 [`std::io::Error::other`] if ...\"",
                 "8:1: [`Inner::Missing`] names data of [`std::io::Error`], which is the head of \
                  the error that `read` builds; remove the bullet",
                 "20:1: [`InternalError::X`] names data of [`Error::Cache`], which is the head of \
@@ -13969,6 +14580,1032 @@ mod tests {
             [
                 "7:1: [`Error::Panicked`] is what `subject` maps [`tokio::task::JoinError`] into; \
                  replace the bullet with \"* [`tokio::task::JoinError`] if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_issue_example_reports_the_stale_head_and_the_missing_bullet() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Other::Mongo`] if the job doesn't exist.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn wait2(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let Some(v) = read()? else {\n",
+            "        return Err(not_found());\n",
+            "    };\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Other::Mongo`] is documented under `Returned directly`, but `wait2` never \
+                 returns it directly; remove the bullet, or document the call that returns it \
+                 under `Forwarded from calls`",
+                "17:16: `wait2` returns the error that `not_found` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`Error`] returned from `not_found` if \
+                 ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_parameter_bullet_takes_the_fns_error_type_and_a_code_span() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] returned from `not_found` if the job doesn't exist.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn wait2(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let Some(v) = read()? else {\n",
+            "        return Err(not_found());\n",
+            "    };\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builder_bullet_in_the_old_form_naming_the_error_type_is_told_to_add_the_clause() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] if the job doesn't exist.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn wait2(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let Some(v) = read()? else {\n",
+            "        return Err(not_found());\n",
+            "    };\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `wait2` returns the error that `not_found` builds, but its bullet has no \
+                 `returned from` clause; write \"* [`Error`] returned from `not_found` if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_bullet_in_the_old_form_naming_a_variant_is_told_to_add_the_clause() {
+        let source_text = concat!(
+            "pub enum Error { NotFound }\n",
+            "\n",
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::NotFound`] if the job doesn't exist.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn wait2(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let Some(v) = read()? else {\n",
+            "        return Err(not_found());\n",
+            "    };\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:1: `wait2` returns the error that `not_found` builds, but its bullet has no \
+                 `returned from` clause; write \"* [`Error`] returned from `not_found` if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_bullet_whose_head_isnt_the_fns_error_type_is_reported() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Other::Mongo`] returned from `not_found` if the job doesn't exist.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn wait2(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let Some(v) = read()? else {\n",
+            "        return Err(not_found());\n",
+            "    };\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `wait2` returns the error that `not_found` builds, of type [`Error`], but \
+                 its bullet names [`Other::Mongo`]; write \"* [`Error`] returned from `not_found` \
+                 if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_bullet_may_name_a_variant_of_the_fns_error_type() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::NotFound`] returned from `not_found` if the job doesn't exist.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn wait2(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let Some(v) = read()? else {\n",
+            "        return Err(not_found());\n",
+            "    };\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builder_bullet_naming_another_callable_gets_one_finding() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] returned from `read` if the job doesn't exist.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn wait2(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let Some(v) = read()? else {\n",
+            "        return Err(not_found());\n",
+            "    };\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `wait2` returns the error that `not_found` builds, but its bullet says \
+                 \"returned from `read`\"; write \"* [`Error`] returned from `not_found` if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn returned_from_without_a_callable_gets_only_a_format_finding() {
+        let source_text = concat!(
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] returned from the callback if the job doesn't exist.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn wait2(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let Some(v) = read()? else {\n",
+            "        return Err(not_found());\n",
+            "    };\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `returned from` names the callable that builds the error; follow it with a \
+                 parameter in a code span or a link to a function, such as \"* [`Error`] returned \
+                 from `not_found` if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn converted_builder_errors_take_the_declared_output_type() {
+        let source_text = concat!(
+            "/// Finds a value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner`] returned from `not_found` if the value is missing.\n",
+            "/// * [`Inner`] returned from `too_large`, as [`Error`], if the value is too large.\n",
+            "pub fn find(\n",
+            "    id: u32,\n",
+            "    not_found: impl FnOnce(u32) -> Inner,\n",
+            "    too_large: impl FnOnce() -> Inner,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let v = lookup(id).ok_or_else(|| not_found(id))?;\n",
+            "    if v > 9 {\n",
+            "        return Err(too_large().into());\n",
+            "    }\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn converted_builder_errors_report_the_head_and_the_missing_as_clause() {
+        let source_text = concat!(
+            "/// Finds a value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] returned from `not_found` if the value is missing.\n",
+            "/// * [`Inner`] returned from `too_large` if the value is too large.\n",
+            "pub fn find(\n",
+            "    id: u32,\n",
+            "    not_found: impl FnOnce(u32) -> Inner,\n",
+            "    too_large: impl FnOnce() -> Inner,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let v = lookup(id).ok_or_else(|| not_found(id))?;\n",
+            "    if v > 9 {\n",
+            "        return Err(too_large().into());\n",
+            "    }\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `find` returns the error that `not_found` builds, of type [`Inner`], but \
+                 its bullet names [`Error`]; write \"* [`Inner`] returned from `not_found` if \
+                 ...\"",
+                "8:1: `find` returns the error that `too_large` builds, converted into [`Error`], \
+                 but its bullet has no `as` clause; write \"* [`Inner`] returned from \
+                 `too_large`, as [`Error`], if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builders_of_other_files_are_linked_and_matched_through_use_items() {
+        let source_text = concat!(
+            "use crate::errors;\n",
+            "\n",
+            "/// Finds a value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`ExecutorError::NotFound`] returned from [`errors::not_found`] if `id` is \
+             zero.\n",
+            "/// * [`ExecutorError`] returned from [`ExecutorError::incompatible_version`] if \
+             `id` is one.\n",
+            "/// * [`errors::Missing`] returned from [`errors::missing`] if the value is \
+             missing.\n",
+            "pub fn find(id: u32) -> Result<u32, ExecutorError> {\n",
+            "    if id == 0 {\n",
+            "        return Err(errors::not_found(id));\n",
+            "    }\n",
+            "    if id == 1 {\n",
+            "        return Err(ExecutorError::incompatible_version(id, 2));\n",
+            "    }\n",
+            "    let v = lookup(id).ok_or_else(|| errors::missing(id))?;\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn old_heads_of_builders_of_other_files_are_reported_at_the_bullets() {
+        let source_text = concat!(
+            "use crate::errors;\n",
+            "\n",
+            "/// Finds a value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`ExecutorError`] if `id` is zero.\n",
+            "/// * [`ExecutorError::IncompatibleVersion`] if `id` is one.\n",
+            "pub fn find(id: u32) -> Result<u32, ExecutorError> {\n",
+            "    if id == 0 {\n",
+            "        return Err(errors::not_found(id));\n",
+            "    }\n",
+            "    if id == 1 {\n",
+            "        return Err(ExecutorError::incompatible_version(id, 2));\n",
+            "    }\n",
+            "    let v = lookup(id).ok_or_else(|| errors::missing(id))?;\n",
+            "    Ok(v)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:1: `find` returns the error that `errors::not_found` builds, but its bullet \
+                 has no `returned from` clause; write \"* [`ExecutorError`] returned from \
+                 [`errors::not_found`] if ...\"",
+                "10:1: `find` returns the error that `ExecutorError::incompatible_version` \
+                 builds, but its bullet has no `returned from` clause; write \"* \
+                 [`ExecutorError`] returned from [`ExecutorError::incompatible_version`] if ...\"",
+                "18:24: `find` returns the error that `errors::missing` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`<type>`] returned from \
+                 [`errors::missing`] if ...\", with the type that `errors::missing` returns in \
+                 place of `<type>`",
+            ]
+        );
+    }
+
+    #[test]
+    fn one_old_head_documents_one_builder_and_the_next_one_is_missing() {
+        let source_text = concat!(
+            "/// Finds a job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Status`] if the job is missing or the store is closed.\n",
+            "pub fn find(job: Option<u64>, is_closed: bool) -> Result<u64, Status> {\n",
+            "    if is_closed {\n",
+            "        return Err(Status::internal(\"closed\"));\n",
+            "    }\n",
+            "    job.ok_or_else(|| Status::not_found(\"job\"))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `find` returns the error that `Status::internal` builds, but its bullet has \
+                 no `returned from` clause; write \"* [`Status`] returned from \
+                 [`Status::internal`] if ...\"",
+                "12:9: `find` returns the error that `Status::not_found` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`Status`] returned from \
+                 [`Status::not_found`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn same_file_builders_let_closures_and_methods_keep_their_heads() {
+        let source_text = concat!(
+            "pub struct ExecutorError(u32);\n",
+            "\n",
+            "impl ExecutorError {\n",
+            "    fn incompatible_version(found: u32) -> Self {\n",
+            "        Self(found)\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "/// Loads a library.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`ExecutorError`] if the version is incompatible.\n",
+            "pub fn load(version: u32) -> Result<u32, ExecutorError> {\n",
+            "    if version != 1 {\n",
+            "        return Err(ExecutorError::incompatible_version(version));\n",
+            "    }\n",
+            "    Ok(version)\n",
+            "}\n",
+            "\n",
+            "/// Sends a message.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Transport`] if the channel is closed.\n",
+            "/// * [`Error::Missing`] if `id` is zero.\n",
+            "/// * [`Error::Corrupt`] if `id` is one.\n",
+            "pub fn send(id: u32, reader: &Reader, not_found: impl Fn() -> Error) -> Result<u32, \
+             Error> {\n",
+            "    let not_found = || Error::Missing;\n",
+            "    if reader.is_closed() {\n",
+            "        return Err(transport_error(\"closed\"));\n",
+            "    }\n",
+            "    if id == 0 {\n",
+            "        return Err(not_found());\n",
+            "    }\n",
+            "    if id == 1 {\n",
+            "        return Err(reader.corrupt(id));\n",
+            "    }\n",
+            "    Ok(id)\n",
+            "}\n",
+            "\n",
+            "fn transport_error(message: &str) -> Error {\n",
+            "    Error::Transport(message.to_owned())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builders_passed_to_ok_or_else_by_name_or_reference_are_attributed() {
+        let source_text = concat!(
+            "pub enum Error { NotFound }\n",
+            "\n",
+            "/// Picks three values.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] returned from `not_found` if the first or the second value is \
+             missing.\n",
+            "/// * [`Error`] returned from [`errors::missing`] if the third value is missing.\n",
+            "pub fn pick(\n",
+            "    values: &[Option<u32>; 3],\n",
+            "    not_found: impl Fn() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let first = values[0].ok_or_else(&not_found)?;\n",
+            "    let second = values[1].ok_or_else(|| not_found())?;\n",
+            "    let third = values[2].ok_or_else(errors::missing)?;\n",
+            "    Ok(first + second + third)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builders_passed_to_ok_or_else_without_a_bullet_are_missing() {
+        let source_text = concat!(
+            "/// Reads a value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * `read`'s errors.\n",
+            "pub fn read_value(\n",
+            "    read: impl FnOnce() -> Result<Option<u32>, Error>,\n",
+            "    not_found: impl FnOnce() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let v = read()?.ok_or_else(not_found)?;\n",
+            "    lookup(v).ok_or_else(errors::too_large)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:21: `read_value` returns the error that `not_found` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`Error`] returned from `not_found` if \
+                 ...\"",
+                "13:15: `read_value` returns the error that `errors::too_large` builds, but \
+                 `Returned directly` has no bullet for it; add \"* [`Error`] returned from \
+                 [`errors::too_large`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn err_arms_and_let_bound_builders_are_returned_from_their_builder() {
+        let source_text = concat!(
+            "/// Reads a value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] returned from `not_found` if the lookup failed.\n",
+            "/// * [`Error`] returned from [`errors::too_large`] if the value is too large.\n",
+            "pub fn read_value(\n",
+            "    found: Result<u32, Other>,\n",
+            "    not_found: impl Fn() -> Error,\n",
+            ") -> Result<u32, Error> {\n",
+            "    let error = errors::too_large(9);\n",
+            "    match found {\n",
+            "        Ok(v) if v > 9 => Err(error),\n",
+            "        Ok(v) => Ok(v),\n",
+            "        Err(_) => Err(not_found()),\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builder_bullets_under_forwarded_from_calls_are_misplaced() {
+        let source_text = concat!(
+            "/// Loads a value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Empty`] if returned from the cache without a value.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Status`].\n",
+            "/// * [`Error`] returned from `not_found` if the value is missing.\n",
+            "pub fn load_value(id: u32, not_found: impl Fn() -> Error) -> Result<u32, Error> {\n",
+            "    if id == 0 {\n",
+            "        return Err(Error::Empty);\n",
+            "    }\n",
+            "    if id == 1 {\n",
+            "        return Err(not_found());\n",
+            "    }\n",
+            "    load().map_err(|e| Status::internal(e.to_string()))?;\n",
+            "    Ok(id)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:1: [`Error`] returned from `not_found` documents an error rather than a \
+                 forwarded call; move it to `Returned directly`",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_fns_in_a_code_span_are_told_to_link_it() {
+        let source_text = concat!(
+            "/// Checks a size.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] returned from `too_large` if the size is over the limit.\n",
+            "pub fn check(size: u32) -> Result<u32, Error> {\n",
+            "    if size > 9 {\n",
+            "        return Err(too_large(size));\n",
+            "    }\n",
+            "    Ok(size)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: a code span names a parameter, but `check` has no parameter `too_large`; \
+                 link the function, as \"* [`Error`] returned from [`too_large`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_bullets_of_a_parameter_that_builds_no_returned_error_are_stale() {
+        let source_text = concat!(
+            "pub enum Error { Closed }\n",
+            "\n",
+            "/// Takes a connection.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Closed`] if the pool is closed.\n",
+            "/// * [`Error`] returned from `on_missing` if the pool is empty.\n",
+            "pub fn take(is_closed: bool, on_missing: impl Fn() -> Error) -> Result<(), Error> {\n",
+            "    if is_closed {\n",
+            "        return Err(Error::Closed);\n",
+            "    }\n",
+            "    drop(on_missing);\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:1: \"[`Error`] returned from `on_missing`\" names `on_missing` as the builder \
+                 of an error, but `take` returns no error that `on_missing` builds; remove the \
+                 bullet, or, for a fn of this file or a `let` closure, name the variant it builds",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_bullets_of_a_same_file_helper_are_stale_and_its_variant_is_missing() {
+        let source_text = concat!(
+            "pub enum Error {\n",
+            "    Transport(String),\n",
+            "}\n",
+            "\n",
+            "/// Sends a frame.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error`] returned from [`transport_error`] if the channel is closed.\n",
+            "pub fn send(is_closed: bool) -> Result<(), Error> {\n",
+            "    if is_closed {\n",
+            "        return Err(transport_error(\"closed\"));\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+            "\n",
+            "fn transport_error(message: &str) -> Error {\n",
+            "    Error::Transport(message.to_owned())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:1: \"[`Error`] returned from [`transport_error`]\" names `transport_error` as \
+                 the builder of an error, but `send` returns no error that `transport_error` \
+                 builds; remove the bullet, or, for a fn of this file or a `let` closure, name \
+                 the variant it builds",
+                "14:16: `send` returns [`Error::Transport`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Error::Transport`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builders_of_another_type_in_a_fn_with_an_alias_result_are_suggested_with_their_type() {
+        let source_text = concat!(
+            "/// Reads a size.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn read_size(path: &Path) -> io::Result<u64> {\n",
+            "    let size = load(path)?;\n",
+            "    if size == 0 {\n",
+            "        return Err(io::Error::other(\"empty\"));\n",
+            "    }\n",
+            "    Ok(size)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:16: `read_size` returns the error that `io::Error::other` builds, but \
+                 `Returned directly` has no bullet for it; add \"* [`io::Error`] returned from \
+                 [`io::Error::other`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_bullets_and_anyhow_heads_document_their_own_errors_in_anyhow_fns() {
+        const ANYHOW_HEAD: &str = "/// * [`anyhow::Error`] if `id` is one.\n";
+        const BUILDER: &str =
+            "/// * [`anyhow::Error`] returned from `not_found` if `id` is zero.\n";
+        let source_text = |bullets: &str| {
+            format!(
+                "/// Checks a value.\n///\n/// # Errors\n///\n/// ## Returned \
+                 directly\n///\n{bullets}pub fn check(id: u32, not_found: impl Fn() -> \
+                 anyhow::Error) -> anyhow::Result<u32> {{\n    if id == 0 {{\n        return \
+                 Err(not_found());\n    }}\n    anyhow::ensure!(id != 1, \"one\");\n    \
+                 Ok(id)\n}}\n"
+            )
+        };
+        assert_eq!(
+            checked(&source_text(&format!("{ANYHOW_HEAD}{BUILDER}"))),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text(BUILDER)),
+            [
+                "12:5: `check` returns [`anyhow::Error`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`anyhow::Error`] if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(ANYHOW_HEAD)),
+            [
+                "10:16: `check` returns the error that `not_found` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`anyhow::Error`] returned from \
+                 `not_found` if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(&format!(
+                "{ANYHOW_HEAD}/// * [`anyhow::Error`] returned from `not_found`, as [`Error`], if \
+                 `id` is zero.\n"
+            ))),
+            [
+                "8:1: `check` is an `anyhow` fn, whose bullets take no `as` clause, but \
+                 \"[`anyhow::Error`] returned from `not_found`, as [`Error`]\" has one; write \"* \
+                 [`anyhow::Error`] returned from `not_found` if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn builders_called_only_in_a_spawned_task_need_no_bullet_and_keep_theirs() {
+        let source_text = |bullets: &str| {
+            format!(
+                "/// Starts a watcher.\n///\n/// # Errors\n///\n/// ## Returned directly\n///\n/// \
+                 * [`Error::Closed`] if the pool is closed.\n{bullets}pub fn watch(is_closed: \
+                 bool, on_missing: impl Fn() -> Error + Send + 'static) -> Result<(), Error> \
+                 {{\n    if \
+                 is_closed {{\n        return Err(Error::Closed);\n    }}\n    \
+                 tokio::spawn(async move {{\n        if poll().is_none() {{\n            return \
+                 Err(on_missing());\n        }}\n        Ok(())\n    }});\n    Ok(())\n}}\n"
+            )
+        };
+        assert_eq!(checked(&source_text("")), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text(
+                "/// * [`Error`] returned from `on_missing` if the watcher finds no job.\n"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text(
+                "/// * [`Error`] returned from `on_closed` if the watcher finds no job.\n"
+            )),
+            [
+                "8:1: \"[`Error`] returned from `on_closed`\" names `on_closed` as the builder of \
+                 an error, but `watch` returns no error that `on_closed` builds; remove the \
+                 bullet, or, for a fn of this file or a `let` closure, name the variant it builds"
+            ]
+        );
+    }
+
+    #[test]
+    fn one_builder_bullet_documents_every_site_and_each_type_takes_its_own() {
+        const UNCHANGED: &str = "[`Inner`] returned from `not_found` if a value is missing.";
+        const CONVERTED: &str =
+            "[`Inner`] returned from `not_found`, as [`Error`], if the values are equal.";
+        let source_text = |bullets: &[&str]| {
+            format!(
+                "/// Finds.\n///\n{}pub fn find(x: Option<u8>, y: Option<u8>, not_found: impl \
+                 Fn() -> Inner) -> Result<u8, Error> {{\n    let a = \
+                 x.ok_or_else(&not_found)?;\n    let b = y.ok_or_else(|| not_found())?;\n    if a \
+                 == b {{\n        return Err(not_found().into());\n    }}\n    Ok(a)\n}}\n",
+                errors_doc("", bullets, &[])
+            )
+        };
+        assert_eq!(
+            checked(&source_text(&[UNCHANGED, CONVERTED])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text(&[CONVERTED, UNCHANGED])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text(&[UNCHANGED])),
+            [
+                "12:16: `find` returns the error that `not_found` builds, converted into \
+                 [`Error`], but `Returned directly` has no bullet for it; add \"* [`Inner`] \
+                 returned from `not_found`, as [`Error`], if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(&[
+                UNCHANGED,
+                "[`Inner`] returned from `not_found`, as [`Other`], if the values are equal."
+            ])),
+            [
+                "8:1: `find` returns the error that `not_found` builds, converted into [`Error`], \
+                 but its bullet says \", as [`Other`]\"; write \"* [`Inner`] returned from \
+                 `not_found`, as [`Error`], if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(&[
+                "[`Inner`], as [`Error`], if the values are equal.",
+                "[`Inner`] if a value is missing.",
+            ])),
+            [
+                "7:1: `find` returns the error that `not_found` builds, but its bullet has no \
+                 `returned from` clause; write \"* [`Inner`] returned from `not_found` if ...\"",
+                "8:1: `find` returns the error that `not_found` builds, converted into [`Error`], \
+                 but its bullet has no `returned from` clause; write \"* [`Inner`] returned from \
+                 `not_found`, as [`Error`], if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_bullets_and_plain_heads_document_only_their_own_kind() {
+        let source_text = |bullets: &[&str]| {
+            format!(
+                "/// Sends.\n///\n{}pub fn send(id: u8, not_found: impl Fn() -> Error) -> \
+                 Result<u8, Error> {{\n    if id == 0 {{\n        return Err(Error::Closed);\n    \
+                 }}\n    if id == 1 {{\n        return Err(not_found());\n    }}\n    Ok(id)\n}}\n",
+                errors_doc("", bullets, &[])
+            )
+        };
+        assert_eq!(
+            checked(&source_text(&[
+                "[`Error::Closed`] if `id` is zero.",
+                "[`Error`] returned from `not_found` if `id` is one."
+            ])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&source_text(&["[`Error::Closed`] if `id` is zero or one."])),
+            [
+                "13:16: `send` returns the error that `not_found` builds, but `Returned directly` \
+                 has no bullet for it; add \"* [`Error`] returned from `not_found` if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(&[
+                "[`Error::Closed`] returned from `not_found` if `id` is zero or one."
+            ])),
+            [
+                "10:16: `send` returns [`Error::Closed`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Error::Closed`] if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn heads_paired_with_a_call_are_no_old_builder_bullets() {
+        let mapped = format!(
+            "/// Sends.\n///\n{}pub fn send(id: u8, not_found: impl Fn() -> Error) -> Result<u8, \
+             Error> {{\n    if id == 0 {{\n        return Err(not_found());\n    }}\n    \
+             run().map_err(Error::Run)?;\n    Ok(id)\n}}\n",
+            errors_doc(
+                "",
+                &["[`Error::Run`] if `run` fails."],
+                &["[`run`]'s errors, as [`Error::Run`]."]
+            )
+        );
+        assert_eq!(
+            checked(&mapped),
+            [
+                "7:1: [`Error::Run`] is what `send` maps `run`'s errors into, which \"* [`run`]'s \
+                 errors, as [`Error::Run`].\" documents under `Forwarded from calls`; remove the \
+                 bullet",
+                "14:16: `send` returns the error that `not_found` builds, but `Returned directly` \
+                 has no bullet for it; add \"* [`Error`] returned from `not_found` if ...\"",
+            ]
+        );
+        let callee_head = format!(
+            "/// Sends.\n///\n{}pub fn send(id: u8) -> Result<u8, Error> {{\n    if id == 0 \
+             {{\n        Err(errors::closed())?;\n    }}\n    run()?;\n    Ok(id)\n}}\n",
+            errors_doc("", &["[`run`] if `run` fails."], &["[`run`]'s errors."])
+        );
+        assert_eq!(
+            checked(&callee_head),
+            [
+                "7:1: [`run`] names a function rather than an error, and `Forwarded from calls` \
+                 documents the errors that `send` forwards from it; remove the bullet",
+                "14:9: `send` returns the error that `errors::closed` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`<type>`] returned from \
+                 [`errors::closed`] if ...\", with the type that `errors::closed` returns in \
+                 place of `<type>`",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_links_are_matched_through_the_files_imports_like_calls() {
+        let source_text = |bullet: &str| {
+            format!(
+                "use crate::errors;\n\n/// Finds.\n///\n/// # Errors\n///\n/// ## Returned \
+                 directly\n///\n/// * {bullet}\npub fn find(id: u8) -> Result<u8, Error> {{\n    \
+                 if id == 0 {{\n        return Err(errors::not_found(id));\n    }}\n    \
+                 Ok(id)\n}}\n"
+            )
+        };
+        for bullet in [
+            "[`Error`] returned from [`errors::not_found`] if `id` is zero.",
+            "[`Error`] returned from [`crate::errors::not_found`] if `id` is zero.",
+        ] {
+            assert_eq!(
+                checked(&source_text(bullet)),
+                Vec::<String>::new(),
+                "{bullet}"
+            );
+        }
+        for written in ["other::not_found", "not_found"] {
+            assert_eq!(
+                checked(&source_text(&format!(
+                    "[`Error`] returned from [`{written}`] if `id` is zero."
+                ))),
+                [format!(
+                    "9:1: `find` returns the error that `errors::not_found` builds, but its \
+                     bullet says \"returned from [`{written}`]\"; write \"* [`Error`] returned \
+                     from [`errors::not_found`] if ...\""
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn builder_bullets_take_no_other_builder_than_the_one_they_name() {
+        let watch = "/// Starts a watcher.\n///\n/// # Errors\n///\n/// ## Returned \
+                     directly\n///\n/// * [`Error`] returned from `on_missing` if the watcher \
+                     finds no job.\npub fn watch(is_closed: bool, not_found: impl Fn() -> Error, \
+                     on_missing: impl Fn() -> Error + Send + 'static) -> Result<(), Error> {\n    \
+                     if is_closed {\n        return Err(not_found());\n    }\n    \
+                     tokio::spawn(async move {\n        if poll().is_none() {\n            return \
+                     Err(on_missing());\n        }\n        Ok(())\n    });\n    Ok(())\n}\n";
+        assert_eq!(
+            checked(watch),
+            [
+                "10:16: `watch` returns the error that `not_found` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`Error`] returned from `not_found` if \
+                 ...\""
+            ]
+        );
+        let linked_parameter = "/// Waits.\n///\n/// # Errors\n///\n/// ## Returned \
+                                directly\n///\n/// * [`Error`] returned from [`not_found`] if the \
+                                job doesn't exist.\npub fn wait(job: Option<u32>, not_found: impl \
+                                FnOnce() -> Error) -> Result<u32, Error> {\n    \
+                                job.ok_or_else(not_found)\n}\n";
+        assert_eq!(
+            checked(linked_parameter),
+            [
+                "7:1: `wait` returns the error that `not_found` builds, but its bullet says \
+                 \"returned from [`not_found`]\"; write \"* [`Error`] returned from `not_found` \
+                 if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_malformed_old_head_documents_one_builder() {
+        let source_text = concat!(
+            "/// Finds a job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Status`], as [..], if the job is missing or the store is closed.\n",
+            "pub fn find(job: Option<u64>, is_closed: bool) -> Result<u64, Status> {\n",
+            "    if is_closed {\n",
+            "        return Err(Status::internal(\"closed\"));\n",
+            "    }\n",
+            "    job.ok_or_else(|| Status::not_found(\"job\"))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: name each `as` target with an intra-doc link, such as \", as \
+                 [`Error::Sql`]\"",
+                "12:9: `find` returns the error that `Status::not_found` builds, but `Returned \
+                 directly` has no bullet for it; add \"* [`Status`] returned from \
+                 [`Status::not_found`] if ...\"",
             ]
         );
     }

@@ -2367,3 +2367,107 @@ fn issue_examples_of_a_closures_return_and_an_anyhow_head_beside_a_context() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout_lines(&output), Vec::<String>::new());
 }
+
+#[test]
+fn issue_examples_of_builders_whose_body_errors_doc_cant_read() {
+    let directory = test_directory("issue_examples_of_builders_whose_body_errors_doc_cant_read");
+    let wait = |bullet: &str| {
+        format!(
+            "/// Waits.\n///\n/// # Errors\n///\n/// ## Returned directly\n///\n/// * \
+             {bullet}\n///\n/// ## Forwarded from calls\n///\n/// * `read`'s errors.\npub fn \
+             wait2(\n    read: impl FnOnce() -> Result<Option<u32>, Error>,\n    not_found: impl \
+             FnOnce() -> Error,\n) -> Result<u32, Error> {{\n    let Some(v) = read()? else \
+             {{\n        return Err(not_found());\n    }};\n    Ok(v)\n}}\n"
+        )
+    };
+    let load = |bullet: &str| {
+        format!(
+            "use crate::errors;\n\n/// Loads a library.\n///\n/// # Errors\n///\n/// ## Returned \
+             directly\n///\n/// * {bullet}\npub fn load(version: u32) -> Result<u32, \
+             ExecutorError> {{\n    if version != 1 {{\n        return \
+             Err(ExecutorError::incompatible_version(version, 1));\n    }}\n    Ok(version)\n}}\n"
+        )
+    };
+    let pick = |bullet: &str, allow: &str| {
+        format!(
+            "/// Picks a value.\n///\n/// # Errors\n///\n/// ## Returned directly\n///\n/// * \
+             [`Error::Empty`] if `values` is empty.{bullet}\npub fn pick(values: &[u32], \
+             not_found: impl Fn() -> Error) -> Result<u32, Error> {{\n    if values.is_empty() \
+             {{\n        return Err(Error::Empty);\n    }}\n    let first = \
+             values.first().copied().ok_or_else(&not_found)?;{allow}\n    Ok(first)\n}}\n"
+        )
+    };
+    write_file(
+        &directory,
+        "wait.rs",
+        &wait("[`Other::Mongo`] if the job doesn't exist."),
+    );
+    write_file(
+        &directory,
+        "load.rs",
+        &load("[`ExecutorError::IncompatibleVersion`] if `version` isn't 1."),
+    );
+    write_file(
+        &directory,
+        "pick.rs",
+        &pick(
+            "",
+            " // yscope-linter: allow(errors-doc-opaque): `not_found` builds an `Error`",
+        ),
+    );
+    let args = [
+        "--rule",
+        "errors-doc",
+        "--rule",
+        "errors-doc-opaque",
+        "wait.rs",
+        "load.rs",
+        "pick.rs",
+    ];
+    let output = run(&directory, &args, "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "load.rs:9:1: DOC002 errors-doc: `load` returns the error that \
+             `ExecutorError::incompatible_version` builds, but its bullet has no `returned from` \
+             clause; write \"* [`ExecutorError`] returned from \
+             [`ExecutorError::incompatible_version`] if ...\"",
+            "pick.rs:12:41: DOC002 errors-doc: `pick` returns the error that `not_found` builds, \
+             but `Returned directly` has no bullet for it; add \"* [`Error`] returned from \
+             `not_found` if ...\"",
+            "pick.rs:12:66: LNT003 unused-suppression: this suppression of errors-doc-opaque \
+             covers no finding on line 12; remove it",
+            "wait.rs:7:1: DOC002 errors-doc: [`Other::Mongo`] is documented under `Returned \
+             directly`, but `wait2` never returns it directly; remove the bullet, or document the \
+             call that returns it under `Forwarded from calls`",
+            "wait.rs:17:16: DOC002 errors-doc: `wait2` returns the error that `not_found` builds, \
+             but `Returned directly` has no bullet for it; add \"* [`Error`] returned from \
+             `not_found` if ...\"",
+        ]
+    );
+    write_file(
+        &directory,
+        "wait.rs",
+        &wait("[`Error`] returned from `not_found` if the job doesn't exist."),
+    );
+    write_file(
+        &directory,
+        "load.rs",
+        &load(
+            "[`ExecutorError`] returned from [`ExecutorError::incompatible_version`] if \
+             `version`\n///   isn't 1.",
+        ),
+    );
+    write_file(
+        &directory,
+        "pick.rs",
+        &pick(
+            "\n/// * [`Error`] returned from `not_found` if `values` has no first value.",
+            "",
+        ),
+    );
+    let output = run(&directory, &args, "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+}

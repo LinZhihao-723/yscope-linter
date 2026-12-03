@@ -213,21 +213,34 @@ pub fn plain_error_type(sig: &syn::Signature) -> Option<&syn::TypePath> {
 /// The return type of `sig` if it is a type path without a qualified self type that names no type
 /// parameter of the fn, or [`None`] otherwise.
 pub fn return_type_path(sig: &syn::Signature) -> Option<&syn::TypePath> {
-    let syn::ReturnType::Type(_, return_type) = &sig.output else {
-        return None;
-    };
-    let syn::Type::Path(type_path) = peel_type_parens(return_type) else {
-        return None;
-    };
     let type_params: Vec<String> = sig
         .generics
         .type_params()
         .map(|type_param| type_param.ident.to_string())
         .collect();
+    output_type_path(&sig.output, |name| {
+        type_params.iter().any(|param| param == name)
+    })
+}
+
+/// # Returns
+///
+/// The type of `output` if it is a type path without a qualified self type that names no type
+/// parameter, as `is_type_param` decides by name, or [`None`] otherwise.
+pub fn output_type_path(
+    output: &syn::ReturnType,
+    is_type_param: impl Fn(&str) -> bool,
+) -> Option<&syn::TypePath> {
+    let syn::ReturnType::Type(_, return_type) = output else {
+        return None;
+    };
+    let syn::Type::Path(type_path) = peel_type_parens(return_type) else {
+        return None;
+    };
     let names_type_param = type_path.to_token_stream().into_iter().any(|token_tree| {
         matches!(
             &token_tree,
-            proc_macro2::TokenTree::Ident(ident) if type_params.contains(&ident.to_string())
+            proc_macro2::TokenTree::Ident(ident) if is_type_param(&ident.to_string())
         )
     });
     (type_path.qself.is_none() && !names_type_param).then_some(type_path)

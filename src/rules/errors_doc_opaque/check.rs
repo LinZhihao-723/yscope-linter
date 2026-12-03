@@ -1060,6 +1060,29 @@ mod tests {
     }
 
     #[test]
+    fn builders_whose_body_errors_doc_cant_read_passed_by_name_are_no_sites() {
+        let source_text = |allow: &str| {
+            format!(
+                "/// Picks.\n///\n/// # Errors\n///\n/// ## Returned directly\n///\n/// * \
+                 [`Error`] returned from `not_found` if a value is missing.\n/// * [`Error`] \
+                 returned from [`errors::missing`] if the third value is missing.\nfn \
+                 subject(values: &[Option<u8>; 3], not_found: impl Fn() -> Error) -> Result<u8, \
+                 Error> {{\n    let first = values[0].ok_or_else(&not_found)?;{allow}\n    let \
+                 second = values[1].ok_or_else(not_found)?;\n    let third = \
+                 values[2].ok_or_else(errors::missing)?;\n    Ok(first + second + third)\n}}\n"
+            )
+        };
+        assert_eq!(finished(&source_text("")), Vec::<String>::new());
+        assert_eq!(
+            finished(&source_text(&format!(" {ALLOW}"))),
+            [
+                "10:52: LNT003 this suppression of errors-doc-opaque covers no finding on line \
+                 10; remove it"
+            ]
+        );
+    }
+
+    #[test]
     fn every_section_shape_without_forwarded_from_values_needs_it() {
         for (doc, advice) in [
             (
