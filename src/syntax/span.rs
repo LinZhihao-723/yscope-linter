@@ -18,6 +18,17 @@ pub fn start_position(span: Span) -> Position {
 
 /// # Returns
 ///
+/// The 1-based position just past the last character of `span`.
+pub fn end_position(span: Span) -> Position {
+    let end = span.end();
+    Position {
+        line: end.line.max(1),
+        column: end.column + 1,
+    }
+}
+
+/// # Returns
+///
 /// The 1-based line of the last character of `span`.
 pub fn end_line(span: Span) -> usize {
     span.end().line.max(1)

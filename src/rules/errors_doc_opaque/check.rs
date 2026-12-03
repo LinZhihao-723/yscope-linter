@@ -539,6 +539,59 @@ mod tests {
     }
 
     #[test]
+    fn sites_in_unwrapped_closures_and_traced_tasks_are_at_the_fn_depth() {
+        for (body, column) in [
+            ("    retry(|| { store.pending?; todo!() })\n", 29),
+            (
+                "    tokio::spawn(async move { store.pending?; Ok(()) }).await??;\n    todo!()\n",
+                44,
+            ),
+        ] {
+            assert_eq!(
+                checked(&subject(&[], body)),
+                [format!(
+                    "6:{column}: `store.pending?` forwards the field `store.pending`, which \
+                     `errors-doc` can't attribute; confirm that `# Errors` documents its errors \
+                     with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its \
+                     statement, or name its source, such as with `.map_err(..)`"
+                )],
+                "`{body}`"
+            );
+        }
+        let body =
+            format!("    retry(|| {{\n        store.pending?; {ALLOW}\n        Ok(())\n    }})\n");
+        assert_eq!(
+            finished(&values_subject(false, &body)),
+            [format!(
+                "3:1: {}",
+                missing_message(
+                    "1 confirmed opaque site",
+                    "line 11",
+                    "add it as the last subsection"
+                )
+            )]
+        );
+        assert_eq!(finished(&values_subject(true, &body)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sites_of_closures_passed_to_handled_calls_stay_nested() {
+        let findings = checked(&subject(
+            &[],
+            "    let r = retry(|| { store.pending?; Ok(()) });\n    r.ok();\n    todo!()\n",
+        ));
+        assert_eq!(
+            findings,
+            [
+                "6:37: `store.pending?` forwards the field `store.pending`, in a closure, which \
+                 `errors-doc` can't attribute; confirm that its errors are documented where they \
+                 go with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, \
+                 or name its source, such as with `.map_err(..)`"
+            ]
+        );
+    }
+
+    #[test]
     fn sites_in_unparsable_generator_bodies_are_nested() {
         let body = concat!(
             "    let input = store.open()?;\n",
