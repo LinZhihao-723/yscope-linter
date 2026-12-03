@@ -38,6 +38,21 @@ pub fn collect(syntax_tree: &syn::File) -> Vec<ItemLines> {
     item_collector.item_lines
 }
 
+/// Collects the headers of every fn of `syntax_tree`, including nested fns and the fns of impls and
+/// traits. A header runs from the fn's first attribute or doc line through the line where the fn
+/// itself starts, as [`ItemLines::header`] does.
+///
+/// # Returns
+///
+/// The headers, in source order.
+pub fn fn_headers(syntax_tree: &syn::File) -> Vec<LineSpan> {
+    let mut fn_header_collector = FnHeaderCollector {
+        fn_headers: Vec::new(),
+    };
+    fn_header_collector.visit_file(syntax_tree);
+    fn_header_collector.fn_headers
+}
+
 /// Finds the lines of one item or statement, such as a `syn::Item`, a `syn::ImplItemFn`, a
 /// `syn::TraitItemFn` or a `syn::Stmt`.
 ///
@@ -114,6 +129,37 @@ impl<'ast> Visit<'ast> for ItemCollector {
             self.add(trait_item.to_token_stream());
         }
         syn::visit::visit_trait_item(self, trait_item);
+    }
+}
+
+/// The `syn` visitor that collects the headers of fns.
+struct FnHeaderCollector {
+    fn_headers: Vec<LineSpan>,
+}
+
+impl FnHeaderCollector {
+    /// Records the header of the fn printed as `tokens`.
+    fn add(&mut self, tokens: TokenStream) {
+        if let Some(item_lines) = lines_of(tokens) {
+            self.fn_headers.push(item_lines.header);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for FnHeaderCollector {
+    fn visit_item_fn(&mut self, item_fn: &'ast syn::ItemFn) {
+        self.add(item_fn.to_token_stream());
+        syn::visit::visit_item_fn(self, item_fn);
+    }
+
+    fn visit_impl_item_fn(&mut self, impl_item_fn: &'ast syn::ImplItemFn) {
+        self.add(impl_item_fn.to_token_stream());
+        syn::visit::visit_impl_item_fn(self, impl_item_fn);
+    }
+
+    fn visit_trait_item_fn(&mut self, trait_item_fn: &'ast syn::TraitItemFn) {
+        self.add(trait_item_fn.to_token_stream());
+        syn::visit::visit_trait_item_fn(self, trait_item_fn);
     }
 }
 

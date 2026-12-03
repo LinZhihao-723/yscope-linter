@@ -11,6 +11,10 @@ use std::path::PathBuf;
 
 use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
+use syn::visit::Visit;
+
+use crate::syntax::item_lines;
+use crate::syntax::item_lines::ItemLines;
 
 /// Decides, with caching across a run, whether a file is an out-of-line test module.
 #[derive(Debug, Default)]
@@ -76,6 +80,21 @@ pub fn is_test_attribute(attr: &syn::Attribute) -> bool {
 /// with an attribute that [`is_test_attribute`] accepts.
 pub fn is_test_item(attrs: &[syn::Attribute], is_fn: bool) -> bool {
     has_cfg_test(attrs) || (is_fn && attrs.iter().any(is_test_attribute))
+}
+
+/// Collects the lines of the test items of `syntax_tree`, as [`is_test_item`] decides: the modules,
+/// impls, traits and fns with `#[cfg(test)]`, and the fns with a test attribute, including the fns
+/// of impls and traits. The items inside a test item aren't collected on their own.
+///
+/// # Returns
+///
+/// The lines of the test items, in source order.
+pub fn test_item_lines(syntax_tree: &syn::File) -> Vec<ItemLines> {
+    let mut test_item_collector = TestItemCollector {
+        item_lines: Vec::new(),
+    };
+    test_item_collector.visit_file(syntax_tree);
+    test_item_collector.item_lines
 }
 
 /// The files that a [`TestModuleCache`] has looked at.
@@ -215,6 +234,69 @@ impl DeclaringFile {
 struct DeclaringCandidates {
     paths: Vec<PathBuf>,
     module_name: String,
+}
+
+/// The `syn` visitor that collects the lines of test items, as [`test_item_lines`] describes.
+struct TestItemCollector {
+    item_lines: Vec<ItemLines>,
+}
+
+impl TestItemCollector {
+    /// Records the lines of `item` if `attrs` make it a test item, as [`is_test_item`] decides.
+    ///
+    /// # Returns
+    ///
+    /// Whether the item is a test item.
+    fn add_if_test_item(
+        &mut self,
+        attrs: &[syn::Attribute],
+        is_fn: bool,
+        item: &impl quote::ToTokens,
+    ) -> bool {
+        if !is_test_item(attrs, is_fn) {
+            return false;
+        }
+        self.item_lines.extend(item_lines::of(item));
+        true
+    }
+}
+
+impl<'ast> Visit<'ast> for TestItemCollector {
+    fn visit_item_fn(&mut self, item_fn: &'ast syn::ItemFn) {
+        if !self.add_if_test_item(&item_fn.attrs, true, item_fn) {
+            syn::visit::visit_item_fn(self, item_fn);
+        }
+    }
+
+    fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
+        if !self.add_if_test_item(&item_mod.attrs, false, item_mod) {
+            syn::visit::visit_item_mod(self, item_mod);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item_impl: &'ast syn::ItemImpl) {
+        if !self.add_if_test_item(&item_impl.attrs, false, item_impl) {
+            syn::visit::visit_item_impl(self, item_impl);
+        }
+    }
+
+    fn visit_item_trait(&mut self, item_trait: &'ast syn::ItemTrait) {
+        if !self.add_if_test_item(&item_trait.attrs, false, item_trait) {
+            syn::visit::visit_item_trait(self, item_trait);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, impl_item_fn: &'ast syn::ImplItemFn) {
+        if !self.add_if_test_item(&impl_item_fn.attrs, true, impl_item_fn) {
+            syn::visit::visit_impl_item_fn(self, impl_item_fn);
+        }
+    }
+
+    fn visit_trait_item_fn(&mut self, trait_item_fn: &'ast syn::TraitItemFn) {
+        if !self.add_if_test_item(&trait_item_fn.attrs, true, trait_item_fn) {
+            syn::visit::visit_trait_item_fn(self, trait_item_fn);
+        }
+    }
 }
 
 /// # Returns

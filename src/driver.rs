@@ -120,6 +120,7 @@ pub fn check(file_groups: Vec<FileGroup>) -> Result<Report, Error> {
 /// The enabled rules of a run, with the state they keep across files.
 struct FileChecker {
     rule_set: RuleSet,
+    test_skipping_rules: RuleSet,
     rules: Vec<Rule>,
     width: Width,
 
@@ -142,6 +143,7 @@ impl FileChecker {
                 .map(|rule_id| Rule::new(rule_id, &check_config))
                 .collect(),
             rule_set: check_config.rule_set,
+            test_skipping_rules: check_config.test_skipping_rules,
             width: check_config.width,
             test_module_cache: TestModuleCache::default(),
         }
@@ -174,7 +176,8 @@ impl FileChecker {
             .iter_mut()
             .flat_map(|rule| rule.check(&context))
             .collect();
-        let mut diagnostics = context.finish(rule_diagnostics, &self.rule_set);
+        let mut diagnostics =
+            context.finish(rule_diagnostics, &self.rule_set, &self.test_skipping_rules);
         if let LineFilter::Ranges(line_ranges) = line_filter {
             diagnostics.retain(|diagnostic| line_ranges.intersects(diagnostic.anchor()));
         }
@@ -239,7 +242,8 @@ mod tests {
             "    /// Returns an error if:\n",
             "    ///\n",
             "    /// * Forwards [`load`]'s return values on failure.\n",
-            "    fn checks() -> Result<(), E> {\n",
+            "    fn checks(value: Result<(), E>) -> Result<(), E> {\n",
+            "        value?;\n",
             "        Ok(())\n",
             "    }\n",
             "    /// A wrapper.\n",
@@ -269,6 +273,7 @@ mod tests {
         let all_diagnostics = diagnostics(&[]);
         let syntax_tree_rules = [
             RuleId::ErrorsDoc,
+            RuleId::ErrorsDocOpaque,
             RuleId::SymbolOrder,
             RuleId::TraitParamsDoc,
             RuleId::TupleReturnsDoc,
@@ -293,6 +298,40 @@ mod tests {
             );
         }
         assert_eq!(diagnostics(&syntax_tree_rules), []);
+    }
+
+    #[test]
+    fn statement_rule_rejections_are_reported_only_when_the_rule_runs() {
+        let source_text = "fn f() {\n    // yscope-linter: allow(DOC): reason\n    g();\n}\n";
+        let rendered_with = |rule_ids: &[RuleId]| {
+            rendered(file_checker(rule_ids.iter().copied().collect()).check(
+                Path::new("a.rs"),
+                source_text,
+                &LineFilter::All,
+            ))
+        };
+        assert_eq!(
+            rendered_with(&[RuleId::ErrorsDocOpaque]),
+            [
+                "a.rs:2:5: LNT002 invalid-suppression: the set `DOC` doesn't name \
+                 `errors-doc-opaque` (DOC005), whose sites are confirmed one statement at a time; \
+                 name it by its name or code"
+            ]
+        );
+        assert_eq!(rendered_with(&[RuleId::SymbolOrder]), Vec::<String>::new());
+        let header_allow = "// yscope-linter: allow(errors-doc-opaque): reason\nfn f() {}\n";
+        let diagnostics = |rule_ids: &[RuleId]| {
+            file_checker(rule_ids.iter().copied().collect())
+                .check(Path::new("a.rs"), header_allow, &LineFilter::All)
+                .iter()
+                .map(Diagnostic::kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            diagnostics(&[RuleId::ErrorsDocOpaque]),
+            [DiagnosticKind::InvalidSuppression]
+        );
+        assert_eq!(diagnostics(&[RuleId::ErrorsDoc]), []);
     }
 
     #[test]

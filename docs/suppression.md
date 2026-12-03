@@ -10,6 +10,7 @@ rule is wrong for that code, and say why in the reason.
 * [`allow-item`: a whole item](#allow-item-a-whole-item)
 * [`allow-start` and `allow-end`: a region](#allow-start-and-allow-end-a-region)
 * [`allow-file`: the whole file](#allow-file-the-whole-file)
+* [Rules confirmed one statement at a time](#rules-confirmed-one-statement-at-a-time)
 * [Invalid suppressions](#invalid-suppressions)
 * [Unused suppressions](#unused-suppressions)
   * [Deprecated rules](#deprecated-rules)
@@ -31,8 +32,10 @@ There are five forms:
 * A suppression is a plain `//` comment whose text starts with `yscope-linter:`. A `///` or `//!`
   comment is never a suppression, so a suppression can't leak into rustdoc.
 * Each `<rule-id>` is a rule name, such as `type-params-doc`, its code, such as `DOC003`, or a set
-  prefix, `DOC` or `ORG`, which names every rule of the set. The [rule index](rules/README.md) lists
-  the names and codes. A suppression may name several, separated by commas.
+  prefix, `DOC` or `ORG`, which names every rule of the set but
+  [`errors-doc-opaque`](#rules-confirmed-one-statement-at-a-time). The [rule
+  index](rules/README.md) lists the names and codes. A suppression may name several, separated by
+  commas.
 * Names are lowercase, and codes and set prefixes uppercase. A lowercase code such as `doc003` is an
   unknown rule.
 * Every form but `allow-end` needs a reason after `):`. The reason must not be blank. `allow-end`
@@ -61,11 +64,13 @@ A good reason says why the rule is wrong here, not what the rule checks:
 // yscope-linter: allow(errors-doc): the errors come from the callback the caller provides
 ```
 
-A code or a set works the same as the names it stands for:
+A code works the same as the name it stands for, and a set as the names of its rules, except that
+`DOC` doesn't stand for `errors-doc-opaque` (see [Rules confirmed one statement at a
+time](#rules-confirmed-one-statement-at-a-time)):
 
 ```text
 // yscope-linter: allow(DOC003): the parameters are documented on the trait
-// yscope-linter: allow-file(DOC): the bindings are generated
+// yscope-linter: allow-file(ORG): the module order is generated
 ```
 
 A long reason can be wrapped by rustfmt's `wrap_comments` or by hand. rustfmt fills each line before
@@ -448,6 +453,90 @@ the header.
 fn f() {}
 ```
 
+## Rules confirmed one statement at a time
+
+The sites of [`errors-doc-opaque`](rules/errors-doc-opaque.md) are confirmed one statement at a
+time, by a reviewer who checks where each site's errors go. Only an `allow` that names the rule by
+its name, `errors-doc-opaque`, or its code, `DOC005`, and covers one statement confirms a site:
+
+* An own-line `allow` above the statement, which covers the statement through its end, as
+  [`allow`: a line, a comment block or a fn](#allow-a-line-a-comment-block-or-a-fn) describes.
+* A trailing `allow`, which covers only its own line, so it must be on the line of the site: the
+  line of its `?`, or of the start of the returned expression. Only the own-line form covers every
+  line of a statement that spans several.
+
+```rust
+/// Flushes the store.
+///
+/// # Errors
+///
+/// Returns an error if:
+///
+/// * [`Error`] if the store's pending or flush result is an error.
+fn f(store: &Store) -> Result<(), Error> {
+    // yscope-linter: allow(errors-doc-opaque): becomes `Error::Pending` through `From`
+    let pending = store.pending?;
+    store.flush_result?; // yscope-linter: allow(DOC005): becomes `Error::Flush` through `From`
+    Ok(())
+}
+```
+
+Every other form that names the rule is an `invalid-suppression` for it, and covers nothing for it.
+The rest of the suppression stays valid, and still covers the findings of the other rules it names:
+
+* An `allow` in a fn's header, from its first attribute or doc line through its `fn` line. Such an
+  `allow` covers every finding of the fn for the other rules. A trailing `allow` on the line of a
+  one-line fn is in its header too.
+* `allow-item`, `allow-start`, `allow-end` and `allow-file`. A region whose start or end names only
+  this rule isn't opened or closed, so it isn't reported as unmatched.
+* A set prefix, such as `allow(DOC)`, which doesn't name the rule. `allow(DOC, errors-doc-opaque)`
+  names it. In any other form, or in an `allow` in a fn's header, naming the rule would be rejected
+  too, so the message asks for the set's other rules instead, such as
+  `allow-file(DOC001, DOC002, DOC003, DOC004, DOC006)`, which covers them without naming this rule.
+
+```rust
+// yscope-linter: allow-file(errors-doc-opaque): reason
+// yscope-linter: allow(errors-doc-opaque): reason
+fn f(store: &Store) -> Result<(), Error> {
+    // yscope-linter: allow-start(DOC005): reason
+    let pending = store.pending?;
+    // yscope-linter: allow-end(DOC005)
+    // yscope-linter: allow(DOC): reason
+    store.flush_result?;
+    Ok(())
+}
+```
+
+```console
+$ yscope-linter --rule errors-doc-opaque example.rs
+example.rs:1:1: LNT002 invalid-suppression: `allow-file` can't confirm `errors-doc-opaque` (DOC005) sites, which are confirmed one statement at a time; put `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own line above the statement, or at the end of the line of the site
+example.rs:2:1: LNT002 invalid-suppression: an `allow` in a fn's header can't confirm `errors-doc-opaque` (DOC005) sites, which are confirmed one statement at a time; put `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own line above the statement, or at the end of the line of the site, splitting a one-line fn first
+example.rs:4:5: LNT002 invalid-suppression: `allow-start` can't confirm `errors-doc-opaque` (DOC005) sites, which are confirmed one statement at a time; put `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own line above the statement, or at the end of the line of the site
+example.rs:6:5: LNT002 invalid-suppression: `allow-end` can't confirm `errors-doc-opaque` (DOC005) sites, which are confirmed one statement at a time; put `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own line above the statement, or at the end of the line of the site
+example.rs:7:5: LNT002 invalid-suppression: the set `DOC` doesn't name `errors-doc-opaque` (DOC005), whose sites are confirmed one statement at a time; name it by its name or code
+```
+
+The fn above has no `# Errors` section, so the rule reports no site of it.
+
+A set prefix in a form that can't confirm the rule asks for the set's other rules:
+
+```rust
+// yscope-linter: allow-file(DOC): the bindings are generated
+/// Doc.
+fn f() {}
+```
+
+```console
+$ yscope-linter --rule errors-doc-opaque example.rs
+example.rs:1:1: LNT002 invalid-suppression: the set `DOC` doesn't name `errors-doc-opaque` (DOC005), whose sites are confirmed one statement at a time, which `allow-file` can't do; name the set's other rules instead (`DOC001`, `DOC002`, `DOC003`, `DOC004`, `DOC006`), and for each site, put `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own line above the statement, or at the end of the line of the site
+```
+
+These rejections are reported only where `errors-doc-opaque` runs. A run with `--rule ORG`, or with
+a `rules` setting without the rule, doesn't report them. Neither does test code that the rule skips
+with `--skip-tests` or a `skip-tests` list that names it: a `#[test]` fn, a `#[cfg(test)]` item with
+the `allow` and `allow-item` comments directly above it, or an out-of-line test module. An
+`allow-file`, `allow-start` or `allow-end` above a test item is still reported.
+
 ## Invalid suppressions
 
 A plain comment that starts with `yscope-linter:` but isn't a valid suppression is an
@@ -472,7 +561,7 @@ example.rs:3:1: LNT002 invalid-suppression: suppression needs a reason after `):
 example.rs:4:1: LNT002 invalid-suppression: suppression names no rule; expected `// yscope-linter: allow(<rule-id>[, <rule-id>]...): <reason>`
 example.rs:5:1: LNT002 invalid-suppression: malformed suppression; expected `// yscope-linter: allow(<rule-id>[, <rule-id>]...): <reason>`
 example.rs:6:1: LNT002 invalid-suppression: unknown suppression form `allow-block`; expected one of `allow`, `allow-item`, `allow-start`, `allow-end`, `allow-file`
-example.rs:7:1: LNT002 invalid-suppression: unknown rule `errors_doc`; expected a rule name or code, one of comment-greedy-wrap (DOC001), errors-doc (DOC002), symbol-order (ORG001), trait-params-doc (DOC004), tuple-returns-doc (DOC006), type-params-doc (DOC003), or a set, one of DOC, ORG
+example.rs:7:1: LNT002 invalid-suppression: unknown rule `errors_doc`; expected a rule name or code, one of comment-greedy-wrap (DOC001), errors-doc (DOC002), errors-doc-opaque (DOC005), symbol-order (ORG001), trait-params-doc (DOC004), tuple-returns-doc (DOC006), type-params-doc (DOC003), or a set, one of DOC, ORG
 example.rs:8:1: LNT002 invalid-suppression: `parse-error` is not a rule and can't be suppressed
 example.rs:9:1: LNT002 invalid-suppression: malformed suppression; expected `// yscope-linter: allow-end(<rule-id>[, <rule-id>]...)`
 ```
@@ -535,7 +624,7 @@ fn f( {}
 ```console
 $ yscope-linter example.rs
 example.rs:1:1: LNT002 invalid-suppression: can't locate the item of this `allow-item` suppression: syn failed to parse the file (cannot parse string into token stream)
-example.rs:2:5: LNT001 parse-error: syn failed to parse the file (cannot parse string into token stream); errors-doc, symbol-order, trait-params-doc, tuple-returns-doc, type-params-doc are skipped
+example.rs:2:5: LNT001 parse-error: syn failed to parse the file (cannot parse string into token stream); errors-doc, errors-doc-opaque, symbol-order, trait-params-doc, tuple-returns-doc, type-params-doc are skipped
 ```
 
 A `///` or `//!` comment that looks like a suppression is a doc line, not an invalid suppression. It
@@ -570,8 +659,10 @@ example.rs:7:1: LNT003 unused-suppression: this region suppression of comment-gr
 * A suppression is reported as unused only when every rule it names is enabled. So the run below,
   with only `comment-greedy-wrap` enabled, doesn't report the `allow-file(errors-doc)`.
 * A suppression that names two rules is used when it covers a finding of either.
-* A set prefix names every rule of the set. So `allow(DOC)` is reported as unused only when every
-  `DOC` rule is enabled.
+* A set prefix names every rule of the set but `errors-doc-opaque`. So `allow(DOC)` is reported as
+  unused only when every other `DOC` rule is enabled. When `errors-doc-opaque` runs too, the same
+  comment is also an `invalid-suppression` for it, as [Rules confirmed one statement at a
+  time](#rules-confirmed-one-statement-at-a-time) describes.
 
 ```rust
 // yscope-linter: allow-file(errors-doc): reason

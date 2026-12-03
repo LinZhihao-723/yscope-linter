@@ -355,6 +355,51 @@ fn skip_tests_list_of_a_package_replaces_the_workspace_list() {
 }
 
 #[test]
+fn rules_and_skip_tests_settings_select_errors_doc_opaque() {
+    let directory = test_directory("rules_and_skip_tests_settings_select_errors_doc_opaque");
+    let write_manifest = |settings: &str| {
+        write_file(
+            &directory,
+            "Cargo.toml",
+            &package_manifest(
+                "a",
+                &format!("\n[package.metadata.yscope-linter]\n{settings}"),
+            ),
+        );
+    };
+    let documented_fn = |attribute: &str, name: &str| {
+        format!(
+            "/// Checks.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n/// * Forwards \
+             [`gone`]'s return values on failure.\n{attribute}pub fn {name}(value: Result<(), E>) \
+             -> Result<(), E> {{\n    value?;\n    Ok(())\n}}\n"
+        )
+    };
+    write_file(
+        &directory,
+        "src/lib.rs",
+        &format!(
+            "{}{}",
+            documented_fn("", "a"),
+            documented_fn("#[test]\n", "b")
+        ),
+    );
+    let site = |line: usize| {
+        format!(
+            "src/lib.rs:{line}:10: DOC005 errors-doc-opaque: `value?` forwards the parameter \
+             `value`, which `errors-doc` can't attribute; confirm that `# Errors` documents its \
+             errors with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, \
+             or name its source, such as with `.map_err(..)`"
+        )
+    };
+
+    write_manifest("rules = [\"errors-doc-opaque\"]\n");
+    assert_eq!(stdout_lines(&run(&directory, &[], "")), [site(9), site(21)]);
+
+    write_manifest("rules = [\"errors-doc-opaque\"]\nskip-tests = [\"DOC005\"]\n");
+    assert_eq!(stdout_lines(&run(&directory, &[], "")), [site(9)]);
+}
+
+#[test]
 fn skip_tests_setting_warns_about_naming_a_rule_without_a_test_code_mode() {
     let directory =
         test_directory("skip_tests_setting_warns_about_naming_a_rule_without_a_test_code_mode");

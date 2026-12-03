@@ -11,7 +11,9 @@
 //! // yscope-linter: allow-file(<rule-id>[, <rule-id>]...): <reason>
 //! ```
 //!
-//! Each `<rule-id>` is a [`RuleSelector`]: a rule name, a code, or a set prefix.
+//! Each `<rule-id>` is a [`RuleSelector`]: a rule name, a code, or a set prefix. A rule confirmed
+//! per statement, as [`RuleId::is_confirmed_per_statement`] tells, is suppressed only by an `allow`
+//! that names it by its name or code and covers one statement.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -28,6 +30,7 @@ use crate::diagnostic::Position;
 use crate::lexer::CommentLine;
 use crate::lexer::CommentMarker;
 use crate::line_ranges::LineSpan;
+use crate::rules::CodeSet;
 use crate::rules::InvalidRuleSelector;
 use crate::rules::RuleId;
 use crate::rules::RuleSelector;
@@ -141,6 +144,69 @@ impl Suppressions {
                 }
             )
         })
+    }
+
+    /// # Returns
+    ///
+    /// Whether some `allow` suppression names a rule confirmed per statement, so
+    /// [`Self::reject_header_statement_rules`] needs the file's fn headers.
+    pub fn has_statement_rule_units(&self) -> bool {
+        self.suppressions.iter().any(|suppression| {
+            matches!(suppression.scope, Scope::Unit { .. })
+                && suppression
+                    .rule_ids
+                    .iter()
+                    .any(|rule_id| rule_id.is_confirmed_per_statement())
+        })
+    }
+
+    /// Takes the rules confirmed per statement out of each `allow` suppression in a fn's header,
+    /// since such a suppression covers every finding of the fn. A suppression is in a header when
+    /// its lines, before [`Self::extend_statements`] extends them, intersect one of `fn_headers`:
+    /// an own-line `allow` above a fn or among its attributes and doc lines, or a trailing `allow`
+    /// on a header line. A suppression left without rules is dropped.
+    ///
+    /// Each rule taken out is added to `rejections`, which hold the rejections of the suppressions'
+    /// parsing. A rejection there of a rule that only a set of a header suppression names is marked
+    /// as in a header, so that its message gives the advice that fits a header.
+    pub fn reject_header_statement_rules(
+        &mut self,
+        fn_headers: &[LineSpan],
+        rejections: &mut Vec<StatementRuleRejection>,
+    ) {
+        for suppression in &mut self.suppressions {
+            let Scope::Unit { lines, .. } = suppression.scope else {
+                continue;
+            };
+            if !fn_headers
+                .iter()
+                .any(|fn_header| fn_header.intersects(lines))
+            {
+                continue;
+            }
+            let position = suppression.position;
+            for rejection in rejections.iter_mut() {
+                if rejection.position == position
+                    && let InvalidSuppression::StatementRuleNamedBySet { is_in_header, .. } =
+                        &mut rejection.invalid
+                {
+                    *is_in_header = true;
+                }
+            }
+            suppression.rule_ids.retain(|rule_id| {
+                if !rule_id.is_confirmed_per_statement() {
+                    return true;
+                }
+                rejections.push(StatementRuleRejection {
+                    rule_id: *rule_id,
+                    position,
+                    invalid: InvalidSuppression::StatementRuleInHeader { rule_id: *rule_id },
+                });
+                false
+            });
+        }
+        self.suppressions
+            .retain(|suppression| !suppression.rule_ids.is_empty());
     }
 
     /// Locates the item of each `allow-item` suppression:
@@ -294,6 +360,82 @@ pub struct ParsedComments {
     /// An `unused-suppression` diagnostic for each deprecated rule that a valid suppression names,
     /// since a deprecated rule never reports a finding.
     pub deprecated_rules: Vec<Diagnostic>,
+
+    /// The rejection of each rule confirmed per statement that a form can't name, which the
+    /// suppression then leaves out. [`crate::file_context::FileContext::finish`] reports the ones
+    /// its run checks as `invalid-suppression` diagnostics.
+    pub statement_rule_rejections: Vec<StatementRuleRejection>,
+}
+
+impl ParsedComments {
+    /// # Returns
+    ///
+    /// Whether [`Suppressions::reject_header_statement_rules`] needs the file's fn headers: some
+    /// `allow` suppression names a rule confirmed per statement, by its name or code or only by a
+    /// set.
+    pub fn needs_fn_headers(&self) -> bool {
+        self.suppressions.has_statement_rule_units()
+            || self
+                .statement_rule_rejections
+                .iter()
+                .any(StatementRuleRejection::is_set_rejection_of_allow)
+    }
+}
+
+/// A rule confirmed per statement that a suppression names in a form that can't confirm it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementRuleRejection {
+    pub rule_id: RuleId,
+
+    /// The position of the suppression.
+    position: Position,
+
+    /// Why the suppression can't name the rule.
+    invalid: InvalidSuppression,
+}
+
+impl StatementRuleRejection {
+    pub const fn position(&self) -> Position {
+        self.position
+    }
+
+    /// # Returns
+    ///
+    /// The `invalid-suppression` diagnostic that reports the suppression for the rule.
+    pub fn into_diagnostic(self) -> Diagnostic {
+        self.invalid.into_diagnostic(self.position)
+    }
+
+    /// # Returns
+    ///
+    /// Whether the suppression is an `allow` or an `allow-item`, which covers at most one item.
+    pub const fn is_item_scoped(&self) -> bool {
+        matches!(
+            self.invalid,
+            InvalidSuppression::StatementRuleInHeader { .. }
+                | InvalidSuppression::StatementRuleNamedBySet {
+                    kind: SuppressionKind::Allow | SuppressionKind::AllowItem,
+                    ..
+                }
+                | InvalidSuppression::StatementRuleInBroadForm {
+                    kind: SuppressionKind::Allow | SuppressionKind::AllowItem,
+                    ..
+                }
+        )
+    }
+
+    /// # Returns
+    ///
+    /// Whether only a set of an `allow` suppression names the rule.
+    const fn is_set_rejection_of_allow(&self) -> bool {
+        matches!(
+            self.invalid,
+            InvalidSuppression::StatementRuleNamedBySet {
+                kind: SuppressionKind::Allow,
+                ..
+            }
+        )
+    }
 }
 
 /// Splits a file's comment lines into suppressions and the rest.
@@ -320,13 +462,15 @@ pub struct ParsedComments {
 /// * `allow-file`: the whole file. One after `header_end`, the end of the file header, is invalid.
 ///
 /// A deprecated rule that a valid suppression names is reported and covers nothing, so a
-/// suppression that names only deprecated rules covers no lines.
+/// suppression that names only deprecated rules covers no lines. So does a rule confirmed per
+/// statement that only a set names, or that a form other than `allow` names: each is a statement
+/// rule rejection.
 ///
 /// # Returns
 ///
 /// The suppressions, the comment lines that are neither candidates nor reason continuations, the
-/// diagnostics of invalid candidates and the diagnostics of the deprecated rules that valid
-/// suppressions name.
+/// diagnostics of invalid candidates, the diagnostics of the deprecated rules that valid
+/// suppressions name, and the statement rule rejections.
 ///
 /// # Panics
 ///
@@ -372,6 +516,7 @@ pub fn parse(
             kind,
             rule_ids,
             deprecated_rule_ids,
+            set_only_statement_rules,
             ..
         } = match directive {
             Ok(directive) => directive,
@@ -389,6 +534,8 @@ pub fn parse(
                 .into_iter()
                 .map(|rule_id| deprecated_rule_diagnostic(rule_id, position)),
         );
+        let rule_ids =
+            parser.reject_statement_rules(kind, rule_ids, &set_only_statement_rules, position);
         if rule_ids.is_empty() {
             continue;
         }
@@ -566,6 +713,10 @@ struct Directive {
     /// The deprecated rules the suppression names by name or code, without duplicates.
     deprecated_rule_ids: Vec<RuleId>,
 
+    /// The rules confirmed per statement that only a set of the suppression names. They aren't in
+    /// `rule_ids`.
+    set_only_statement_rules: Vec<SetOnlyRule>,
+
     /// Whether a non-blank reason follows `):`.
     has_reason: bool,
 }
@@ -622,6 +773,8 @@ impl Directive {
 
         let mut rule_ids = Vec::new();
         let mut deprecated_rule_ids = Vec::new();
+        let mut named_rule_ids = Vec::new();
+        let mut set_only_statement_rules: Vec<SetOnlyRule> = Vec::new();
         for id in id_list.split(',').map(str::trim) {
             if id.is_empty() {
                 return Err(if id_list.trim().is_empty() {
@@ -633,6 +786,20 @@ impl Directive {
             let selector = id
                 .parse::<RuleSelector>()
                 .map_err(|error| InvalidSuppression::Selector { error })?;
+            match selector {
+                RuleSelector::Rule(rule_id) => named_rule_ids.push(rule_id),
+                RuleSelector::Set(set) => {
+                    for rule_id in selector.rule_ids() {
+                        if rule_id.is_confirmed_per_statement()
+                            && !set_only_statement_rules
+                                .iter()
+                                .any(|set_only_rule| set_only_rule.rule_id == rule_id)
+                        {
+                            set_only_statement_rules.push(SetOnlyRule { rule_id, set });
+                        }
+                    }
+                }
+            }
             for rule_id in selector.rule_ids() {
                 let target = if rule_id.is_deprecated() {
                     &mut deprecated_rule_ids
@@ -647,13 +814,28 @@ impl Directive {
         if kind.needs_reason() && reason.is_none_or(|reason| reason.trim().is_empty()) {
             return Err(InvalidSuppression::MissingReason { kind });
         }
+        set_only_statement_rules
+            .retain(|set_only_rule| !named_rule_ids.contains(&set_only_rule.rule_id));
+        rule_ids.retain(|rule_id| {
+            !set_only_statement_rules
+                .iter()
+                .any(|set_only_rule| set_only_rule.rule_id == *rule_id)
+        });
         Ok(Self {
             kind,
             rule_ids,
             deprecated_rule_ids,
+            set_only_statement_rules,
             has_reason: reason.is_some_and(|reason| !reason.trim().is_empty()),
         })
     }
+}
+
+/// A rule confirmed per statement that only a set of a suppression names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SetOnlyRule {
+    rule_id: RuleId,
+    set: CodeSet,
 }
 
 /// Why a suppression candidate is invalid.
@@ -695,6 +877,25 @@ enum InvalidSuppression {
 
     /// An `allow-file` comes after the file header.
     MisplacedFile,
+
+    /// Only the set `set` of a suppression of form `kind` names `rule_id`, which is confirmed per
+    /// statement. `is_in_header` tells whether the suppression is an `allow` in a fn's header.
+    StatementRuleNamedBySet {
+        rule_id: RuleId,
+        set: CodeSet,
+        kind: SuppressionKind,
+        is_in_header: bool,
+    },
+
+    /// A suppression of form `kind`, other than `allow`, names `rule_id`, which is confirmed per
+    /// statement.
+    StatementRuleInBroadForm {
+        rule_id: RuleId,
+        kind: SuppressionKind,
+    },
+
+    /// An `allow` in a fn's header names `rule_id`, which is confirmed per statement.
+    StatementRuleInHeader { rule_id: RuleId },
 }
 
 impl InvalidSuppression {
@@ -783,6 +984,34 @@ impl fmt::Display for InvalidSuppression {
                 "an `allow-file` suppression must be in the file header, before the first item \
                  and its attributes and doc comments"
             ),
+            Self::StatementRuleNamedBySet {
+                rule_id,
+                set,
+                kind,
+                is_in_header,
+            } => write!(
+                formatter,
+                "the set `{}` doesn't name `{rule_id}` ({}), whose sites are confirmed one \
+                 statement at a time{}",
+                set.prefix(),
+                rule_id.code(),
+                set_rejection_advice(*rule_id, *set, *kind, *is_in_header)
+            ),
+            Self::StatementRuleInBroadForm { rule_id, kind } => write!(
+                formatter,
+                "`{}` can't confirm `{rule_id}` ({}) sites, which are confirmed one statement at \
+                 a time; {}",
+                kind.keyword(),
+                rule_id.code(),
+                statement_placement(*rule_id)
+            ),
+            Self::StatementRuleInHeader { rule_id } => write!(
+                formatter,
+                "an `allow` in a fn's header can't confirm `{rule_id}` ({}) sites, which are \
+                 confirmed one statement at a time; {}, splitting a one-line fn first",
+                rule_id.code(),
+                statement_placement(*rule_id)
+            ),
         }
     }
 }
@@ -794,6 +1023,7 @@ struct Parser {
     unlocated_items: Vec<UnlocatedItem>,
     invalid_suppressions: Vec<Diagnostic>,
     deprecated_rules: Vec<Diagnostic>,
+    statement_rule_rejections: Vec<StatementRuleRejection>,
 
     /// The regions that are open, in the order they opened.
     open_regions: Vec<OpenRegion>,
@@ -804,6 +1034,65 @@ impl Parser {
     fn reject(&mut self, invalid: InvalidSuppression, position: Position) {
         self.invalid_suppressions
             .push(invalid.into_diagnostic(position));
+    }
+
+    /// Rejects the rules confirmed per statement that the suppression of form `kind` at `position`
+    /// can't name: each of `set_only_rules`, and each of `rule_ids` unless `kind` is `allow`.
+    ///
+    /// # Returns
+    ///
+    /// The rules of `rule_ids` that the suppression keeps.
+    fn reject_statement_rules(
+        &mut self,
+        kind: SuppressionKind,
+        mut rule_ids: Vec<RuleId>,
+        set_only_rules: &[SetOnlyRule],
+        position: Position,
+    ) -> Vec<RuleId> {
+        for set_only_rule in set_only_rules {
+            self.reject_statement_rule(
+                set_only_rule.rule_id,
+                InvalidSuppression::StatementRuleNamedBySet {
+                    rule_id: set_only_rule.rule_id,
+                    set: set_only_rule.set,
+                    kind,
+                    is_in_header: false,
+                },
+                position,
+            );
+        }
+        if kind != SuppressionKind::Allow {
+            rule_ids.retain(|rule_id| {
+                if !rule_id.is_confirmed_per_statement() {
+                    return true;
+                }
+                self.reject_statement_rule(
+                    *rule_id,
+                    InvalidSuppression::StatementRuleInBroadForm {
+                        rule_id: *rule_id,
+                        kind,
+                    },
+                    position,
+                );
+                false
+            });
+        }
+        rule_ids
+    }
+
+    /// Records that the suppression at `position` can't name `rule_id`, a rule confirmed per
+    /// statement, for the reason `invalid`.
+    fn reject_statement_rule(
+        &mut self,
+        rule_id: RuleId,
+        invalid: InvalidSuppression,
+        position: Position,
+    ) {
+        self.statement_rule_rejections.push(StatementRuleRejection {
+            rule_id,
+            position,
+            invalid,
+        });
     }
 
     /// Opens a region at the `allow-start` at `start` for each of `rule_ids`. A rule whose region
@@ -893,6 +1182,7 @@ impl Parser {
             comment_lines,
             invalid_suppressions: self.invalid_suppressions,
             deprecated_rules: self.deprecated_rules,
+            statement_rule_rejections: self.statement_rule_rejections,
         }
     }
 }
@@ -1060,6 +1350,53 @@ fn join_rule_ids(rule_ids: &[RuleId]) -> String {
         .map(|rule_id| rule_id.name())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// # Returns
+///
+/// The advice that ends the message of a rejection of `rule_id`, a rule confirmed per statement
+/// that only the set `set` of a suppression of form `kind` names:
+///
+/// * For an `allow` outside a fn's header, to name the rule by its name or code.
+/// * For any other form, or for an `allow` in a fn's header as `is_in_header` tells, which can't
+///   name the rule either, to name the set's other rules instead and confirm each site on its
+///   statement.
+fn set_rejection_advice(
+    rule_id: RuleId,
+    set: CodeSet,
+    kind: SuppressionKind,
+    is_in_header: bool,
+) -> String {
+    if kind == SuppressionKind::Allow && !is_in_header {
+        return "; name it by its name or code".to_owned();
+    }
+    let form = if is_in_header {
+        "an `allow` in a fn's header".to_owned()
+    } else {
+        format!("`{}`", kind.keyword())
+    };
+    let mut other_codes: Vec<String> = RuleSelector::Set(set)
+        .rule_ids()
+        .filter(|other| !other.is_confirmed_per_statement())
+        .map(|other| format!("`{}`", other.code()))
+        .collect();
+    other_codes.sort();
+    format!(
+        ", which {form} can't do; name the set's other rules instead ({}), and for each site, {}",
+        other_codes.join(", "),
+        statement_placement(rule_id)
+    )
+}
+
+/// # Returns
+///
+/// The advice on where to put a suppression that confirms a site of `rule_id`, a rule confirmed per
+/// statement.
+fn statement_placement(rule_id: RuleId) -> String {
+    format!(
+        "put `// {SUPPRESSION_PREFIX} allow({rule_id}): <reason>` on its own line above the \
+         statement, or at the end of the line of the site"
+    )
 }
 
 #[cfg(test)]
@@ -2135,5 +2472,240 @@ mod tests {
         let source_text = format!("{suppression}/// Doc.\n/// More.\nfn f() {{}}\n");
         assert_eq!(remaining_lines(&source_text), [2, 3]);
         assert_eq!(covered_spans(&parse_source(&source_text)), ["2-3"]);
+    }
+
+    /// Parses the suppressions of `source_text` as [`parse_source`] does, then takes the rules
+    /// confirmed per statement out of the `allow` suppressions in its fns' headers.
+    ///
+    /// # Returns
+    ///
+    /// A tuple containing:
+    ///
+    /// * The parsed comments.
+    /// * The line and message of each statement rule rejection, sorted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `source_text` doesn't parse, or if a rejection is for a rule other than
+    /// `errors-doc-opaque`.
+    fn statement_rejections(source_text: &str) -> (ParsedComments, Vec<(usize, String)>) {
+        let lexed = lexer::lex(source_text);
+        let mut parsed = parse(lexed.comment_lines, lexed.header_end, Width::DEFAULT);
+        let syntax_tree = syn::parse_file(source_text).expect("valid file");
+        let mut rejections = std::mem::take(&mut parsed.statement_rule_rejections);
+        parsed
+            .suppressions
+            .reject_header_statement_rules(&item_lines::fn_headers(&syntax_tree), &mut rejections);
+        let mut lines: Vec<(usize, String)> = rejections
+            .into_iter()
+            .map(|rejection| {
+                assert_eq!(rejection.rule_id, RuleId::ErrorsDocOpaque);
+                let diagnostic = rejection.into_diagnostic();
+                (diagnostic.position().line, diagnostic.message().to_owned())
+            })
+            .collect();
+        lines.sort();
+        (parsed, lines)
+    }
+
+    #[test]
+    fn sets_do_not_name_rules_confirmed_per_statement() {
+        let directive = Directive::parse(" yscope-linter: allow(DOC): why").expect("valid");
+        assert_eq!(
+            directive.rule_ids,
+            [
+                RuleId::CommentGreedyWrap,
+                RuleId::ErrorsDoc,
+                RuleId::TraitParamsDoc,
+                RuleId::TupleReturnsDoc,
+                RuleId::TypeParamsDoc,
+            ]
+        );
+        assert_eq!(
+            directive.set_only_statement_rules,
+            [SetOnlyRule {
+                rule_id: RuleId::ErrorsDocOpaque,
+                set: CodeSet::Doc,
+            }]
+        );
+        for text in [
+            " yscope-linter: allow(DOC, errors-doc-opaque): why",
+            " yscope-linter: allow(DOC005, DOC): why",
+        ] {
+            let directive = Directive::parse(text).expect("valid");
+            assert!(
+                directive.rule_ids.contains(&RuleId::ErrorsDocOpaque),
+                "{text}"
+            );
+            assert_eq!(directive.set_only_statement_rules, [], "{text}");
+        }
+        let (parsed, rejections) = statement_rejections(concat!(
+            "fn f() {\n",
+            "    // yscope-linter: allow(DOC): why\n",
+            "    g();\n",
+            "}\n",
+        ));
+        assert_eq!(
+            rejections,
+            [(
+                2,
+                "the set `DOC` doesn't name `errors-doc-opaque` (DOC005), whose sites are \
+                 confirmed one statement at a time; name it by its name or code"
+                    .to_owned()
+            )]
+        );
+        assert_eq!(parsed.invalid_suppressions, []);
+        assert_eq!(covered_spans(&parsed), ["3"]);
+    }
+
+    #[test]
+    fn set_rejections_outside_statements_name_the_sets_other_rules() {
+        let message = |form: &str| {
+            format!(
+                "the set `DOC` doesn't name `errors-doc-opaque` (DOC005), whose sites are \
+                 confirmed one statement at a time, which {form} can't do; name the set's other \
+                 rules instead (`DOC001`, `DOC002`, `DOC003`, `DOC004`, `DOC006`), and for each \
+                 site, put `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own line \
+                 above the statement, or at the end of the line of the site"
+            )
+        };
+        let (parsed, rejections) = statement_rejections(concat!(
+            "// yscope-linter: allow-file(DOC): why\n",
+            "// yscope-linter: allow-item(DOC): why\n",
+            "fn f() {\n",
+            "    // yscope-linter: allow-start(DOC): why\n",
+            "    g();\n",
+            "    // yscope-linter: allow-end(DOC)\n",
+            "}\n",
+            "// yscope-linter: allow(DOC): why\n",
+            "/// Doc.\n",
+            "fn h() {}\n",
+            "fn i() { // yscope-linter: allow(DOC): why\n",
+            "}\n",
+        ));
+        assert_eq!(
+            rejections,
+            [
+                (1, message("`allow-file`")),
+                (2, message("`allow-item`")),
+                (4, message("`allow-start`")),
+                (6, message("`allow-end`")),
+                (8, message("an `allow` in a fn's header")),
+                (11, message("an `allow` in a fn's header")),
+            ]
+        );
+        assert_eq!(parsed.invalid_suppressions, []);
+    }
+
+    #[test]
+    fn broad_forms_cannot_name_rules_confirmed_per_statement() {
+        let placement = "put `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own \
+                         line above the statement, or at the end of the line of the site";
+        let message = |keyword: &str| {
+            format!(
+                "`{keyword}` can't confirm `errors-doc-opaque` (DOC005) sites, which are \
+                 confirmed one statement at a time; {placement}"
+            )
+        };
+        let (parsed, rejections) = statement_rejections(concat!(
+            "// yscope-linter: allow-file(errors-doc-opaque): why\n",
+            "// yscope-linter: allow-item(errors-doc-opaque): why\n",
+            "fn f() {\n",
+            "    // yscope-linter: allow-start(DOC005): why\n",
+            "    g();\n",
+            "    // yscope-linter: allow-end(errors-doc-opaque)\n",
+            "}\n",
+        ));
+        assert_eq!(
+            rejections,
+            [
+                (1, message("allow-file")),
+                (2, message("allow-item")),
+                (4, message("allow-start")),
+                (6, message("allow-end")),
+            ]
+        );
+        assert_eq!(parsed.invalid_suppressions, []);
+        assert_eq!(covered_spans(&parsed), Vec::<String>::new());
+        assert_eq!(parsed.suppressions.unlocated_items, []);
+
+        let (parsed, rejections) = statement_rejections(concat!(
+            "// yscope-linter: allow-item(errors-doc, errors-doc-opaque): why\n",
+            "fn f() {}\n",
+        ));
+        assert_eq!(rejections, [(1, message("allow-item"))]);
+        assert_eq!(
+            parsed
+                .suppressions
+                .unlocated_items
+                .iter()
+                .map(|item| item.rule_ids.clone())
+                .collect::<Vec<_>>(),
+            [vec![RuleId::ErrorsDoc]]
+        );
+    }
+
+    #[test]
+    fn allows_in_fn_headers_cannot_name_rules_confirmed_per_statement() {
+        let header_message = "an `allow` in a fn's header can't confirm `errors-doc-opaque` \
+                              (DOC005) sites, which are confirmed one statement at a time; put \
+                              `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own \
+                              line above the statement, or at the end of the line of the site, \
+                              splitting a one-line fn first";
+        let allow = "// yscope-linter: allow(errors-doc-opaque): why\n";
+        for (source_text, rejected_line) in [
+            (format!("{allow}/// Doc.\nfn f() {{\n    g()?;\n}}\n"), 1),
+            (
+                format!("/// Doc.\n{allow}/// More.\nfn f() {{\n    g()?;\n}}\n"),
+                2,
+            ),
+            (format!("#[inline]\n{allow}fn f() {{\n    g()?;\n}}\n"), 2),
+            (
+                "fn f() { // yscope-linter: allow(errors-doc-opaque): why\n    g()?;\n}\n"
+                    .to_owned(),
+                1,
+            ),
+            (
+                format!("impl S {{\n    {allow}    fn f() {{\n        g()?;\n    }}\n}}\n"),
+                2,
+            ),
+            (
+                format!("fn f() {{\n    {allow}    fn inner() {{}}\n}}\n"),
+                2,
+            ),
+        ] {
+            let (parsed, rejections) = statement_rejections(&source_text);
+            assert_eq!(
+                rejections,
+                [(rejected_line, header_message.to_owned())],
+                "{source_text:?}"
+            );
+            assert_eq!(parsed.suppressions.suppressions, [], "{source_text:?}");
+        }
+        for source_text in [
+            format!("fn f() {{\n    {allow}    g()?;\n}}\n"),
+            "fn f() {\n    g()?; // yscope-linter: allow(errors-doc-opaque): why\n}\n".to_owned(),
+            format!(
+                "fn f() {{\n    {allow}    let x = {{\n        fn helper() {{}}\n        \
+                 g()?\n    }};\n}}\n"
+            ),
+        ] {
+            let (parsed, rejections) = statement_rejections(&source_text);
+            assert_eq!(rejections, [], "{source_text:?}");
+            assert_eq!(parsed.suppressions.suppressions.len(), 1, "{source_text:?}");
+        }
+        let (parsed, rejections) = statement_rejections(
+            "// yscope-linter: allow(errors-doc, errors-doc-opaque): why\nfn f() {}\n",
+        );
+        assert_eq!(rejections, [(1, header_message.to_owned())]);
+        assert_eq!(
+            parsed
+                .suppressions
+                .suppressions
+                .iter()
+                .map(|suppression| suppression.rule_ids.clone())
+                .collect::<Vec<_>>(),
+            [vec![RuleId::ErrorsDoc]]
+        );
     }
 }

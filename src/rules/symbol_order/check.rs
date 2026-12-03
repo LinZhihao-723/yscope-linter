@@ -628,6 +628,6 @@ mod tests {
             ]
         );
         let rule_set: RuleSet = std::iter::once(RuleId::SymbolOrder).collect();
-        assert_eq!(context.finish(rule_diagnostics, &rule_set), []);
+        assert_eq!(context.finish(rule_diagnostics, &rule_set, &rule_set), []);
     }
 }

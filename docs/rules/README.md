@@ -23,6 +23,7 @@ src/cache.rs:12:1: DOC003 type-params-doc: struct `Cache` has generic parameters
 | `DOC002` | [`errors-doc`](errors-doc.md) | `DOC` | The `# Errors` section of a fn's docstring documents every error the fn returns directly and every function whose errors it forwards, and nothing it doesn't. |
 | `DOC003` | [`type-params-doc`](type-params-doc.md) | `DOC` | A documented item with generic parameters has a `# Type Parameters` section with one bullet per type, lifetime and const parameter, and nothing else. |
 | `DOC004` | [`trait-params-doc`](trait-params-doc.md) | `DOC` | A documented trait method declaration has a `# Parameters` section with one bullet per parameter, and no other item has a `# Parameters` section. |
+| `DOC005` | [`errors-doc-opaque`](errors-doc-opaque.md) | `DOC` | Every error site of a documented fn whose source `errors-doc` can't name, such as `res?` on a variable, is confirmed by a statement-level `allow` with a reason. |
 | `DOC006` | [`tuple-returns-doc`](tuple-returns-doc.md) | `DOC` | The `# Returns` section of a documented fn that returns a tuple, or a `Result` of one, starts with "A tuple containing:" or "A tuple on success, containing:" and lists one bullet per element. |
 | `ORG001` | [`symbol-order`](symbol-order.md) | `ORG` | The items of each module and of each inherent impl block follow the symbol ordering convention. |
 
@@ -48,13 +49,11 @@ kind of rule it is:
 | `ORG` | Code organization: ordering, layout and placement. |
 | `LNT` | Nothing: it holds the linter's own diagnostics, the [meta codes](#meta-codes). |
 
-* Codes are numbered from `001` in each set, in the order the rules were added. A number may be
-  reserved for a rule in progress: `DOC005` is reserved for `errors-doc-opaque`, the rule of
-  [y-scope/yscope-linter#15](https://github.com/y-scope/yscope-linter/issues/15).
+* Codes are numbered from `001` in each set, in the order the rules were added.
 * A code is never renumbered, and never reused by another rule, even after its rule is
   [deprecated](#deprecation-policy).
-* A new rule takes the next free number in its set, after the reserved ones. So the next `DOC` rule
-  is `DOC007`, and the next `ORG` rule is `ORG002`.
+* A new rule takes the next free number in its set. So the next `DOC` rule is `DOC007`, and the next
+  `ORG` rule is `ORG002`.
 
 ## Selecting rules by name, code or set
 
@@ -69,8 +68,13 @@ kind of rule it is:
 yscope-linter --rule DOC003 src
 yscope-linter --rule DOC --rule symbol-order src
 // yscope-linter: allow(DOC003): the parameters are documented on the trait
-// yscope-linter: allow-file(DOC): the bindings are generated
+// yscope-linter: allow-file(DOC001, DOC002): the bindings are generated
 ```
+
+In a suppression, a set prefix doesn't name `errors-doc-opaque`, whose sites are confirmed one
+statement at a time: `allow(DOC)` names the other `DOC` rules, and is an `invalid-suppression` for
+`errors-doc-opaque` when that rule runs. Name it by its name or code. See [Rules confirmed one
+statement at a time](../suppression.md#rules-confirmed-one-statement-at-a-time).
 
 Matching is case-sensitive. Names are lowercase, and codes and set prefixes are uppercase, as
 written in the tables above. A lowercase code such as `doc003` is an unknown rule, and the error
@@ -88,8 +92,8 @@ If we decide to remove a rule, we mark it deprecated and never reuse its code.
 A deprecated rule stays registered, with its name and code, but it never runs and never reports a
 finding:
 
-* A set prefix skips it. `--rule DOC` and `allow(DOC)` name only the `DOC` rules that aren't
-  deprecated.
+* A set prefix skips it. `--rule DOC` names only the `DOC` rules that aren't deprecated, and so
+  does `allow(DOC)`, without `errors-doc-opaque`.
 * Naming it in `--rule` or `--skip-tests`, or in the `rules` or `skip-tests` setting, by name or by
   code, is accepted with a warning on stderr. The run goes on without the rule:
 

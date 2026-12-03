@@ -13,6 +13,39 @@ use support::stdout_lines;
 use support::test_directory;
 use support::write_file;
 
+/// A fn with an opaque site at its own depth on line 11 and one in a closure on line 13: the
+/// example of y-scope/yscope-linter#15.
+const OPAQUE_SITES: &str = concat!(
+    "/// Streams the messages.\n",
+    "///\n",
+    "/// # Errors\n",
+    "///\n",
+    "/// Returns an error if:\n",
+    "///\n",
+    "/// * Forwards [`Store::open`]'s return values on failure.\n",
+    "fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {\n",
+    "    let cursor = store.open()?;\n",
+    "    let pending = store.pending;\n",
+    "    pending?;\n",
+    "    Ok(cursor.map(|res| {\n",
+    "        let doc = res?;\n",
+    "        Ok(doc.message)\n",
+    "    }))\n",
+    "}\n",
+);
+
+/// The DOC005 findings of [`OPAQUE_SITES`] in `a.rs`.
+const OPAQUE_SITE_FINDINGS: [&str; 2] = [
+    "a.rs:11:12: DOC005 errors-doc-opaque: `pending?` forwards `pending`, bound from \
+     `store.pending`, which `errors-doc` can't attribute; confirm that `# Errors` documents its \
+     errors with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+     its source, such as with `.map_err(..)`",
+    "a.rs:13:22: DOC005 errors-doc-opaque: `res?` forwards an item of `cursor`, bound from \
+     `store.open()`, in a closure, which `errors-doc` can't attribute; confirm that its errors \
+     are documented where they go with `// yscope-linter: allow(errors-doc-opaque): <reason>` on \
+     its statement, or name its source, such as with `.map_err(..)`",
+];
+
 /// Runs the binary in `directory` with `args`, feeding `stdin` to it.
 ///
 /// # Returns
@@ -22,6 +55,28 @@ fn run(directory: &Path, args: &[&str], stdin: &str) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_yscope-linter"));
     command.args(args);
     support::run_command(command, directory, stdin)
+}
+
+/// Runs the binary in `directory` with `args`.
+///
+/// # Returns
+///
+/// The positions of the `invalid-suppression` findings, each as `file:line:column`.
+///
+/// # Panics
+///
+/// Panics if a finding has no position.
+fn invalid_suppression_positions(directory: &Path, args: &[&str]) -> Vec<String> {
+    stdout_lines(&run(directory, args, ""))
+        .iter()
+        .filter(|line| line.contains("LNT002"))
+        .map(|line| {
+            line.split(": ")
+                .next()
+                .expect("a diagnostic has a position")
+                .to_owned()
+        })
+        .collect()
 }
 
 #[test]
@@ -293,8 +348,8 @@ fn undecidable_test_module_is_one_parse_error_that_names_the_asking_rules() {
     assert_eq!(
         stdout_lines(&run(&directory, &["--skip-tests", "dir/child.rs"], "")),
         [format!(
-            "{problem} errors-doc, symbol-order, trait-params-doc, tuple-returns-doc, \
-             type-params-doc check it as non-test code"
+            "{problem} errors-doc, errors-doc-opaque, symbol-order, trait-params-doc, \
+             tuple-returns-doc, type-params-doc check it as non-test code"
         )]
     );
     assert_eq!(
@@ -444,6 +499,44 @@ fn diff_that_deletes_a_forwards_bullet_reports_the_missing_forward() {
 }
 
 #[test]
+fn diff_that_changes_a_line_of_a_fn_reports_every_opaque_site_of_the_fn() {
+    let directory =
+        test_directory("diff_that_changes_a_line_of_a_fn_reports_every_opaque_site_of_the_fn");
+    write_file(
+        &directory,
+        "a.rs",
+        &format!("{OPAQUE_SITES}\nfn other() {{}}\n"),
+    );
+    let diff_text = "\
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-/// Streams messages.
++/// Streams the messages.
+";
+    let output = run(
+        &directory,
+        &["--rule", "errors-doc-opaque", "--diff", "-"],
+        diff_text,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout_lines(&output), OPAQUE_SITE_FINDINGS);
+    let outside_diff_text = "\
+--- a/a.rs
++++ b/a.rs
+@@ -18 +18 @@
+-fn other() { }
++fn other() {}
+";
+    let output = run(
+        &directory,
+        &["--rule", "errors-doc-opaque", "--diff", "-"],
+        outside_diff_text,
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn diff_that_inserts_a_misplaced_item_reports_the_item_it_displaces() {
     let directory =
         test_directory("diff_that_inserts_a_misplaced_item_reports_the_item_it_displaces");
@@ -496,8 +589,9 @@ fn github_format_renders_workflow_commands() {
         [
             "::error file=a.rs,line=1,col=1,title=LNT002 invalid-suppression::unknown rule \
              `nope`; expected a rule name or code, one of comment-greedy-wrap (DOC001), \
-             errors-doc (DOC002), symbol-order (ORG001), trait-params-doc (DOC004), \
-             tuple-returns-doc (DOC006), type-params-doc (DOC003), or a set, one of DOC, ORG"
+             errors-doc (DOC002), errors-doc-opaque (DOC005), symbol-order (ORG001), \
+             trait-params-doc (DOC004), tuple-returns-doc (DOC006), type-params-doc (DOC003), or \
+             a set, one of DOC, ORG"
         ]
     );
 }
@@ -702,7 +796,14 @@ fn rule_flag_and_suppressions_accept_codes_and_sets() {
     }
     assert_eq!(
         stdout_lines(&run(&directory, &["--rule", "DOC", "a.rs"], "")),
-        Vec::<String>::new()
+        [
+            "a.rs:4:1: LNT002 invalid-suppression: the set `DOC` doesn't name `errors-doc-opaque` \
+             (DOC005), whose sites are confirmed one statement at a time, which `allow-item` \
+             can't do; name the set's other rules instead (`DOC001`, `DOC002`, `DOC003`, \
+             `DOC004`, `DOC006`), and for each site, put `// yscope-linter: \
+             allow(errors-doc-opaque): <reason>` on its own line above the statement, or at the \
+             end of the line of the site"
+        ]
     );
 
     let unsuppressed = fs::read_to_string(directory.join("a.rs"))
@@ -767,5 +868,407 @@ fn width_flag_decides_where_a_suppression_reason_ends() {
             "a.rs:14:15: DOC002 errors-doc: `run` forwards errors from `record`, but `# Errors` \
              does not list it; add \"* Forwards [`record`]'s return values on failure.\""
         ]
+    );
+}
+
+#[test]
+fn errors_doc_opaque_reports_unconfirmed_sites() {
+    let directory = test_directory("errors_doc_opaque_reports_unconfirmed_sites");
+    write_file(&directory, "a.rs", OPAQUE_SITES);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout_lines(&output), OPAQUE_SITE_FINDINGS);
+}
+
+#[test]
+fn errors_doc_opaque_sites_are_confirmed_one_statement_at_a_time() {
+    let directory = test_directory("errors_doc_opaque_sites_are_confirmed_one_statement_at_a_time");
+    let confirmed = OPAQUE_SITES
+        .replace(
+            "    pending?;\n",
+            "    pending?; // yscope-linter: allow(errors-doc-opaque): the pending error\n",
+        )
+        .replace(
+            "        let doc = res?;\n",
+            "        // yscope-linter: allow(errors-doc-opaque): becomes `Error::Mongo`\n        \
+             let doc = res?;\n",
+        );
+    write_file(&directory, "a.rs", &confirmed);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+
+    let double = confirmed.replace("let doc = res?;", "let doc = res??;");
+    write_file(&directory, "a.rs", &double);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        Vec::<String>::new()
+    );
+
+    let whole_statement = OPAQUE_SITES
+        .replace(
+            "    pending?;\n",
+            "    // yscope-linter: allow(errors-doc-opaque): the pending error\n    pending?;\n",
+        )
+        .replace(
+            "    Ok(cursor.map(",
+            "    // yscope-linter: allow(errors-doc-opaque): the items' errors\n    Ok(cursor.map(",
+        );
+    write_file(&directory, "a.rs", &whole_statement);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn errors_doc_opaque_confirmations_are_independent_of_errors_doc() {
+    let directory = test_directory("errors_doc_opaque_confirmations_are_independent_of_errors_doc");
+    let errors_doc_allow = OPAQUE_SITES
+        .replace(
+            "    pending?;\n",
+            "    pending?; // yscope-linter: allow(errors-doc): the pending error\n",
+        )
+        .replace(
+            "        let doc = res?;\n",
+            "        let doc = res?; // yscope-linter: allow(errors-doc-opaque): the items' \
+             errors\n",
+        );
+    write_file(&directory, "a.rs", &errors_doc_allow);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [
+            OPAQUE_SITE_FINDINGS[0],
+            "a.rs:11:15: LNT003 unused-suppression: this suppression of errors-doc covers no \
+             finding on line 11; remove it",
+        ]
+    );
+
+    let missing_forward = errors_doc_allow
+        .replace(
+            "    pending?; // yscope-linter: allow(errors-doc): the pending error\n",
+            "    // yscope-linter: allow(errors-doc-opaque): the pending error\n    pending?;\n",
+        )
+        .replace(
+            "    let cursor = store.open()?;\n",
+            "    // yscope-linter: allow(errors-doc-opaque): no site here\n    let cursor = \
+             store.load()?;\n",
+        );
+    write_file(&directory, "a.rs", &missing_forward);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [
+            "a.rs:7:1: DOC002 errors-doc: \"Forwards [`Store::open`]\" names a function whose \
+             errors `messages` never forwards",
+            "a.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc-opaque covers no \
+             finding on line 10; remove it",
+            "a.rs:10:30: DOC002 errors-doc: `messages` forwards errors from `load`, but `# \
+             Errors` does not list it; add \"* Forwards [`load`]'s return values on failure.\"",
+        ]
+    );
+}
+
+#[test]
+fn rewritten_sites_leave_unused_confirmations() {
+    let directory = test_directory("rewritten_sites_leave_unused_confirmations");
+    let confirmed = OPAQUE_SITES
+        .replace(
+            "    pending?;\n",
+            "    pending?; // yscope-linter: allow(errors-doc-opaque): the pending error\n",
+        )
+        .replace(
+            "        let doc = res?;\n",
+            "        // yscope-linter: allow(errors-doc-opaque): becomes `Error::Mongo`\n        \
+             let doc = res?;\n",
+        );
+    write_file(&directory, "a.rs", &confirmed);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        Vec::<String>::new()
+    );
+
+    let rewritten = confirmed.replace("let doc = res?;", "let doc = res.map_err(Error::Mongo)?;");
+    write_file(&directory, "a.rs", &rewritten);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [
+            "a.rs:13:9: LNT003 unused-suppression: this suppression of errors-doc-opaque covers \
+             no finding on line 14; remove it",
+        ]
+    );
+
+    let removed = confirmed.replace(
+        "    pending?; // yscope-linter: allow(errors-doc-opaque): the pending error\n",
+        "    drop(pending); // yscope-linter: allow(errors-doc-opaque): the pending error\n",
+    );
+    write_file(&directory, "a.rs", &removed);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["a.rs"], "")),
+        [
+            "a.rs:11:20: LNT003 unused-suppression: this suppression of errors-doc-opaque covers \
+             no finding on line 11; remove it",
+        ]
+    );
+}
+
+#[test]
+fn errors_doc_opaque_rejects_broad_suppressions() {
+    let directory = test_directory("errors_doc_opaque_rejects_broad_suppressions");
+    let placement = "put `// yscope-linter: allow(errors-doc-opaque): <reason>` on its own line \
+                     above the statement, or at the end of the line of the site";
+    let broad = format!(
+        "// yscope-linter: allow-file(errors-doc-opaque): reason\n{}",
+        OPAQUE_SITES
+            .replace(
+                "/// Streams the messages.\n",
+                "// yscope-linter: allow(errors-doc-opaque): reason\n/// Streams the messages.\n",
+            )
+            .replace(
+                "    pending?;\n",
+                "    // yscope-linter: allow-start(errors-doc-opaque): reason\n    pending?;\n    \
+                 // yscope-linter: allow-end(errors-doc-opaque)\n",
+            )
+            .replace(
+                "        let doc = res?;\n",
+                "        // yscope-linter: allow(DOC): reason\n        let doc = res?;\n",
+            )
+    );
+    write_file(&directory, "a.rs", &broad);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            format!(
+                "a.rs:1:1: LNT002 invalid-suppression: `allow-file` can't confirm \
+                 `errors-doc-opaque` (DOC005) sites, which are confirmed one statement at a time; \
+                 {placement}"
+            ),
+            format!(
+                "a.rs:2:1: LNT002 invalid-suppression: an `allow` in a fn's header can't confirm \
+                 `errors-doc-opaque` (DOC005) sites, which are confirmed one statement at a time; \
+                 {placement}, splitting a one-line fn first"
+            ),
+            format!(
+                "a.rs:13:5: LNT002 invalid-suppression: `allow-start` can't confirm \
+                 `errors-doc-opaque` (DOC005) sites, which are confirmed one statement at a time; \
+                 {placement}"
+            ),
+            OPAQUE_SITE_FINDINGS[0].replace("a.rs:11:12", "a.rs:14:12"),
+            format!(
+                "a.rs:15:5: LNT002 invalid-suppression: `allow-end` can't confirm \
+                 `errors-doc-opaque` (DOC005) sites, which are confirmed one statement at a time; \
+                 {placement}"
+            ),
+            "a.rs:17:9: LNT002 invalid-suppression: the set `DOC` doesn't name \
+             `errors-doc-opaque` (DOC005), whose sites are confirmed one statement at a time; \
+             name it by its name or code"
+                .to_owned(),
+            "a.rs:17:9: LNT003 unused-suppression: this suppression of comment-greedy-wrap, \
+             errors-doc, trait-params-doc, tuple-returns-doc, type-params-doc covers no finding \
+             on line 18; remove it"
+                .to_owned(),
+            OPAQUE_SITE_FINDINGS[1].replace("a.rs:13:22", "a.rs:18:22"),
+        ]
+    );
+    let output = run(&directory, &["--rule", "ORG", "a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+
+    write_file(
+        &directory,
+        "b.rs",
+        concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// Returns an error if:\n",
+            "///\n",
+            "/// * Forwards [`gone`]'s return values on failure.\n",
+            "fn load() -> Result<(), Error> { // yscope-linter: allow(DOC): the doc is generated\n",
+            "    Ok(())\n",
+            "}\n",
+        ),
+    );
+    assert_eq!(
+        stdout_lines(&run(&directory, &["b.rs"], "")),
+        [format!(
+            "b.rs:8:34: LNT002 invalid-suppression: the set `DOC` doesn't name \
+             `errors-doc-opaque` (DOC005), whose sites are confirmed one statement at a time, \
+             which an `allow` in a fn's header can't do; name the set's other rules instead \
+             (`DOC001`, `DOC002`, `DOC003`, `DOC004`, `DOC006`), and for each site, {placement}"
+        )]
+    );
+    let advised = fs::read_to_string(directory.join("b.rs"))
+        .expect("failed to read the test file")
+        .replace(
+            "allow(DOC)",
+            "allow(DOC001, DOC002, DOC003, DOC004, DOC006)",
+        );
+    write_file(&directory, "b.rs", &advised);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["b.rs"], "")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn broad_forms_naming_errors_doc_opaque_above_test_items_are_rejected_with_skip_tests() {
+    let directory = test_directory(
+        "broad_forms_naming_errors_doc_opaque_above_test_items_are_rejected_with_skip_tests",
+    );
+    write_file(
+        &directory,
+        "d.rs",
+        concat!(
+            "// yscope-linter: allow-file(DOC005): generated\n",
+            "#[cfg(test)]\n",
+            "mod tests {}\n",
+            "// yscope-linter: allow-start(DOC005): generated\n",
+            "#[test]\n",
+            "fn checks() {}\n",
+            "// yscope-linter: allow-end(DOC005)\n",
+        ),
+    );
+    for args in [&["d.rs"][..], &["--skip-tests", "d.rs"]] {
+        assert_eq!(
+            invalid_suppression_positions(&directory, args),
+            ["d.rs:1:1", "d.rs:4:1", "d.rs:7:1"],
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn errors_doc_opaque_selection_and_test_skipping() {
+    let directory = test_directory("errors_doc_opaque_selection_and_test_skipping");
+    write_file(&directory, "a.rs", OPAQUE_SITES);
+    for rule in ["errors-doc-opaque", "DOC005", "DOC"] {
+        assert_eq!(
+            stdout_lines(&run(&directory, &["--rule", rule, "a.rs"], "")),
+            OPAQUE_SITE_FINDINGS,
+            "{rule}"
+        );
+    }
+    let output = run(&directory, &["--rule", "errors-doc", "a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+
+    let test_fn = concat!(
+        "/// Checks.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// Returns an error if:\n",
+        "///\n",
+        "/// * [`E`] if the value is an error.\n",
+        "#[test]\n",
+        "fn checks(value: Result<(), E>) -> Result<(), E> {\n",
+        "    value?;\n",
+        "    Ok(())\n",
+        "}\n",
+    );
+    write_file(&directory, "b.rs", test_fn);
+    let site = "b.rs:10:10: DOC005 errors-doc-opaque: `value?` forwards the parameter `value`, \
+                which `errors-doc` can't attribute; confirm that `# Errors` documents its errors \
+                with `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or \
+                name its source, such as with `.map_err(..)`";
+    assert_eq!(stdout_lines(&run(&directory, &["b.rs"], "")), [site]);
+    assert_eq!(
+        stdout_lines(&run(&directory, &["--skip-tests=DOC005", "b.rs"], "")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        stdout_lines(&run(&directory, &["--skip-tests=errors-doc", "b.rs"], "")),
+        [site]
+    );
+}
+
+#[test]
+fn errors_doc_opaque_rejections_in_test_code_are_skipped_with_skip_tests() {
+    let directory =
+        test_directory("errors_doc_opaque_rejections_in_test_code_are_skipped_with_skip_tests");
+    write_file(
+        &directory,
+        "c.rs",
+        concat!(
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    fn helper() {\n",
+            "        // yscope-linter: allow-start(DOC005): generated\n",
+            "        g();\n",
+            "        // yscope-linter: allow-end(DOC005)\n",
+            "    }\n",
+            "}\n",
+            "// yscope-linter: allow(DOC): generated\n",
+            "#[test]\n",
+            "fn checks() {}\n",
+            "fn other() {\n",
+            "    // yscope-linter: allow-item(DOC005): generated\n",
+            "    fn nested() {}\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "impl S {\n",
+            "    // yscope-linter: allow-item(DOC005): generated\n",
+            "    fn f() {}\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "trait T {\n",
+            "    // yscope-linter: allow-item(DOC005): generated\n",
+            "    fn f() {}\n",
+            "}\n",
+            "impl S {\n",
+            "    #[test]\n",
+            "    fn t() {\n",
+            "        // yscope-linter: allow-item(DOC005): generated\n",
+            "        fn nested() {}\n",
+            "    }\n",
+            "}\n",
+            "trait U {\n",
+            "    #[test]\n",
+            "    fn t() {\n",
+            "        // yscope-linter: allow-item(DOC005): generated\n",
+            "        fn nested() {}\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    let all_rejections = [
+        "c.rs:4:9",
+        "c.rs:6:9",
+        "c.rs:9:1",
+        "c.rs:13:5",
+        "c.rs:18:5",
+        "c.rs:23:5",
+        "c.rs:29:9",
+        "c.rs:36:9",
+    ];
+    assert_eq!(
+        invalid_suppression_positions(&directory, &["c.rs"]),
+        all_rejections
+    );
+    for flag in ["--skip-tests=DOC005", "--skip-tests"] {
+        assert_eq!(
+            invalid_suppression_positions(&directory, &[flag, "c.rs"]),
+            ["c.rs:13:5"],
+            "{flag}"
+        );
+    }
+    assert_eq!(
+        invalid_suppression_positions(&directory, &["--skip-tests=errors-doc", "c.rs"]),
+        all_rejections
+    );
+
+    write_file(&directory, "src/lib.rs", "#[cfg(test)]\nmod tests;\n");
+    write_file(
+        &directory,
+        "src/tests.rs",
+        "// yscope-linter: allow-file(DOC005): generated\nfn f() {}\n",
+    );
+    assert_eq!(
+        invalid_suppression_positions(&directory, &["src/tests.rs"]),
+        ["src/tests.rs:1:1"]
+    );
+    assert_eq!(
+        invalid_suppression_positions(&directory, &["--skip-tests=DOC005", "src/tests.rs"]),
+        Vec::<String>::new()
     );
 }

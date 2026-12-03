@@ -8,6 +8,9 @@ use syn::parse::ParseStream;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 
+use crate::diagnostic::Position;
+use crate::syntax::span;
+
 /// How the body scanner treats a macro invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacroKind {
@@ -70,7 +73,8 @@ pub fn kind(mac: &syn::Macro) -> MacroKind {
 ///
 /// * [`MacroKind::Select`]: `[biased;] (pat = expr [, if cond] => body [,])* [else => body [,]]`.
 ///   The future expressions and guards are kept as expressions, the bodies as arm bodies, and the
-///   patterns are dropped.
+///   patterns are dropped. A body that starts with `{` ends at its closing brace, so a later arm's
+///   pattern, such as `()`, isn't parsed as a call of the block.
 /// * [`MacroKind::PatternTaking`]: an expression, a comma, a pattern and an optional `if` guard.
 ///   The expression and the guard are kept.
 /// * Every other kind: a comma-separated list of expressions, or else a block's statements.
@@ -159,6 +163,34 @@ pub fn has_try_operator(tokens: &TokenStream) -> bool {
     false
 }
 
+/// # Returns
+///
+/// Whether `mac` is a quasi-quoting macro, such as `quote!`, whose tokens are code it builds rather
+/// than code it runs.
+pub fn is_quasi_quote(mac: &syn::Macro) -> bool {
+    mac.path.segments.last().is_some_and(|segment| {
+        matches!(
+            segment.ident.to_string().as_str(),
+            "quote" | "quote_spanned" | "parse_quote" | "parse_quote_spanned"
+        )
+    })
+}
+
+/// # Returns
+///
+/// The positions of the postfix `?` in `tokens`, the ones that follow an identifier or a
+/// parenthesized or bracketed group, including in nested groups, in order. These don't count:
+///
+/// * A `?` after `=` or `,`, such as in `tracing::info!(id = ?id)`, which is a formatting sigil.
+/// * A `?` after `impl` or `dyn`, such as in `impl ?Sized`, which is a trait bound.
+/// * A `?` that ends a chain starting at a `#name` interpolation, such as in `#value?` or
+///   `#f(input)?`.
+pub fn try_operator_positions(tokens: &TokenStream) -> Vec<Position> {
+    let mut positions = Vec::new();
+    collect_try_operator_positions(tokens, &mut positions);
+    positions
+}
+
 /// Parses the branches of a `select!` invocation.
 ///
 /// # Returns
@@ -195,12 +227,65 @@ fn parse_select(input: ParseStream<'_>) -> syn::Result<(Vec<syn::Expr>, Vec<syn:
             }
         }
         let _: Token![=>] = input.parse()?;
-        arm_bodies.push(input.parse()?);
+        if input.peek(syn::token::Brace) {
+            let arm_block: syn::ExprBlock = input.parse()?;
+            arm_bodies.push(syn::Expr::Block(arm_block));
+        } else {
+            arm_bodies.push(input.parse()?);
+        }
         if input.peek(Token![,]) {
             let _: Token![,] = input.parse()?;
         }
     }
     Ok((exprs, arm_bodies))
+}
+
+/// Adds the positions of the postfix `?` in `tokens` to `positions`, as [`try_operator_positions`]
+/// describes.
+fn collect_try_operator_positions(tokens: &TokenStream, positions: &mut Vec<Position>) {
+    let mut previous: Option<TokenTree> = None;
+    let mut is_in_interpolation = false;
+    for token_tree in tokens.clone() {
+        match (&token_tree, &previous) {
+            (TokenTree::Punct(punct), Some(TokenTree::Ident(ident))) if punct.as_char() == '?' => {
+                let is_bound = ident == "impl" || ident == "dyn";
+                if !is_bound && !is_in_interpolation {
+                    positions.push(span::start_position(punct.span()));
+                }
+            }
+            (TokenTree::Punct(punct), Some(TokenTree::Group(group)))
+                if punct.as_char() == '?' && group.delimiter() != proc_macro2::Delimiter::Brace =>
+            {
+                if !is_in_interpolation {
+                    positions.push(span::start_position(punct.span()));
+                }
+            }
+            (TokenTree::Group(group), _) => {
+                collect_try_operator_positions(&group.stream(), positions);
+            }
+            _ => {}
+        }
+        is_in_interpolation = match (&token_tree, &previous) {
+            (TokenTree::Ident(_), Some(TokenTree::Punct(before))) if before.as_char() == '#' => {
+                true
+            }
+            (TokenTree::Ident(_), Some(TokenTree::Punct(before)))
+                if matches!(before.as_char(), '.' | ':') =>
+            {
+                is_in_interpolation
+            }
+            (TokenTree::Group(group), Some(TokenTree::Ident(_) | TokenTree::Group(_)))
+                if group.delimiter() != proc_macro2::Delimiter::Brace =>
+            {
+                is_in_interpolation
+            }
+            (TokenTree::Punct(punct), _) if matches!(punct.as_char(), '?' | '.' | ':') => {
+                is_in_interpolation
+            }
+            _ => false,
+        };
+        previous = Some(token_tree);
+    }
 }
 
 /// Parses the arguments of a pattern-taking macro such as `matches!`.
@@ -317,5 +402,58 @@ mod tests {
             let mac = macro_of(source_text);
             assert_eq!(has_try_operator(&mac.tokens), has_try, "{source_text}");
         }
+    }
+
+    #[test]
+    fn try_operator_positions_skip_bounds_and_interpolations() {
+        for (source_text, columns) in [
+            ("m!(load()?)", vec![10]),
+            ("m!(value?)", vec![9]),
+            ("m!(x[0]?)", vec![8]),
+            ("m!({ inner()? })", vec![13]),
+            ("m!(a? + b()?)", vec![5, 12]),
+            ("tracing::info!(id = ?id, \"x\")", vec![]),
+            ("tracing::info!(?id, \"x\")", vec![]),
+            ("m!(a, b)", vec![]),
+            ("m! { impl ?Sized for X {} }", vec![]),
+            ("m!(Box<dyn ?Sized>)", vec![]),
+            ("m!(#value? + #f(x))", vec![]),
+            ("m! { let v = #f(input)?; let w = #x.y[0]?; }", vec![]),
+            ("m!(#a, b?)", vec![9]),
+        ] {
+            let mac = macro_of(source_text);
+            let found: Vec<usize> = try_operator_positions(&mac.tokens)
+                .iter()
+                .map(|position| position.column)
+                .collect();
+            assert_eq!(found, columns, "{source_text}");
+        }
+    }
+
+    #[test]
+    fn quasi_quoting_macros_are_recognized_by_their_last_segment() {
+        for (source_text, expected) in [
+            ("quote::quote! { #x? }", true),
+            ("quote_spanned!(span => #x)", true),
+            ("syn::parse_quote!(T: ?Sized)", true),
+            ("vec![a]", false),
+        ] {
+            assert_eq!(
+                is_quasi_quote(&macro_of(source_text)),
+                expected,
+                "{source_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_arm_blocks_end_at_their_closing_brace() {
+        let mac = macro_of(
+            "select! { () = a() => { b().await?; } r = c() => { d(r)?; } () = &mut t, if x => { \
+             e().await?; } }",
+        );
+        let macro_body = parse_body(&mac, MacroKind::Select).expect("a parsable select");
+        assert_eq!(macro_body.arm_bodies.len(), 3);
+        assert_eq!(macro_body.exprs.len(), 4);
     }
 }

@@ -63,6 +63,38 @@ pub const ITEM_KEEPING_METHODS: [&str; 13] = [
     "boxed",
 ];
 
+/// Iterator, stream and `Result` methods whose closures receive the items or the value of their
+/// receiver, such as `.map(|item| ..)`. Messages call the values of such a closure's parameters
+/// items of the receiver.
+pub const ITEM_METHODS: [&str; 22] = [
+    "map",
+    "flat_map",
+    "then",
+    "and_then",
+    "filter",
+    "filter_map",
+    "find_map",
+    "map_while",
+    "scan",
+    "for_each",
+    "for_each_concurrent",
+    "try_for_each",
+    "try_for_each_concurrent",
+    "fold",
+    "try_fold",
+    "any",
+    "all",
+    "find",
+    "position",
+    "inspect",
+    "skip_while",
+    "take_while",
+];
+
+/// Iterator methods whose closure returns an `Option`, such as `.filter_map(..)`. A `?` in such a
+/// closure is no error site.
+pub const OPTION_CLOSURE_METHODS: [&str; 4] = ["filter_map", "find_map", "map_while", "scan"];
+
 /// The query builder fns of `sqlx`, with the type of the builder each one returns. A method called
 /// on a member's builder is qualified by that type, such as `QueryAs::fetch_one`.
 pub const BUILDER_FNS: [(&str, &str); 6] = [

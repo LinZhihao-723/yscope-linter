@@ -1978,4 +1978,309 @@ mod tests {
             Vec::<String>::new()
         );
     }
+
+    #[test]
+    fn forwarding_idioms_keep_their_forward_bullets() {
+        let bullets = ["Forwards [`load`]'s return values on failure."];
+        for body in [
+            "    match load() {\n        Err(Error::A) => Ok(()),\n        other => other,\n    }",
+            "    load().or_else(|e| {\n        if e.is_a() { Ok(()) } else { Err(e) }\n    \
+             })?;\n    Ok(())",
+            "    let r: Result<(), Error> = load();\n    r?;\n    Ok(())",
+            "    let r = load();\n    let s = r;\n    s?;\n    Ok(())",
+        ] {
+            assert_eq!(
+                checked(&subject(&bullets, body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn awaited_async_blocks_forward_their_calls() {
+        assert_eq!(
+            checked(&subject(
+                &[],
+                "    async { load().await?; Ok(()) }.await?;\n    Ok(())"
+            )),
+            [
+                "8:25: `subject` forwards errors from `load`, but `# Errors` does not list it; \
+                 add \"* Forwards [`load`]'s return values on failure.\""
+            ]
+        );
+        for (body, column) in [
+            (
+                "    let result = async { load().await?; Ok(()) }.await;\n    result",
+                38,
+            ),
+            (
+                "    let result = (|| { load()?; Ok(()) })();\n    result.context(\"x\")",
+                30,
+            ),
+        ] {
+            assert_eq!(
+                checked(&subject(&[], body)),
+                [format!(
+                    "8:{column}: `subject` forwards errors from `load`, but `# Errors` does not \
+                     list it; add \"* Forwards [`load`]'s return values on failure.\""
+                )],
+                "`{body}`"
+            );
+            assert_eq!(
+                all_findings(&subject(
+                    &["Forwards [`load`]'s return values on failure."],
+                    body
+                )),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn err_bindings_under_anyhow_contexts_keep_the_forward_of_the_matched_call() {
+        for body in [
+            "    if let Err(e) = load() {\n        return Err(e.context(\"x\"));\n    }\n    \
+             Ok(())",
+            "    match load() {\n        Err(e) => Err(e).with_context(|| \"x\"),\n        Ok(v) \
+             => Ok(v),\n    }",
+            "    match load() {\n        Err(e @ Error::A(_)) => return Err(e),\n        _ => \
+             {}\n    }\n    Ok(())",
+        ] {
+            assert_eq!(
+                all_findings(&subject(
+                    &["Forwards [`load`]'s return values on failure."],
+                    body
+                )),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn relaxations_beside_opaque_sites_are_unchanged() {
+        assert_eq!(
+            checked(&subject(
+                &["[`tokio::task::JoinError`] if the task panics."],
+                "    handle.await?;\n    Ok(())"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &[
+                    "[`Error::A`] if a.",
+                    "Forwards [`send`]'s return values on failure.",
+                ],
+                "    send().map_err(to_status)?;\n    Ok(())"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &["Forwards [`foo`]'s return values on failure."],
+                "    let r = Wrapper { inner: foo() };\n    r.inner?;\n    Ok(())"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Archive`] if the archive is missing."],
+                "    match load() {\n        Err(e) => Err(e.in_archive(1)),\n        Ok(v) => \
+                 Ok(v),\n    }"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &["Forwards [`mentioned`]'s return values on failure."],
+                "    let f = mentioned;\n    cursor.map(|r| {\n        r?;\n        Ok(())\n    \
+                 });\n    Ok(())"
+            )),
+            [
+                "7:1: \"Forwards [`mentioned`]\" names a function whose errors `subject` never \
+                 forwards"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if a."],
+                "    Err(self.err.clone())"
+            )),
+            Vec::<String>::new()
+        );
+        let cloned_field_into = format!(
+            "{}fn other() {{\n    helper();\n}}\n",
+            subject(
+                &["Forwards [`helper`]'s return values on failure."],
+                "    Err(self.err.clone().into())"
+            )
+        );
+        assert_eq!(checked(&cloned_field_into), Vec::<String>::new());
+    }
+
+    #[test]
+    fn opaque_sites_in_awaited_async_blocks_relax_nothing() {
+        let tail_awaited = format!(
+            "{}fn other() {{\n    helper();\n}}\n",
+            subject(
+                &["Forwards [`helper`]'s return values on failure."],
+                "    async {\n        pending?;\n        Ok(())\n    }\n    .await"
+            )
+        );
+        assert_eq!(
+            checked(&tail_awaited),
+            [
+                "7:1: \"Forwards [`helper`]\" names a function whose errors `subject` never \
+                 forwards"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if a."],
+                "    async {\n        pending.map_err(to_error)?;\n        Ok(())\n    }\n    \
+                 .await"
+            )),
+            [
+                "7:1: [`Error::A`] is documented, but `subject` never returns it directly; if a \
+                 callee returns it, write \"* Forwards [`callee`]'s return values on failure.\" \
+                 instead, or remove the bullet"
+            ]
+        );
+    }
+
+    #[test]
+    fn forwarding_idioms_and_literal_errors_affect_reverse_checks() {
+        let stale_helper =
+            "7:1: \"Forwards [`helper`]\" names a function whose errors `subject` never forwards";
+        assert_eq!(
+            checked(&subject(
+                &["Forwards [`helper`]'s return values on failure."],
+                "    let t = quote::quote! { let v = #f(input)?; };\n    helper;\n    Ok(())"
+            )),
+            [stale_helper]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                "    let r: Result<u8, Error> = read();\n    r?;\n    Ok(())"
+            )),
+            [
+                "9:6: `subject` forwards errors from `read`, but `# Errors` does not list it; add \
+                 \"* Forwards [`read`]'s return values on failure.\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if a."],
+                "    x.ok_or_else(|| 0)?;\n    Ok(())"
+            )),
+            [
+                "7:1: [`Error::A`] is documented, but `subject` never returns it directly; if a \
+                 callee returns it, write \"* Forwards [`callee`]'s return values on failure.\" \
+                 instead, or remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if a."],
+                "    Err(\"boom\".to_owned())"
+            )),
+            [
+                "7:1: [`Error::A`] is documented, but `subject` never returns it directly; if a \
+                 callee returns it, write \"* Forwards [`callee`]'s return values on failure.\" \
+                 instead, or remove the bullet"
+            ]
+        );
+        let bullet_less = "/// Does things.\n///\n/// # Errors\n///\n/// Fails with a unit error \
+                           if `a` is set.\nfn subject() -> Result<(), ()> {\n    if a {\n        \
+                           return Err(());\n    }\n    Ok(())\n}\n";
+        assert_eq!(
+            all_findings(bullet_less),
+            [
+                "5:1: start the `# Errors` section with \"Returns an error if:\" followed by one \
+                 bullet per error"
+            ]
+        );
+    }
+
+    #[test]
+    fn for_loop_bindings_hide_an_outer_call_binding() {
+        assert_eq!(
+            checked(&subject(
+                &[],
+                "    let r = open();\n    drop(r);\n    for r in rx {\n        r?;\n    }\n    \
+                 Ok(())"
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn err_bindings_passed_on_in_nested_branches_forward_the_matched_call() {
+        for (arm, position) in [
+            (
+                "Err(e) => {\n            if eof {\n                return Err(e);\n            \
+                 }\n            Ok(())\n        }",
+                "8:11",
+            ),
+            ("Err(e) => if eof { Err(e) } else { Ok(()) },", "8:11"),
+            (
+                "Err(e) => match e.hint {\n            Some(_) => Ok(()),\n            None => \
+                 Err(e),\n        },",
+                "8:11",
+            ),
+            (
+                "Err(e) => {\n            if eof {\n                Err(e)?;\n            \
+                 }\n            Ok(())\n        }",
+                "12:23",
+            ),
+        ] {
+            let body =
+                format!("    match parse() {{\n        Ok(p) => Ok(p),\n        {arm}\n    }}");
+            assert_eq!(
+                checked(&subject(&[], &body)),
+                [format!(
+                    "{position}: `subject` forwards errors from `parse`, but `# Errors` does not \
+                     list it; add \"* Forwards [`parse`]'s return values on failure.\""
+                )],
+                "`{arm}`"
+            );
+            assert_eq!(
+                checked(&subject(
+                    &["Forwards [`parse`]'s return values on failure."],
+                    &body
+                )),
+                Vec::<String>::new(),
+                "`{arm}`"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_helpers_building_ok_or_errors_need_a_bullet_for_their_error_type() {
+        for body in [
+            "    let v = x.ok_or_else(|| errors::transport(\"closed\"))?;\n    Ok(())",
+            "    let v = x.ok_or_else(|| {\n        log();\n        \
+             errors::transport(\"closed\")\n    })?;\n    Ok(())",
+            "    let v = x.ok_or(errors::transport(\"closed\"))?;\n    Ok(())",
+        ] {
+            assert_eq!(
+                checked(&subject(&[], body)),
+                [
+                    "8:15: `subject` returns the [`Error`] that `errors::transport` builds, but \
+                     `# Errors` has no bullet for it; add a bullet for the variant \
+                     `errors::transport` builds, or \"* [`Error`] if ...\""
+                ],
+                "`{body}`"
+            );
+            assert_eq!(
+                checked(&subject(&["[`Error`] if the channel is closed."], body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
 }
