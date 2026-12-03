@@ -665,7 +665,8 @@ struct Callee {
     passed_scopes: Vec<PassedScope>,
 
     /// What the declared return type of the called fn tells, as [`BodyScanner::path_return`] and
-    /// [`BodyScanner::self_method_return`] find it.
+    /// [`BodyScanner::self_method_return`] find it, or no `Result` for a call of a variant or a
+    /// tuple struct, as [`BodyScanner::path_callee`] decides.
     declared_return: DeclaredReturn,
 }
 
@@ -791,6 +792,10 @@ struct BoundName {
     /// What the future runs whose result the name is bound to, such as the `r` of an `Ok(r)`
     /// pattern on a timeout, as [`BodyScanner::timed_out_result`] finds it.
     task_result: Option<TaskSource>,
+
+    /// The call whose `Result` the name is bound to, such as the `r` of an `r => ..` arm of a
+    /// `match` on a call, as [`BodyScanner::arm_bound_names`] finds it.
+    call_binding: Option<CallBinding>,
 }
 
 /// The bindings of one name, as [`BodyScanner`] keeps them.
@@ -2399,26 +2404,15 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Classifies the arm bodies of `expr_match`, whose value leaves the fn at `site`, with the
-    /// names that each arm's pattern binds. In a `match` on a call or on a variable bound to one,
-    /// the binding of a catch-all arm such as `r => r` is bound to the call, unless an earlier arm
-    /// catches every error, as [`catches_every_error`] decides.
+    /// names that each arm's pattern binds, as [`Self::arm_bound_names`] finds them.
     fn classify_match_value(&mut self, expr_match: &syn::ExprMatch, site: Site) {
-        let scrutinee_binding = self.scrutinee_binding(&expr_match.expr);
         for (arm_index, arm) in expr_match.arms.iter().enumerate() {
-            let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
+            let bound_names = self.arm_bound_names(expr_match, arm_index);
             let err_bindings = self
                 .err_binding_call(&arm.pat, &expr_match.expr)
                 .into_iter()
                 .collect();
-            let is_reached_by_errors =
-                !expr_match.arms[..arm_index].iter().any(catches_every_error);
-            let kept_binding = catch_all_binding(&arm.pat)
-                .filter(|_| is_reached_by_errors)
-                .zip(scrutinee_binding.clone());
             self.with_bound_names(bound_names, |body_scanner| {
-                if let Some((binding, call_binding)) = kept_binding {
-                    body_scanner.call_bindings.insert(binding, call_binding);
-                }
                 body_scanner.with_err_bindings(err_bindings, true, |body_scanner| {
                     body_scanner.classify_fallible(&arm.body, site);
                 });
@@ -3344,6 +3338,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                             name: bound_name.name,
                             origin: UNTRACED_ORIGIN.to_owned(),
                             task_result: None,
+                            call_binding: None,
                         }
                     } else {
                         bound_name
@@ -4306,6 +4301,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A call of the scanned fn's own name is recursive if the path is unqualified and the
     ///   scanned fn is a free fn. If the path's qualifier is a name of `Self`,
     ///   [`Self::self_call_recursion`] decides.
+    /// * A call of a variant or a tuple struct, as [`variant_spellings`] decides, whose value isn't
+    ///   a future that the fn runs, returns no `Result`, so a plain value of it leaves nothing. Any
+    ///   other path's return is resolved by [`Self::path_return`].
     ///
     /// # Returns
     ///
@@ -4329,6 +4327,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
             };
         }
         let last_segment = path.segments.last()?;
+        let declared_return = if !is_future
+            && callee_path.form == CallForm::Path
+            && variant_spellings(symbol_path).is_some()
+        {
+            DeclaredReturn::NotResult
+        } else {
+            self.path_return(path, is_future)
+        };
         let recursion = if symbol_path.last() == self.fn_item.name {
             match symbol_path.qualifier() {
                 None if !self.fn_item.is_associated => Recursion::Certain,
@@ -4345,7 +4351,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(last_segment.ident.span()),
             recursion,
             passed_scopes: Vec::new(),
-            declared_return: self.path_return(path, is_future),
+            declared_return,
         })
     }
 
@@ -4659,7 +4665,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Spells a call to `path` if it calls a constructor:
     ///
-    /// * An upper camel case last segment other than `Ok`, `Some` and `Err` is that tuple variant.
+    /// * A variant or a tuple struct, as [`variant_spellings`] decides, is that value.
     /// * `T::ctor` with an upper camel case `T` other than a name of `Self` is the type `T`, with
     ///   `T::Ctor` in upper camel case and `T::ctor` itself as alternative spellings.
     ///
@@ -4668,10 +4674,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// The spellings of the value the call builds, or [`None`] if `path` is no constructor.
     fn constructor_spellings(&self, path: &SymbolPath) -> Option<Spellings> {
         if is_upper_camel_case(path.last()) {
-            if is_transparent_wrapper(path) {
-                return None;
-            }
-            return Some(Spellings::of_error(path.clone(), path.parent()));
+            return variant_spellings(path);
         }
         if !self.is_type_constructor_path(path) {
             return None;
@@ -5536,7 +5539,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// diverges. Examples:
     ///
     /// * `match load() { Err(e @ Error::Fatal) => return Err(e), r => r }` keeps the `Result`, with
-    ///   [`catch_all_binding`] as `kept_binding`.
+    ///   [`whole_value_binding`] as `kept_binding`.
     /// * `match load() { Ok(v) => return Ok(v), Err(e) => e }` keeps the error, with
     ///   [`err_binding`] as `kept_binding`.
     ///
@@ -5745,9 +5748,41 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     name,
                     origin: origin.clone(),
                     task_result,
+                    call_binding: None,
                 }
             })
             .collect()
+    }
+
+    /// Finds the names that the pattern of the arm of `expr_match` at `arm_index` binds, as
+    /// [`Self::pattern_bound_names`] finds them. In a `match` on a call or on a variable bound to
+    /// one, as [`Self::scrutinee_binding`] finds it, the name that binds the whole value, as
+    /// [`whole_value_binding`] finds it, is bound to the call too, unless an earlier arm catches
+    /// every error, as [`catches_every_error`] decides.
+    ///
+    /// # Returns
+    ///
+    /// The names, or none if `expr_match` has no arm at `arm_index`.
+    fn arm_bound_names(&self, expr_match: &syn::ExprMatch, arm_index: usize) -> Vec<BoundName> {
+        let Some((arm, earlier_arms)) = expr_match
+            .arms
+            .get(..=arm_index)
+            .and_then(<[syn::Arm]>::split_last)
+        else {
+            return Vec::new();
+        };
+        let mut bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
+        if earlier_arms.iter().any(catches_every_error) {
+            return bound_names;
+        }
+        if let Some(binding) = whole_value_binding(&arm.pat)
+            && let Some(bound_name) = bound_names
+                .iter_mut()
+                .find(|bound_name| bound_name.name == binding)
+        {
+            bound_name.call_binding = self.scrutinee_binding(&expr_match.expr);
+        }
+        bound_names
     }
 
     /// Finds the name that the `Ok(name)` pattern `pat` binds to the result of the future that the
@@ -5799,8 +5834,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Runs `visit` with the earlier bindings of the names of `bound_names` hidden and each name
-    /// bound to a value of its origin, and to the result of what its future runs if it has one, as
-    /// [`Self::bind_task_result`] binds it, and restores the earlier bindings afterwards.
+    /// bound to a value of its origin, to the result of what its future runs if it has one, as
+    /// [`Self::bind_task_result`] binds it, and to its call if it has one, like a `let` binding of
+    /// the call, and restores the earlier bindings afterwards.
     fn with_bound_names(&mut self, bound_names: Vec<BoundName>, visit: impl FnOnce(&mut Self)) {
         let hidden: Vec<(String, NameBindings)> = bound_names
             .into_iter()
@@ -5810,6 +5846,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     .insert(bound_name.name.clone(), bound_name.origin);
                 if let Some(task) = bound_name.task_result {
                     self.bind_task_result(bound_name.name.clone(), task, BoundAdaptor::None);
+                }
+                if let Some(call_binding) = bound_name.call_binding {
+                    self.call_bindings
+                        .insert(bound_name.name.clone(), call_binding);
                 }
                 (bound_name.name, bindings)
             })
@@ -6005,8 +6045,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// * An `Err(binding)` arm, also with a guard, forwards the call as [`Self::forward_binding`]
     ///   describes, or maps its error as [`Self::wrap_binding`] describes.
-    /// * A catch-all `result => result?` arm forwards a call whose callee the scan can name, and
-    ///   its `?` records nothing itself.
+    /// * A catch-all `result => result?` arm forwards a call whose callee the scan can name, also
+    ///   after an arm that catches every error, and its `?` records nothing itself, though
+    ///   [`Self::arm_bound_names`] binds `result` to the call.
     fn match_forwarding(&mut self, expr_match: &syn::ExprMatch) {
         let scrutinee = &*expr_match.expr;
         for arm in &expr_match.arms {
@@ -6234,7 +6275,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 call_binding
             };
             self.call_bindings.insert(name, call_binding);
-        } else if let Some(call_binding) = self.kept_binding_match_call(init, catch_all_binding) {
+        } else if let Some(call_binding) = self.kept_binding_match_call(init, whole_value_binding) {
             self.call_bindings.insert(name, call_binding);
         } else if let Some(call_binding) = self.kept_binding_match_call(init, err_binding) {
             let err_binding = ErrBinding {
@@ -6625,6 +6666,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         name,
                         origin: UNTRACED_ORIGIN.to_owned(),
                         task_result: None,
+                        call_binding: None,
                     })
                     .collect()
             },
@@ -6897,6 +6939,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
                 name,
                 origin: origin.clone(),
                 task_result: None,
+                call_binding: None,
             })
             .collect();
         self.with_bound_names(bound_names, |body_scanner| {
@@ -6911,7 +6954,9 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         {
             self.try_operand_texts.insert(question_position, text);
         }
-        self.classify_fallible(&expr_try.expr, Site::Try { question_position });
+        if !self.forwarded_sites.contains(&question_position) {
+            self.classify_fallible(&expr_try.expr, Site::Try { question_position });
+        }
         syn::visit::visit_expr_try(self, expr_try);
     }
 
@@ -6939,15 +6984,16 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         syn::visit::visit_expr_return(self, expr_return);
     }
 
-    /// Visits each arm with the callee that its `Err(binding)` pattern binds, if any.
+    /// Visits each arm with the names that its pattern binds, as [`Self::arm_bound_names`] finds
+    /// them, and with the callee that its `Err(binding)` pattern binds, if any.
     fn visit_expr_match(&mut self, expr_match: &'node syn::ExprMatch) {
         self.match_forwarding(expr_match);
         for attr in &expr_match.attrs {
             self.visit_attribute(attr);
         }
         self.visit_expr(&expr_match.expr);
-        for arm in &expr_match.arms {
-            let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
+        for (arm_index, arm) in expr_match.arms.iter().enumerate() {
+            let bound_names = self.arm_bound_names(expr_match, arm_index);
             let err_bindings = self
                 .err_binding_call(&arm.pat, &expr_match.expr)
                 .into_iter()
@@ -8240,6 +8286,7 @@ fn closure_bound_names(closure: &syn::ExprClosure, param_origin: Option<&str>) -
                 name,
                 origin,
                 task_result: None,
+                call_binding: None,
             }
         })
         .collect()
@@ -8618,6 +8665,17 @@ fn macro_position(mac: &syn::Macro) -> Position {
     )
 }
 
+/// Spells a call to `path` if it calls a tuple variant or a tuple struct: its last segment is in
+/// upper camel case, and it isn't `Ok`, `Some` or `Err`.
+///
+/// # Returns
+///
+/// The spellings of the value the call builds, or [`None`] if `path` is no such call.
+fn variant_spellings(path: &SymbolPath) -> Option<Spellings> {
+    (is_upper_camel_case(path.last()) && !is_transparent_wrapper(path))
+        .then(|| Spellings::of_error(path.clone(), path.parent()))
+}
+
 /// # Returns
 ///
 /// Whether `path` is `Ok`, `Some` or `Err`, whose value wraps their argument.
@@ -8815,14 +8873,39 @@ fn peel_pat_type(pat: &syn::Pat) -> &syn::Pat {
 
 /// # Returns
 ///
-/// The name bound by a catch-all `binding` pattern, without a subpattern or a guard, or [`None`]
-/// for any other pattern.
-fn catch_all_binding(pat: &syn::Pat) -> Option<String> {
+/// The name that `pat` binds to the whole matched value, also under a match guard: `binding`, also
+/// `mut` or `ref`, or `binding @ subpattern` unless the subpattern matches only `Ok` values, as
+/// [`is_ok_only_pattern`] decides. [`None`] for any other pattern.
+fn whole_value_binding(pat: &syn::Pat) -> Option<String> {
     match pat {
-        syn::Pat::Ident(pat_ident) if pat_ident.subpat.is_none() => {
+        syn::Pat::Guard(pat_guard) => whole_value_binding(&pat_guard.pat),
+        syn::Pat::Paren(pat_paren) => whole_value_binding(&pat_paren.pat),
+        syn::Pat::Ident(pat_ident)
+            if pat_ident
+                .subpat
+                .as_ref()
+                .is_none_or(|(_, subpat)| !is_ok_only_pattern(subpat)) =>
+        {
             Some(pat_ident.ident.to_string())
         }
         _ => None,
+    }
+}
+
+/// # Returns
+///
+/// Whether `pat` matches only `Ok` values: an `Ok(..)` pattern, also in parentheses, or an
+/// or-pattern of only those.
+fn is_ok_only_pattern(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Paren(pat_paren) => is_ok_only_pattern(&pat_paren.pat),
+        syn::Pat::Or(pat_or) => pat_or.cases.iter().all(is_ok_only_pattern),
+        syn::Pat::TupleStruct(pat_tuple_struct) => pat_tuple_struct
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Ok"),
+        _ => false,
     }
 }
 
@@ -13627,6 +13710,133 @@ mod tests {
     }
 
     #[test]
+    fn uses_of_a_whole_value_arm_binding_forward_the_matched_call() {
+        let in_match = |arm: &str| {
+            subject(&format!(
+                "match write() {{\nErr(e) if e.is_pipe() => {{}}\n{arm}\n}}\nOk(())"
+            ))
+        };
+        for (arm, expected) in [
+            (
+                "r => { r.map_err(Failure::Local)?; }",
+                "4:33 either write Failure::Local",
+            ),
+            (
+                "r => r.map_err(Failure::Local)?,",
+                "4:31 either write Failure::Local",
+            ),
+            (
+                "r => { r.context(\"writing\")?; }",
+                "4:28 forward write in context",
+            ),
+            ("r => { r?; }", "4:9 forward write"),
+            ("r => return r,", "2:7 forward write"),
+            ("r => { let o = r; o?; }", "4:20 forward write"),
+            (
+                "mut r => { r.map_err(Failure::Local)?; }",
+                "4:37 either write Failure::Local",
+            ),
+            (
+                "(r) => { r.map_err(Failure::Local)?; }",
+                "4:35 either write Failure::Local",
+            ),
+            (
+                "r if c => { r.map_err(Failure::Local)?; }",
+                "4:38 either write Failure::Local",
+            ),
+            (
+                "r @ Err(_) => { r.map_err(Failure::Local)?; }",
+                "4:42 either write Failure::Local",
+            ),
+            (
+                "r @ _ => { r.map_err(Failure::Local)?; }",
+                "4:37 either write Failure::Local",
+            ),
+            ("ref r => { r.clone()?; }", "4:21 forward write"),
+            (
+                "r @ (Ok(_) | Err(_)) => { r.map_err(Failure::Local)?; }",
+                "4:52 either write Failure::Local",
+            ),
+        ] {
+            let source_text = in_match(arm);
+            assert_eq!(
+                positioned_obligations_of(&source_text),
+                [expected],
+                "`{arm}`"
+            );
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{arm}`");
+        }
+        let source_text = subject(
+            "let r = load();\nmatch r {\nErr(e) if e.is_pipe() => {}\nr => { \
+             r.map_err(Failure::Local)?; }\n}\nOk(())",
+        );
+        assert_eq!(obligations_of(&source_text), ["either load Failure::Local"]);
+        let source_text = subject(
+            "match write().await {\nErr(e) if e.is_pipe() => {}\nr => { r.context(\"x\")?; \
+             }\n}\nOk(())",
+        );
+        assert_eq!(obligations_of(&source_text), ["forward write in context"]);
+    }
+
+    #[test]
+    fn arm_bindings_that_bind_no_call_keep_their_uses_as_written() {
+        for (body, expected) in [
+            (
+                "match write() {\nr @ Ok(_) => { r.map_err(Failure::Local)?; }\nErr(_) => \
+                 {}\n}\nOk(())",
+                &["direct Failure::Local"][..],
+            ),
+            (
+                "match write() {\nr @ (Ok(1) | Ok(2)) => { r.map_err(Failure::Local)?; }\n_ => \
+                 {}\n}\nOk(())",
+                &["direct Failure::Local"],
+            ),
+            (
+                "match write() {\nErr(_) => {}\nr => { r.map_err(Failure::Local)?; }\n}\nOk(())",
+                &["direct Failure::Local"],
+            ),
+            (
+                "match (self.f)() {\nErr(e) if e.is_pipe() => {}\nr => { \
+                 r.map_err(Failure::Local)?; }\n}\nOk(())",
+                &["direct Failure::Local"],
+            ),
+            (
+                "match write() {\nErr(e) if e.is_pipe() => {}\nr => { let r = flush(); r?; \
+                 }\n}\nOk(())",
+                &["forward flush"],
+            ),
+            (
+                "if let r = write() { r.map_err(Failure::Local)?; }\nOk(())",
+                &["direct Failure::Local"],
+            ),
+        ] {
+            assert_eq!(obligations_of(&subject(body)), expected, "`{body}`");
+        }
+        let source_text = subject(
+            "match write() {\nErr(e) if e.is_pipe() => {}\nmut r => { r = flush(); r?; \
+             }\n}\nOk(())",
+        );
+        assert_eq!(obligations_of(&source_text), Vec::<String>::new());
+        assert_eq!(sites_of(&source_text), ["4:26"]);
+    }
+
+    #[test]
+    fn plain_question_mark_arms_forward_once_at_the_scrutinee() {
+        for body in [
+            "match write() {\nErr(e) if e.is_pipe() => {}\nr => r?,\n}\nOk(())",
+            "match write() {\nErr(_) => {}\nr => r?,\n}\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(
+                positioned_obligations_of(&source_text),
+                ["2:7 forward write"],
+                "`{body}`"
+            );
+            assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
+        }
+    }
+
+    #[test]
     fn catch_all_arms_after_an_arm_catching_every_error_bind_no_call() {
         for (body, expected) in [
             ("match load() { Err(_) => Ok(()), r => r }", &[][..]),
@@ -15601,6 +15811,84 @@ mod tests {
         ] {
             assert_eq!(
                 unresolved_values_of(&subject(body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn variant_and_tuple_struct_closure_values_build_values() {
+        for body in [
+            "retry(|| Error::NotFound(id))",
+            "retry(|| Self::NotFound(id))",
+            "retry(|| NotFound(id))",
+            "retry(|| Wrapper(id))",
+            "retry(|| Error::Bad { id })",
+            "retry(|| { return Error::NotFound(id); })",
+            "retry(|| async move { Ctx::Job(id) })",
+            "retry(|| if c { Ctx::Job(id) } else { return Ctx::Idle; })",
+            "let make = || Error::NotFound(id);\nretry(make)",
+            "retry(|| Ctx::Job(id))?;\nOk(())",
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), ["forward retry"], "`{body}`");
+            assert_eq!(
+                unresolved_values_of(&source_text),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+        assert_eq!(
+            obligations_of(&subject("let make = || Error::NotFound(id);\nOk(())")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            obligations_of(&subject("retry(|| Ctx::Job(id)).map_err(Error::Wrap)")),
+            ["either retry Error::Wrap"]
+        );
+    }
+
+    #[test]
+    fn constructor_fns_and_variants_outside_closure_values_stay_calls() {
+        for (body, expected) in [
+            ("retry(|| Error::not_found(id))", "forward Error::not_found"),
+            ("retry(|| Ctx::new(id))", "forward Ctx::new"),
+            (
+                "retry(|| Box::new(Error::NotFound(id)))",
+                "forward Error::NotFound",
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(
+                obligations_of(&source_text),
+                ["forward retry", expected],
+                "`{body}`"
+            );
+            assert_eq!(unresolved_values_of(&source_text), [expected], "`{body}`");
+        }
+        let generic = "fn subject<T>() -> Result<(), Error> {\nretry(|| T::Build(id))\n}";
+        assert_eq!(unresolved_values_of(generic), ["forward Build"]);
+        for (body, expected) in [
+            ("Step::Load(id)?;\nOk(())", &["forward Step::Load"][..]),
+            ("Step::Load(id)", &["forward Step::Load"]),
+            (
+                "retry(|| Step::Load(id).map_err(Error::Wrap))",
+                &["forward retry", "either Step::Load Error::Wrap"],
+            ),
+            (
+                "retry(|| async move { Step::Load(id).await })",
+                &["forward retry", "forward Step::Load"],
+            ),
+            (
+                "retry(|| Err(Error::NotFound(id)))",
+                &["forward retry", "direct Error::NotFound"],
+            ),
+        ] {
+            let source_text = subject(body);
+            assert_eq!(obligations_of(&source_text), expected, "`{body}`");
+            assert_eq!(
+                unresolved_values_of(&source_text),
                 Vec::<String>::new(),
                 "`{body}`"
             );

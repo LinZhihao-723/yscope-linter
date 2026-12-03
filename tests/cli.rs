@@ -2147,3 +2147,154 @@ fn a_callee_takes_one_bullet_and_anyhow_fns_take_no_as_clause() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout_lines(&output), Vec::<String>::new());
 }
+
+#[test]
+fn issue_examples_of_constructor_closures_catch_all_arms_and_fns_that_cant_fail() {
+    let directory = test_directory(
+        "issue_examples_of_constructor_closures_catch_all_arms_and_fns_that_cant_fail",
+    );
+    write_file(
+        &directory,
+        "closure_variant.rs",
+        concat!(
+            "pub enum Error { NotFound(u64) }\n",
+            "\n",
+            "/// Waits.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::NotFound`] if the job is missing.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`wait`]'s errors.\n",
+            "pub fn run(id: u64) -> Result<(), Error> {\n",
+            "    wait(|| Error::NotFound(id))\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &directory,
+        "catch_all.rs",
+        concat!(
+            "/// Runs.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`write`]'s errors, as [`Failure::Local`].\n",
+            "fn e() -> Result<(), Failure> {\n",
+            "    match write() {\n",
+            "        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),\n",
+            "        result => result.map_err(Failure::Local)?,\n",
+            "    }\n",
+            "    Ok(())\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &directory,
+        "unit.rs",
+        concat!(
+            "/// Fails the job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`update`]'s errors.\n",
+            "pub async fn fail(msg: String) {\n",
+            "    if let Err(e) = update(&msg).await {\n",
+            "        tracing::error!(error = ?e, \"failed\");\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &directory,
+        &[
+            "--rule",
+            "errors-doc",
+            "--rule",
+            "errors-doc-opaque",
+            "closure_variant.rs",
+            "catch_all.rs",
+            "unit.rs",
+        ],
+        "",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "unit.rs:3:1: DOC002 errors-doc: `fail` returns nothing, so it can't fail; remove its \
+             `# Errors` section"
+        ]
+    );
+}
+
+#[test]
+fn suppressions_of_constructor_closure_values_are_unused() {
+    let directory = test_directory("suppressions_of_constructor_closure_values_are_unused");
+    let source_text = concat!(
+        "/// Waits.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`wait`]'s errors.\n",
+        "pub fn run(id: u64) -> Result<(), Error> {\n",
+        "    // yscope-linter: allow(errors-doc): a variant can't fail.\n",
+        "    wait(|| Error::NotFound(id))\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc covers no \
+             finding on line 10; remove it"
+        ]
+    );
+}
+
+#[test]
+fn fn_header_allow_covers_the_stale_section_of_a_fn_that_cant_fail() {
+    let directory =
+        test_directory("fn_header_allow_covers_the_stale_section_of_a_fn_that_cant_fail");
+    let source_text = concat!(
+        "/// Fails the job.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`update`]'s errors.\n",
+        "// yscope-linter: allow(errors-doc): the section is kept for the trait's readers.\n",
+        "pub fn fail(msg: String) {\n",
+        "    log(&msg);\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+    let unsuppressed: String = source_text
+        .split_inclusive('\n')
+        .filter(|line| !line.contains("yscope-linter: allow"))
+        .collect();
+    write_file(&directory, "a.rs", &unsuppressed);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:3:1: DOC002 errors-doc: `fail` returns nothing, so it can't fail; remove its `# \
+             Errors` section"
+        ]
+    );
+}

@@ -16,6 +16,32 @@ pub enum DeclaredReturn {
     Unknown,
 }
 
+/// How a return type that can't carry an error ends the fn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorFreeReturn {
+    /// The fn returns `()`, or a future of `()`.
+    Nothing,
+
+    /// The fn never returns, as `!` tells, or returns a future that never completes.
+    Never,
+}
+
+/// Decides whether the return type `output` of a fn can't carry an error, by its syntax alone: no
+/// return type and `()` return nothing, `!` never returns, and an `impl Future` whose `Output` is
+/// one of these, as [`impl_future_output`] finds it, ends as that output does. An `async fn` has no
+/// return type of its own, so its output is told the same way.
+///
+/// # Returns
+///
+/// How the fn ends, or [`None`] if the return type may carry an error, such as a `Result`, an
+/// `Option`, an alias of `()`, a boxed future or an `impl Future` without an `Output`.
+pub fn error_free_return(output: &syn::ReturnType) -> Option<ErrorFreeReturn> {
+    match output {
+        syn::ReturnType::Default => Some(ErrorFreeReturn::Nothing),
+        syn::ReturnType::Type(_, ty) => error_free_type(ty),
+    }
+}
+
 /// # Returns
 ///
 /// `ty` without parentheses and invisible groups.
@@ -181,6 +207,20 @@ impl<'ast> Visit<'ast> for OpaqueTypeFinder<'_> {
     }
 }
 
+/// # Returns
+///
+/// How a fn returning `ty` ends, as [`error_free_return`] decides it, or [`None`] if `ty` may carry
+/// an error.
+fn error_free_type(ty: &syn::Type) -> Option<ErrorFreeReturn> {
+    match peel_type_parens(ty) {
+        syn::Type::Tuple(type_tuple) if type_tuple.elems.is_empty() => {
+            Some(ErrorFreeReturn::Nothing)
+        }
+        syn::Type::Never(_) => Some(ErrorFreeReturn::Never),
+        ty => error_free_type(impl_future_output(ty)?),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use quote::ToTokens;
@@ -242,6 +282,41 @@ mod tests {
         ] {
             let ty: syn::Type = syn::parse_str(text).expect("valid type");
             assert_eq!(declared_type(&ty, &is_opaque_name), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn error_free_returns_are_told_by_syntax_alone() {
+        for (text, expected) in [
+            ("", Some(ErrorFreeReturn::Nothing)),
+            ("-> ()", Some(ErrorFreeReturn::Nothing)),
+            ("-> (())", Some(ErrorFreeReturn::Nothing)),
+            ("-> !", Some(ErrorFreeReturn::Never)),
+            (
+                "-> impl Future<Output = ()> + Send",
+                Some(ErrorFreeReturn::Nothing),
+            ),
+            (
+                "-> impl Send + std::future::Future<Output = ()>",
+                Some(ErrorFreeReturn::Nothing),
+            ),
+            ("-> impl Future<Output = !>", Some(ErrorFreeReturn::Never)),
+            (
+                "-> impl Future<Output = impl Future<Output = ()>>",
+                Some(ErrorFreeReturn::Nothing),
+            ),
+            ("-> Result<(), Error>", None),
+            ("-> Option<u8>", None),
+            ("-> Unit", None),
+            ("-> Poll<Result<(), Error>>", None),
+            ("-> Pin<Box<dyn Future<Output = ()>>>", None),
+            ("-> impl Future", None),
+            ("-> impl Future<Output = Option<u8>>", None),
+            ("-> (u8,)", None),
+            ("-> u8", None),
+        ] {
+            let output: syn::ReturnType = syn::parse_str(text).expect("valid return type");
+            assert_eq!(error_free_return(&output), expected, "{text}");
         }
     }
 

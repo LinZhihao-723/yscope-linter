@@ -944,6 +944,11 @@ helpers](#helper-and-pass-through-resolution).
    section's format findings.
 8. Any other fn's block is scanned by `body::scan`, and `FnCheck::findings` compares the section
    with the body's facts.
+9. `items::collect_unfailing` walks the file for the fns whose return type shows that they can't
+   fail, as `types::error_free_return` decides. Each one whose docstring has an `# Errors` section,
+   as `errors_section::parse` finds it, gets one finding at the section's header,
+   `stale_section_finding`, that says the fn returns nothing or never returns, with the header's
+   level. No format or body finding is made for these fns.
 
 Every `errors-doc` diagnostic has the whole fn as its anchor span, from its first attribute or doc
 line to its closing brace, and the fn's header as its fn header, from its first attribute or doc
@@ -971,6 +976,14 @@ A fn is collected when its return type is a `Type::Path` whose last segment ends
 (`Result`, `io::Result`, `DbResult`), which covers `async fn`. A return type of `impl Future<Output
 = R>`, with any further bounds, also counts when `R` is such a path. The scanned block is then the
 `async` block that the fn's block ends with, and without such a tail the fn has no scanned block.
+
+Any other fn that isn't skipped is an `UnfailingFn` when `types::error_free_return` reads its return
+type as one that can't carry an error: none, an empty tuple or `!`, after parentheses, or an
+`impl Future` whose `Output` is one of these, recursively. `ErrorFreeReturn::Nothing` and
+`ErrorFreeReturn::Never` tell which. An `UnfailingFn` records the fn's name, attributes, ending,
+anchor and header, which `fn_lines` computes for both kinds of fn. `collect` and
+`collect_unfailing` run the same walk and keep one list each, so `FileIndex` and
+`errors-doc-opaque` are unchanged.
 
 Each `FnItem` records:
 
@@ -1631,10 +1644,11 @@ the statement:
   (`forwarding_scrutinee`) takes the binding over.
 * A `match` on a call whose arms all diverge (`return`, `break`, `continue`, a `panic!`-like macro
   or `bail!`, or a block that ends with one) but those that return their binding unchanged
-  (`kept_binding_match_call`): a catch-all `r => r` arm keeps the call's callee as a call
-  binding, and an `Err(e) => e` arm keeps it as an `err_binding_calls` entry of the name. An
-  earlier arm without a guard that takes every error (`catches_every_error`: `Err(_)`, `Err(..)`,
-  `Err(e)` or `Err(e @ _)`) leaves only `Ok` values to the kept arm, so the `match` keeps nothing.
+  (`kept_binding_match_call`): an `r => r` arm whose name binds the whole value
+  (`whole_value_binding`) keeps the call's callee as a call binding, and an `Err(e) => e` arm keeps
+  it as an `err_binding_calls` entry of the name. An earlier arm without a guard that takes every
+  error (`catches_every_error`: `Err(_)`, `Err(..)`, `Err(e)` or `Err(e @ _)`) leaves only `Ok`
+  values to the kept arm, so the `match` keeps nothing.
 * The `Ok(r)` of a `match` arm, an `if let` or a `while let` on a timeout (`timed_out_result`): when
   the scrutinee runs a future under a timeout (`timed_out_future`), and the future, after its
   wrappers and references, is no task handle, which a timeout's `Ok` would hold the join result of,
@@ -1642,6 +1656,17 @@ the statement:
   (`BoundName::task_result`), and `with_bound_names` binds it with `bind_task_result` after hiding
   the earlier bindings. So `classify_match_value`, `visit_expr_match`, `visit_expr_if`, the `if` of
   `classify_fallible_value` and `visit_expr_while` all see it. A `let`'s pattern ignores it.
+* The name of a `match` arm that binds the whole matched value (`whole_value_binding`: `r`, also
+  `mut`, `ref` or under a guard, and `r @ <subpattern>` unless the subpattern matches only `Ok`
+  values, `is_ok_only_pattern`), on a call or a call binding that `scrutinee_binding` names:
+  `arm_bound_names` attaches the scrutinee's `CallBinding` to the name (`BoundName::call_binding`),
+  unless an earlier arm `catches_every_error`, and `with_bound_names` inserts it in
+  `call_bindings` after hiding the earlier bindings. The binding is computed before they are
+  hidden, so `match r { r => .. }` binds the outer `r`'s call. Both `classify_match_value` and
+  `visit_expr_match` use `arm_bound_names`, so every use of the name takes the paths of a `let`
+  binding of the call: `classify_fallible_value`'s path branch, `bound_call`, the adaptor at the
+  use, aliases, reassignment and shadowing by a `let` in the arm. The names of an `if let` or a
+  `while let` get none.
 * A `let Err(e) = call() else { .. };` puts `e` in `err_binding_calls` with the call's callee. An
   entry records whether it comes from an `Err(e)` arm of a `match` or an `if let` on the call
   (`ErrBinding::is_arm`), the only binding a [pass-through
@@ -1910,9 +1935,10 @@ An opaque site below is recorded in `opaque_sites`:
        which that `?` classifies, so `Err(e)?` in a return position leaves no `Result` to return.
 14. Blocks, `if` and `match`: classify each branch's value at the same site, with the names that an
     arm's or an `if let`'s pattern binds hiding their outer bindings. In a `match` on a call or on a
-    call binding whose callee can be named, the binding of a catch-all arm is bound to that callee
-    while its body is classified, so `r => r` in a return position forwards the call, as `r => r?`
-    does through `match_forwarding`, unless an earlier arm takes every error, as
+    call binding whose callee can be named, the name of an arm that binds the whole value is bound
+    to that call while its body is classified and visited (`arm_bound_names`, see
+    [Bindings](#bindings)), so `r => r` in a return position forwards the call, as
+    `r => r.map_err(f)?` does at its `?`, unless an earlier arm takes every error, as
     `catches_every_error` decides. A block's value is classified with its own top-level `let`s
     bound again by `bind_block_lets`, and the bindings they replaced restored afterwards: the visit
     of an arm, an `if let` branch or a closure has restored the names that its pattern or its
@@ -2114,8 +2140,12 @@ not followed.
 
 The callee of a call carries `Callee::declared_return`, which only `path_callee` and the `self.`
 branch of `callee_in` resolve; every other `Callee`, such as a macro's or a callable parameter's
-value, is `Unknown`. `path_return` reads the path as written, so `T::new` of a generic `T` stays
-`Unknown`:
+value, is `Unknown`. `path_callee` gives `NotResult` to a call of a variant or a tuple struct,
+`variant_spellings`, the upper camel case branch of the constructor spelling that
+`constructor_spellings` uses for [Error expressions](#error-expressions), when the call's form is
+`CallForm::Path` and its value isn't a future that the fn runs. `T::ctor` constructor fns aren't
+read this way. Any other path's return comes from `path_return`, which reads the path as written,
+so `T::new` of a generic `T` stays `Unknown`:
 
 * A callable parameter that no local binding shadows combines the outputs of its callable bounds
   (`callable_param_return`), which `items::callable_outputs` collects into
@@ -2369,7 +2399,11 @@ shapes are handled too:
   source: error })`, maps the callee's error into `Either { callee, errors }`, and the `Err(..)`
   records nothing itself.
 * A catch-all arm that applies `?` to its binding, `result => result?`, forwards the scrutinee when
-  `callee_of` names its callee. Its `?` is then a forwarded site, which records no opaque site.
+  `callee_of` names its callee, also after an arm that takes every error. Its `?` is then a
+  forwarded site, which `visit_expr_try` doesn't classify, so the forward through the arm's call
+  binding (see [Bindings](#bindings)) isn't recorded again, and which records no opaque site. Any
+  other use of a whole-value arm binding, such as `result => result.map_err(f)?` or
+  `result @ Err(_) => result?`, forwards through that call binding at its own site.
 * `callee_of` gives `Err(ident)` of an enclosing `Err(ident)` pattern the scrutinee's callee, so
   `Err(e).map_err(f)` in such an arm is classified as `.map_err(f)` on the call is: a `Forward`, an
   `Either` or an `EitherUnknown`. A `.context(..)` on an `Err(..)` that match-forwarding passed on
@@ -3345,7 +3379,8 @@ What `errors-doc` checks:
 
 * A file that `syn` can't parse gets no `errors-doc` check, only a `parse-error`.
 * Return-type aliases not ending in `Result` (`type Fallible<T> = ...`) aren't recognized, so the fn
-  isn't checked.
+  isn't checked. Neither is an alias of `()` or a boxed future of `()` read as a return type that
+  can't fail, so their `# Errors` sections aren't reported as stale.
 * An `impl Future<Output = ..>` whose `Output` doesn't end in `Result` or whose body doesn't end
   with an `async` block, and `Pin<Box<dyn Future>>` and `Poll<Result>` returns, aren't scanned. For
   example, `components/spider-storage/src/cache/tree/control_block.rs` returns an `Output` alias.
@@ -3363,6 +3398,15 @@ Errors the scan can't attribute:
   mentions, so a call bullet naming a call inside is stale. Each postfix `?` is an opaque site,
   which `errors-doc-opaque` reports, and its errors go under `Forwarded from values` beside the
   site's confirmation.
+* A call of an upper camel case path is read as a constructor by its spelling, so as a closure's
+  plain value it records nothing, also when it calls an upper camel case fn, a `const` fn pointer or
+  a variant of an enum that wraps a `Result`. A constructor inside another call, as in
+  `|| Box::new(Error::A(id))`, stays a call whose return type the scan can't read.
+* The names of an `if let` or a `while let`, and of an `r @ Ok(..)` arm, get no call binding. A
+  bare name pattern that names a constant or a unit variant, such as `CLOSED => ..`, is read as a
+  binding of the whole value, so it gets one. After an arm that takes every error, a plain
+  `r => r?` still forwards the call through `match_forwarding`, while other uses of `r` get no call
+  binding.
 * Errors flowing through variables other than call and error bindings (`Err(error)` outside
   match-forwarding, `self.reply.await?`, `x??` through a `JoinHandle`, `commit?` on a tuple binding,
   a variable reassigned after its `let`, a `select!` arm's binding) are opaque sites, not

@@ -1600,4 +1600,34 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn uses_of_a_whole_value_arm_binding_of_a_named_call_are_no_sites() {
+        for arm in [
+            "        result => { result?; }\n",
+            "        result => return result,\n",
+            "        result => { result.context(\"writing\")?; }\n",
+            "        result @ Err(_) => { result?; }\n",
+        ] {
+            let body = format!(
+                "    match write() {{\n        Err(error) if error.is_pipe() => {{}}\n{arm}    \
+                 }}\n    todo!()\n"
+            );
+            assert_eq!(
+                positions(&subject(&["[`write`]'s errors."], &body)),
+                Vec::<String>::new(),
+                "`{arm}`"
+            );
+        }
+    }
+
+    #[test]
+    fn uses_of_an_arm_binding_after_an_arm_catching_every_error_are_sites() {
+        let body = "    match write() {\n        Err(_) => {}\n        result => { result?; }\n    \
+                    }\n    todo!()\n";
+        assert_eq!(
+            positions(&subject(&["[`write`]'s errors."], body)),
+            ["11:27"]
+        );
+    }
 }
