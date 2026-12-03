@@ -101,7 +101,7 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 
 | Site | Example |
 | ---- | ------- |
-| `?` on a variable, a parameter, a field, an index or a dereference | `res?`, `self.pending?` |
+| `?` on a variable, a parameter, a field, an index or a dereference, also behind a [future wrapper](errors-doc.md#future-wrappers) | `res?`, `self.pending?`, `Box::pin(self.fut).await?` |
 | A returned variable, field, index or dereference | `result` at the fn's tail |
 | An awaited task that `errors-doc` can't trace to its spawn call, with its join error | `handle.await?` on a parameter, a field or an item of a collection, `Listener::spawn(a, b).await?` |
 | The outer `?` of `x??`, except for `timeout(..)` and a traced task | `handle.await??` on an untraced handle |
@@ -120,11 +120,12 @@ Sites are reported at every depth of the fn's body:
 * The body itself, including the tail async block of a fn that returns an `impl Future`, the
   closures it runs in place, the `let` closures it calls by name in a return position, as [Closures
   called by name](errors-doc.md#closures-called-by-name) describes, and the async blocks it awaits
-  directly, such as `async { .. }.await?`, the future of `timeout(d, async { .. }).await??`, an
-  async block that `try_join!` awaits, or one that `block_on(..)` runs. So are the closures and
-  async blocks passed to a call in a return position, as [Closures passed to a
-  call](errors-doc.md#closures-passed-to-a-call) describes, and the closure or async block of a
-  spawned task that the fn awaits or joins in a return position, as [Spawned
+  directly, also behind a [future wrapper](errors-doc.md#future-wrappers), such as
+  `async { .. }.await?` or `Box::pin(async { .. }).await?`, the future of
+  `timeout(d, async { .. }).await??`, an async block that `try_join!` awaits, or one that
+  `block_on(..)` runs. So are the closures and async blocks passed to a call in a return position,
+  as [Closures passed to a call](errors-doc.md#closures-passed-to-a-call) describes, and the closure
+  or async block of a spawned task that the fn awaits or joins in a return position, as [Spawned
   tasks](errors-doc.md#spawned-tasks) describes. Their errors leave the fn. So do the in-place
   scopes bound with `let`, such as `let r = async { .. }.await;`, `let r = (|| { .. })();` or
   `let r = inner(1);` of a `let` closure `inner`, when a later `r?`, `return r` or tail `r` passes
@@ -197,6 +198,10 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
   `match` on a call that diverges otherwise: `let Err(e) = load() else { return Ok(()) }; Err(e)`,
   `let e = match load() { Ok(v) => return Ok(v), Err(e) => e }; Err(e)`.
 * An awaited callable parameter: `fut.await?` with `fut: impl Future<Output = Result<..>>`.
+* A [future wrapper](errors-doc.md#future-wrappers) around a call, a variable bound to one or a
+  callable parameter: `Box::pin(load()).await?`, `let f = std::pin::pin!(load()); f.await?`,
+  `let f = load(); Box::pin(f).await?`, `Box::pin(fut).await?`, and the inner `?` of a wrapped
+  `timeout(..)`: `Box::pin(timeout(d, load())).await??`.
 
 The message names the site and, where the rule can trace it, where its value comes from:
 
