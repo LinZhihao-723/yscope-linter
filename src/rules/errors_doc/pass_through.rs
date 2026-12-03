@@ -377,7 +377,7 @@ impl<'ast> Visit<'ast> for RebindingCollector<'_> {
     fn visit_expr_if(&mut self, expr_if: &'ast syn::ExprIf) {
         syn::visit::visit_expr_if(self, expr_if);
         let scope_end = span::start_position(expr_if.then_branch.brace_token.span.close());
-        for pat in let_condition_patterns(&expr_if.cond) {
+        for pat in patterns::let_condition_patterns(&expr_if.cond) {
             self.shadow(pat, span::start_position(expr_if.cond.span()), scope_end);
         }
     }
@@ -385,7 +385,7 @@ impl<'ast> Visit<'ast> for RebindingCollector<'_> {
     fn visit_expr_while(&mut self, expr_while: &'ast syn::ExprWhile) {
         syn::visit::visit_expr_while(self, expr_while);
         let scope_end = span::start_position(expr_while.body.brace_token.span.close());
-        for pat in let_condition_patterns(&expr_while.cond) {
+        for pat in patterns::let_condition_patterns(&expr_while.cond) {
             self.shadow(pat, span::start_position(expr_while.cond.span()), scope_end);
         }
     }
@@ -522,23 +522,6 @@ fn segment_names(path: &syn::Path) -> Vec<String> {
         .iter()
         .map(|segment| segment.ident.to_string())
         .collect()
-}
-
-/// # Returns
-///
-/// The patterns of the `let` expressions of the condition `cond` of an `if` or a `while`, also in a
-/// `&&` chain.
-fn let_condition_patterns(cond: &syn::Expr) -> Vec<&syn::Pat> {
-    match cond {
-        syn::Expr::Let(expr_let) => vec![&*expr_let.pat],
-        syn::Expr::Paren(expr_paren) => let_condition_patterns(&expr_paren.expr),
-        syn::Expr::Binary(expr_binary) if matches!(expr_binary.op, syn::BinOp::And(_)) => {
-            let mut patterns = let_condition_patterns(&expr_binary.left);
-            patterns.extend(let_condition_patterns(&expr_binary.right));
-            patterns
-        }
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(test)]

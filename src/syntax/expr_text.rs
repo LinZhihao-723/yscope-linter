@@ -89,6 +89,28 @@ pub fn path_text(path: &syn::Path) -> String {
     format!("{leading}{}", segments.join("::"))
 }
 
+/// # Returns
+///
+/// `expr_path` as code, with its qualified self type and generic arguments, such as
+/// `<T as Load>::load` or `str::parse::<u32>`.
+pub fn expr_path_text(expr_path: &syn::ExprPath) -> String {
+    let mut text = expr_path.to_token_stream().to_string();
+    for (spaced, tight) in [
+        (" :: ", "::"),
+        (":: ", "::"),
+        (" ::", "::"),
+        (" <", "<"),
+        ("< ", "<"),
+        (" >", ">"),
+        (" ,", ","),
+        ("& ", "&"),
+        (" (", "("),
+    ] {
+        text = text.replace(spaced, tight);
+    }
+    text
+}
+
 /// The longest rendering that [`render`] returns, in characters.
 const MAX_LEN: usize = 60;
 
@@ -188,6 +210,25 @@ mod tests {
             ("::std::process::id()", "::std::process::id()"),
         ] {
             assert_eq!(rendered(text).as_deref(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn expr_paths_keep_their_qualified_self_and_generic_arguments() {
+        for (text, expected) in [
+            ("Self::load", "Self::load"),
+            ("::std::fs::read", "::std::fs::read"),
+            ("str::parse::<u32>", "str::parse::<u32>"),
+            ("<T as Load>::load", "<T as Load>::load"),
+            (
+                "HashMap::<String, Vec<&'a str>>::new",
+                "HashMap::<String, Vec<&'a str>>::new",
+            ),
+            ("<[u8]>::len", "<[u8]>::len"),
+            ("<fn(u8) as Call>::call", "<fn(u8) as Call>::call"),
+        ] {
+            let expr_path: syn::ExprPath = syn::parse_str(text).expect("valid path");
+            assert_eq!(expr_path_text(&expr_path), expected, "{text}");
         }
     }
 

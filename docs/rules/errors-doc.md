@@ -512,6 +512,9 @@ An `Err(..)` counts only where its value leaves the fn:
 * The value and the `return` values of a closure that runs in place, such as the closure of
   `std::thread::scope(..)`, when the call is in a return position. See [Closures, async blocks and
   nested items](#closures-async-blocks-and-nested-items).
+* The value and the `return` values of a closure bound with `let` and called by name in a return
+  position, such as the `inner` of `inner(1)?`. See [Closures called by
+  name](#closures-called-by-name).
 * The value and the `return` values of a closure or an async block passed to a call in a return
   position, and of what a traced spawned task runs. See [Closures passed to a
   call](#closures-passed-to-a-call) and [Spawned tasks](#spawned-tasks).
@@ -821,9 +824,19 @@ mapping, and each bullet there must name a function whose errors the body forwar
 * A binding of a call that a `let` inside a block makes, when the block's value is the binding,
   such as `{ let result = call(); result }?`, also in a `match` arm, an `if` branch or a closure's
   body, and also when the arm's pattern or the closure's parameter binds the same name.
-* A call of a closure bound with `let`, which forwards the call in the closure's value, after the
-  same peeling. So `let create = |d| create_dir_all(d).context(".."); create(a)?` forwards
-  `create_dir_all`.
+* A call of a closure bound with `let`, by its name, in a return position, which runs the closure
+  there, so the calls and errors of its body leave the fn, as [Closures called by
+  name](#closures-called-by-name) describes. The closure's own adaptors map its calls, so
+  `let create = |d| create_dir_all(d).context(".."); create(a)?` forwards `create_dir_all` in an
+  anyhow context, which outside an `anyhow` fn needs
+  ``[`create_dir_all`]'s errors, as [`anyhow::Error`].``. Under `.map_err(..)`, `.context(..)` or
+  `.with_context(..)` at the call, and through a binding that a `match` or an `if let` passes on,
+  such as `let r = inner(1); match r { Err(e) => return Err(e), .. }`, the call forwards only the
+  call in the closure's value, after the same peeling, mapped by the adaptor at the call, so
+  `create(a).map_err(Error::Io)?` needs ``[`create_dir_all`]'s errors, as [`Error::Io`].``.
+* Not a call of a `let` binding of a fn path, such as `fetch(self, a)` after
+  `let fetch = Self::load;`. The rule doesn't follow the binding, and reports each such call
+  instead, as [Closures called by name](#closures-called-by-name) describes.
 * A `match` arm or an `if let` that passes the error on, as the `match` on `self.start(..)` below
   does, also when the `match` or the `if let` is on a binding of a call, such as `match &result`
   after `let result = call();`. So do `Err(e @ Error::A(..))`, a guarded arm `Err(e) if c => ..`,
@@ -1077,12 +1090,16 @@ in place, unless the closure is `async` or its body is an `async` block:
   `std::thread::scope(|scope| ..)` and `tokio::task::block_in_place(|| ..)`.
 * A closure called on the spot, `(|| ..)()`.
 
+A closure bound with `let` and called by name runs in place too, as [Closures called by
+name](#closures-called-by-name) describes.
+
 The call has no errors of its own, so a ``[`std::thread::scope`]'s errors.`` bullet is reported as
 stale, and the closure's callees are asked for instead.
 
 The `?` sites of closures that the fn spawns without awaiting or joining the task, such as the ones
 passed to `std::thread::spawn` and `scope.spawn(..)` below, stay the closure's. So do those of a
-closure called on the spot whose result the fn handles, as the `cleanup` below:
+closure called on the spot, or a `let` closure called by name, whose result the fn handles, as the
+`cleanup` below:
 
 ```rust
 /// Runs the job.
@@ -1118,6 +1135,223 @@ $ yscope-linter example.rs
 example.rs:14:7: DOC002 errors-doc: `run` forwards errors from `store`, but `Forwarded from calls` has no bullet for it; add "* [`store`]'s errors."
 example.rs:23:23: DOC002 errors-doc: `run` forwards errors from `compress`, but `Forwarded from calls` has no bullet for it; add "* [`compress`]'s errors."
 ```
+
+### Closures called by name
+
+A call of a closure bound with `let`, by its name, such as `inner(1)` after `let inner = |x| ..;`,
+runs the closure there, as `(|x| ..)(1)` does. So the rule treats it as a closure that runs in
+place: when the call is in a return position, the closure is part of the fn. A return position is
+the operand of `?`, the fn's tail or a `return` value, directly or through a block, an `if` or
+`else` branch, a `match` arm or a `select!` arm, after peeling `.await` and conversions such as
+`.into()`. Then:
+
+* The closure's `?` sites, `return`s, anyhow macros and value are checked as the fn's own, and leave
+  the fn at the call, so a `?` after the call converts them with `From`, as it converts the call's
+  value. The closure's own error adaptors map its calls, so
+  `let create = |d| create_dir_all(d).context(".."); create(a)?` forwards `create_dir_all` in an
+  anyhow context.
+* The closure's parameters hide the fn's bindings of the same names inside its body.
+* The same holds for a call bound with `let` whose value leaves the fn later, as in
+  `let r = inner(1); r?`, as for an in-place scope bound with `let`, which [What
+  forwards](#what-forwards) describes.
+* The same holds for a call whose error a `match` or an `if let` on it passes on, such as
+  `match inner(1) { Err(e) => return Err(e), .. }` or `if let Err(e) = inner(1) { return Err(e); }`.
+  The same `match` on a binding of the call, as in
+  `let r = inner(1); match r { Err(e) => return Err(e), .. }`, forwards only the call in the
+  closure's value, as [What forwards](#what-forwards) describes.
+* It holds recursively: a `let` closure called in a return position inside a closure that is part of
+  the fn is unwrapped too, whether that closure is an unwrapped `let` closure, a closure that runs
+  in place, a closure passed to a call in a return position or what a traced spawned task runs. So
+  `std::thread::scope(|_| inner(1))?`, `retry(|| inner(1))?` and
+  `tokio::spawn(async move { inner(1) }).await??` run `inner` too.
+
+In the two fns below, `run` calls `inner` directly, and `run_nested` calls it inside `outer`, so
+both forward `load` and `store`:
+
+```rust
+/// Loads and stores the record.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`other`]'s errors.
+fn run() -> anyhow::Result<()> {
+    let inner = |x: u32| -> anyhow::Result<()> {
+        load(x)?;
+        store(x)
+    };
+    inner(1)?;
+    other()
+}
+
+/// Loads and stores the record through nested closures.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`other`]'s errors.
+fn run_nested() -> anyhow::Result<()> {
+    let outer = |x: u32| -> anyhow::Result<()> {
+        let inner = |y: u32| -> anyhow::Result<()> {
+            load(y)?;
+            store(y)
+        };
+        inner(x)?;
+        Ok(())
+    };
+    outer(1)?;
+    other()
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:13:13: DOC002 errors-doc: `run` forwards errors from `load`, but `Forwarded from calls` has no bullet for it; add "* [`load`]'s errors."
+example.rs:13:13: DOC002 errors-doc: `run` forwards errors from `store`, but `Forwarded from calls` has no bullet for it; add "* [`store`]'s errors."
+example.rs:33:13: DOC002 errors-doc: `run_nested` forwards errors from `load`, but `Forwarded from calls` has no bullet for it; add "* [`load`]'s errors."
+example.rs:33:13: DOC002 errors-doc: `run_nested` forwards errors from `store`, but `Forwarded from calls` has no bullet for it; add "* [`store`]'s errors."
+```
+
+The fix adds ``* [`load`]'s errors.`` and ``* [`store`]'s errors.`` to both sections.
+
+A closure called in return positions more than once contributes its errors once, at the first such
+call. A later call that maps or converts them in another way adds them as it maps them, at that
+call, such as `retry(|| inner(2)).map_err(Error::Retry)?` after `inner(1)?`, or a tail `inner(2)`
+after `inner(1)?`, whose errors no `?` converts.
+
+The findings of the closure are where the call's value leaves the fn, not in the closure: at the
+call's `?`, or at the closure's name when the call is the fn's tail or a `return` value. For a call
+bound with `let`, they are where the binding leaves: at the `?` of `r?` after `let r = inner(1);`,
+or at the closure's name in `let r = inner(1);` when `r` leaves as the fn's tail or a `return`
+value. So a statement-level `allow(errors-doc)` goes on the statement that holds them: the call's
+statement, as for a `let` closure [passed by name](#closures-passed-to-a-call), or, for a bound
+call, the `r?` statement or the `let r = inner(1);` statement. An `allow` on the closure's `let`
+covers nothing:
+
+```rust
+/// Starts the job.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`Client::start_job`]'s errors, which also cover a closed client.
+fn start(&self) -> Result<JobId, Error> {
+    // yscope-linter: allow(errors-doc): a closed client fails as `start_job` does
+    let attempt = |retries: u32| {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let job = self.client.create_job(retries)?;
+        self.client.start_job(job)
+    };
+    let job_id = attempt(3)?;
+    Ok(job_id)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc covers no finding on lines 10-16; remove it
+example.rs:17:28: DOC002 errors-doc: `start` forwards errors from `create_job`, but `Forwarded from calls` has no bullet for it; add "* [`create_job`]'s errors."
+example.rs:17:28: DOC002 errors-doc: `start` returns [`Error::Closed`] directly, but `Returned directly` has no bullet for it; add "* [`Error::Closed`] if ..."
+```
+
+With the `allow` above `let job_id = attempt(3)?;` instead, the fn passes. An opaque site in the
+closure keeps its own position. It is at the fn's own depth, so it needs its own
+`allow(errors-doc-opaque)` on its statement, and a confirmed one needs
+[`Forwarded from values`](#forwarded-from-values).
+
+These calls keep the closure's errors to it, as they keep those of a closure that runs in place:
+
+* A call whose result the fn handles itself, such as `if inner(1).is_err() { .. }` or
+  `let r = inner(1); if let Err(e) = r { .. }`.
+* A call under `.context(..)`, `.with_context(..)` or `.map_err(..)`, such as
+  `inner(1).context("..")?`, or one whose value is bound with `let` and leaves the fn under one,
+  such as `let r = inner(1); r.context("..")?`. Only the call in the closure's value is forwarded
+  then, after peeling its own adaptors, and mapped by the adaptor at the call. When the closure's
+  value isn't a call, the call is an opaque site, as [Known limits and when to
+  suppress](errors-doc-opaque.md#known-limits-and-when-to-suppress) describes.
+
+The second differs from a `let` closure passed by name to a call under an adaptor, such as
+`retry(attempt).map_err(Error::Retry)?`, which [Closures passed to a
+call](#closures-passed-to-a-call) unwraps, mapped by the adaptor. A closure that the fn calls itself
+follows the rule of the closure it would be if written in place, so writing `(|| ..)()` as
+`let f = || ..; f()` doesn't change what the section must document, except for a bound value that
+leaves the fn under `.context(..)` or `.with_context(..)`, whose adaptor the in-place closure
+ignores, as [Known limits and when to suppress](#known-limits-and-when-to-suppress) describes. In
+this fn, `validate` stays the closure's, and only `push` is forwarded, as [`Error::Push`]:
+
+```rust
+/// Syncs the pending batch.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`Client::push`]'s errors, as [`Error::Push`].
+fn sync(&self) -> Result<(), Error> {
+    let push = |batch: &Batch| {
+        self.validate(batch)?;
+        self.client.push(batch)
+    };
+    if push(&self.pending).is_err() {
+        tracing::warn!("Retrying the push.");
+    }
+    push(&self.pending).map_err(Error::Push)?;
+    Ok(())
+}
+```
+
+An `async` closure, or one whose body is an async block, doesn't run its body when it is called, so
+its call forwards only the callee of the closure's value, as before. So does a call that the rule
+can't unwrap: a call inside a closure that runs elsewhere, such as
+`std::thread::spawn(move || inner(1))`, an untraced `tokio::spawn(..)` or `.for_each(|x| inner(x))`,
+and a call of a closure that returns an `Option` or is defined in a macro body.
+
+Only closures pass through a `let`. A `let` that binds a fn path, such as `let fetch = Self::load;`,
+isn't followed to the fn it binds: each call of the binding is reported, with the path to call
+instead, and forwards nothing, so a bullet for another function whose last segment is `fetch`
+documents nothing:
+
+```rust
+impl Store {
+    /// Fetches two records.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The first record.
+    /// * The second record.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Other::fetch`]'s errors.
+    fn fetch_pair(&self, a: u64, b: u64) -> Result<(Record, Record), Error> {
+        let fetch = Self::load;
+        Ok((fetch(self, a)?, fetch(self, b)?))
+    }
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:15:5: DOC002 errors-doc: "[`Other::fetch`]'s errors" names a function whose errors `fetch_pair` never forwards
+example.rs:18:13: DOC002 errors-doc: `fetch_pair` calls `Self::load` through `fetch`, a `let` binding that `errors-doc` doesn't follow; call `Self::load` directly
+example.rs:18:30: DOC002 errors-doc: `fetch_pair` calls `Self::load` through `fetch`, a `let` binding that `errors-doc` doesn't follow; call `Self::load` directly
+```
+
+Calling `Self::load(self, a)?` and `Self::load(self, b)?` and documenting
+``[`Self::load`]'s errors.`` fixes it. A fn path is a path whose last segment starts with a
+lowercase letter or `_`, and that is qualified, such as `Self::load` or `fs::read`, or that names no
+parameter of the fn and no local binding, such as `parse`. An alias of such a binding, as in
+`let get = fetch;`, binds the same fn path. A call of the binding is reported wherever it is, also
+in a closure or in a call whose result the fn handles.
 
 ### Closures passed to a call
 
@@ -1172,7 +1406,9 @@ The fix adds ``* [`Error::Closed`] if the client is closed.`` under `Returned di
 
 * each closure of a call that takes several, such as `with_both(|| load(), |x| store(x))`;
 * a `let` closure passed by name, such as `retry(3, attempt)` or `retry(3, &attempt)`, whose
-  findings are at the call, as for a closure written in it;
+  findings are at the call, as for a closure written in it, also under an error adaptor at the call,
+  unlike a `let` closure that the fn calls by name itself, as in `attempt()?`, which [Closures
+  called by name](#closures-called-by-name) describes;
 * an async block written in the call, such as `self.spawn_body(async move { .. })`, also behind
   `Box::pin(..)` or `.boxed()`, and a closure whose body is one, but not an async block bound with
   `let` and passed by name;
@@ -1880,9 +2116,10 @@ example.rs:12:1: DOC002 errors-doc: [`Error::Closed`] documents an error rather 
 ## Diagnostics
 
 Every diagnostic has the code `errors-doc`. Each one is reported once per error or callee, at its
-first site:
+first site, except an unfollowed binding, which is reported at each call:
 
 * Missing errors point at the site: the `?`, the `Err`, the `ok_or` method, or the callee's name.
+* Unfollowed bindings point at the binding's name in the call.
 * Stale, wrong-placement, `as` and format findings point at the bullet.
 * Section and subsection findings point at the header or the section's first line.
 
@@ -2056,6 +2293,12 @@ example.rs:7:1: DOC002 errors-doc: this bullet names no function; write "* `deco
 example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`, but `Forwarded from calls` has no bullet for it; add "* `decode`'s errors."
 ```
 
+### Unfollowed bindings
+
+| Message | Cause | Fix |
+| ------- | ----- | --- |
+| `` `f` calls `p` through `b`, a `let` binding that `errors-doc` doesn't follow; call `p` directly `` | The body calls `b`, a `let` binding of the fn path `p`, such as `fetch(self, a)` after `let fetch = Self::load;`. The call forwards nothing. See [Closures called by name](#closures-called-by-name). | Call `p` directly, as in `Self::load(self, a)`, and document its errors. |
+
 ### Contract findings
 
 | Message | Cause | Fix |
@@ -2078,14 +2321,22 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
 
 ## Migrating
 
-A section may get new findings from the rules for closures passed to calls, spawned tasks and
-pass-through helpers:
+A section may get new findings from the rules for closures passed to calls, `let` closures called by
+name, spawned tasks and pass-through helpers:
 
 * For a closure or an async block passed to a call in a return position, add a bullet for each call
   and error that leaves the closure, beside the call's bullet, with the call's `as` clause. Where
   the [assumption](#closures-passed-to-a-call) doesn't hold, suppress the call's findings with a
   statement-level `allow(errors-doc)` instead. A confirmed opaque site in such a closure now needs
   `## Forwarded from values`.
+* For a `let` closure called by name in a return position, or whose error a `match` or an `if let`
+  on the call passes on, add a bullet for each call and error that leaves the closure, as for a
+  closure that runs in place, with the `as` clause of the closure's own adaptor, such as
+  ``[`create_dir_all`]'s errors, as [`anyhow::Error`].`` for `|d| create_dir_all(d).context("..")`
+  outside an `anyhow` fn. Move an `allow(errors-doc)` from the closure's `let` to the call's
+  statement. A confirmed opaque site in such a closure now needs `## Forwarded from values`.
+* For a call of a `let` binding of a fn path, such as `fetch(self, a)` after
+  `let fetch = Self::load;`, call the fn path directly and document its errors.
 * For a traced task, add the join error's head under `Returned directly`, such as
   ``[`tokio::task::JoinError`], as [`Error::TaskJoin`], if ..``, in place of a head that names the
   mapping's target, such as ``[`Error::TaskJoin`] if ..``. Move the bullets of the task's calls from
@@ -2133,8 +2384,26 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * A join handled through a `match` on the handle, such as `match handle.await { Ok(r) => r, .. }`,
   isn't traced, and neither is a task result bound before it leaves, as in
   `let r = handle.await?; r?`.
-* A `let` closure passed by name is unwrapped with the bindings in effect at the call, not at its
-  definition.
+* A `let` closure passed or called by name is unwrapped with the bindings in effect at the call, not
+  at its definition. So in `let f = || load(); let f = || { f()?; store() }; f()?`, the inner `f()`
+  names the closure being unwrapped, which isn't unwrapped again: it forwards the callee of that
+  closure's value, `store`, and `load` isn't required.
+* A `let` closure called in return positions more than once contributes its errors at its first call
+  in the order the rule reads the body, which reads the fn's tail after its statements. So in
+  `match x { 0 => inner(1), _ => return inner(2) }` as the tail, the findings are at
+  `return inner(2)`.
+* A `match` or an `if let` that wraps the error of a call of a `let` closure, as in
+  `match inner(1) { Err(e) => Err(Error::Wrap(e)), .. }`, maps only the call in the closure's value,
+  as it does for a closure that runs in place, and the closure's other exits aren't required.
+* Only `let name = <fn path>;` is taken as a binding of a fn path. An alias of a callable parameter
+  or of a `let` closure, such as `let f = cb;` or `let f = attempt;`, isn't followed or reported, so
+  a call of it forwards `f`. A binding of a fn path passed by name, as in
+  `paths.iter().map(read).collect::<Result<Vec<_>, _>>()`, isn't reported either: it names no
+  callee, so the collected value is an opaque site, and a bullet for `fs::read` is stale. A `match`
+  on a call of such a binding that passes the error on, as in
+  `match read(p) { Err(e) => return Err(e), .. }`, has an opaque site at `Err(e)` beside the call's
+  finding. A name that the rule doesn't know as a local binding, such as one that a `while let`
+  pattern binds, is taken as a fn path when a `let` binds it and the `let`'s name is called.
 * An async block bound with `let` and passed to a call by name, as in
   `let fut = async { .. }; call(fut)`, isn't unwrapped: its calls are nested callees, and its errors
   aren't required. Pass the block inline.
@@ -2170,18 +2439,24 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   ``[`insert`]'s errors, as [`Error::PayloadRejected`].``, although most of `insert`'s errors may
   leave unchanged.
 * Return types are recognized by name only. An alias that doesn't end with `Result` isn't checked.
-* A call of a closure bound with `let` forwards only the callee of the closure's value. The `?`
-  sites, `return Err(..)`s and anyhow macros of its body aren't required, and a call whose result
-  the fn handles adds nothing: only calls in a return position do. So after
-  `let attempt = |x| { load(x)?; store(x) };`, `if attempt(1).is_err() { .. }` requires nothing,
-  and `attempt(2)?` requires `store` only.
-  [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22) tracks checking the
-  body at those calls, as for in-place closures.
-* A closure that runs in place keeps its `?` sites and `return`s to itself, and their errors aren't
-  required, when its call isn't itself in a return position. Examples:
-  * Its result is bound with `let` and returned later: `let result = (|| ..)(); result?`.
+* A closure that runs in place, or a `let` closure called by name, keeps its `?` sites and `return`s
+  to itself, and their errors aren't required, when its call isn't itself in a return position.
+  Examples:
+  * Its result is bound with `let` and passed on by a `match` or an `if let`:
+    `let result = (|| ..)(); if let Err(e) = result { return Err(e); }`.
   * Its call is under `.context(..)`, `.with_context(..)` or `.map_err(..)`, as in
-    `(|| ..)().context(..)?`. Only the call in the closure's value is required.
+    `(|| ..)().context(..)?` or `inner(1).context(..)?`, or the value of `let result = inner(1);`
+    leaves the fn under one, as in `return result.context(..)`. Only the call in the closure's value
+    is required. A `let` closure passed by name to a call under such an adaptor is unwrapped
+    instead, as [Closures passed to a call](#closures-passed-to-a-call) describes.
+* An adaptor where the value of `let result = (|| ..)();` leaves the fn, as in
+  `return result.context(..)`, is ignored, so the closure's errors are required unmapped.
+* The tail of a block is taken as leaving the fn even when the block is the value of a `let`, so
+  a closure that runs in place or a `let` closure called by name whose result is bound inside it,
+  as in `let r = { let s = inner(1); s }; if let Err(e) = r { .. }`, is part of the fn, and its
+  errors are required although the fn handles them. Bind the call to `r` directly.
+* An `async` `let` closure, or one whose body is an async block, isn't run by its call, so the call
+  forwards only the callee of the closure's value.
 * Any fn whose last segment is `scope` or `block_in_place` and whose only argument is a closure is
   treated as running it in place.
 * When the rule skips test code, out-of-line `#[cfg(test)]` modules declared with `#[path]`, or

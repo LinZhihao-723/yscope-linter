@@ -48,9 +48,10 @@ impl Checker {
     /// * A diagnostic at the `Forwarded from values` header if the section has one, but no opaque
     ///   site at the fn's own depth is confirmed.
     ///
-    /// The fn's own depth is its body, the closures it runs in place and the async blocks it awaits
-    /// directly. Each diagnostic's anchor span is the whole fn, and none has a fn header, so only a
-    /// suppression that covers a site's statement confirms the site.
+    /// The fn's own depth is its body, the closures it runs in place, the `let` closures it calls
+    /// by name in a return position and the async blocks it awaits directly. Each diagnostic's
+    /// anchor span is the whole fn, and none has a fn header, so only a suppression that covers a
+    /// site's statement confirms the site.
     pub fn check(&self, context: &FileContext<'_>) -> Vec<Diagnostic> {
         let Some(syntax_tree) = context.syntax_tree(RuleId::ErrorsDocOpaque) else {
             return Vec::new();
@@ -575,6 +576,38 @@ mod tests {
     }
 
     #[test]
+    fn sites_in_let_closures_called_by_name_are_at_the_fn_depth() {
+        assert_eq!(
+            checked(&subject(
+                &[],
+                "    let attempt = || { store.pending?; todo!() };\n    attempt()\n"
+            )),
+            [
+                "6:37: `store.pending?` forwards the field `store.pending`, which `errors-doc` \
+                 can't attribute; confirm that `# Errors` documents its errors with `// \
+                 yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its \
+                 source, such as with `.map_err(..)`"
+            ]
+        );
+        let body = format!(
+            "    let attempt = || {{\n        store.pending?; {ALLOW}\n        Ok(())\n    \
+             }};\n    attempt()?;\n    Ok(())\n"
+        );
+        assert_eq!(
+            finished(&values_subject(false, &body)),
+            [format!(
+                "3:1: {}",
+                missing_message(
+                    "1 confirmed opaque site",
+                    "line 11",
+                    "add it as the last subsection"
+                )
+            )]
+        );
+        assert_eq!(finished(&values_subject(true, &body)), Vec::<String>::new());
+    }
+
+    #[test]
     fn sites_of_closures_passed_to_handled_calls_stay_nested() {
         let findings = checked(&subject(
             &[],
@@ -799,7 +832,7 @@ mod tests {
             "    let items = cursor.map(|res| {{\n        res?; {ALLOW}\n        Ok(())\n    \
              }});\n    tokio::spawn(async move {{\n        store.pending?; {ALLOW}\n        \
              Ok(())\n    }});\n    let attempt = || {{\n        store.pending?; {ALLOW}\n        \
-             open()\n    }};\n    attempt()\n"
+             open()\n    }};\n    attempt().ok();\n    Ok(())\n"
         );
         assert_eq!(
             finished(&values_subject(false, &nested)),
@@ -876,7 +909,7 @@ mod tests {
         let let_closure = format!(
             "    let attempt = || {{\n        store.pending?; {ALLOW}\n        open()\n    \
              }};\n    let spawned = tokio::spawn(async move {{\n        store.other?; \
-             {ALLOW}\n        Ok(())\n    }});\n    attempt()\n"
+             {ALLOW}\n        Ok(())\n    }});\n    attempt().ok();\n    Ok(())\n"
         );
         assert_eq!(
             finished(&values_subject(true, &let_closure)),

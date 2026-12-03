@@ -118,21 +118,29 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 Sites are reported at every depth of the fn's body:
 
 * The body itself, including the tail async block of a fn that returns an `impl Future`, the
-  closures it runs in place, and the async blocks it awaits directly, such as `async { .. }.await?`,
-  the future of `timeout(d, async { .. }).await??`, an async block that `try_join!` awaits, or one
-  that `block_on(..)` runs. So are the closures and async blocks passed to a call in a return
-  position, as [Closures passed to a call](errors-doc.md#closures-passed-to-a-call) describes, and
-  the closure or async block of a spawned task that the fn awaits or joins in a return position, as
-  [Spawned tasks](errors-doc.md#spawned-tasks) describes. Their errors leave the fn. So do the
-  in-place scopes bound with `let`, such as `let r = async { .. }.await;` or
-  `let r = (|| { .. })();`, when a later `r?`, `return r` or tail `r` passes the value on, under
-  error adaptors such as `.context(..)` but not `.map_err(..)`. The binding itself is then no site.
-  A value that leaves only through `r.map_err(f)` has its errors mapped, so the scope stays nested,
-  as in `async { .. }.await.map_err(f)?`.
+  closures it runs in place, the `let` closures it calls by name in a return position, as [Closures
+  called by name](errors-doc.md#closures-called-by-name) describes, and the async blocks it awaits
+  directly, such as `async { .. }.await?`, the future of `timeout(d, async { .. }).await??`, an
+  async block that `try_join!` awaits, or one that `block_on(..)` runs. So are the closures and
+  async blocks passed to a call in a return position, as [Closures passed to a
+  call](errors-doc.md#closures-passed-to-a-call) describes, and the closure or async block of a
+  spawned task that the fn awaits or joins in a return position, as [Spawned
+  tasks](errors-doc.md#spawned-tasks) describes. Their errors leave the fn. So do the in-place
+  scopes bound with `let`, such as `let r = async { .. }.await;`, `let r = (|| { .. })();` or
+  `let r = inner(1);` of a `let` closure `inner`, when a later `r?`, `return r` or tail `r` passes
+  the value on, under error adaptors such as `.context(..)` but not `.map_err(..)`, and for a `let`
+  closure's call, not `.context(..)` or `.with_context(..)` either. The binding itself is then no
+  site. A later `let`, `for`, `if let`, `while let` or `match` arm that binds `r` again hides the
+  first binding where its own binding is in scope, except a `let` that passes `r` on under those
+  adaptors, such as `let r = r.map(..);`, which keeps it. A value that leaves only through
+  `r.map_err(f)` has its errors mapped, so the scope stays nested, as in
+  `async { .. }.await.map_err(f)?`, and so does a `let` closure's value that leaves through
+  `r.context(..)`, as in `inner(1).context(..)?`.
 * Other closures, such as the ones passed to iterator and stream adaptors, to a call whose result
-  the fn handles itself, or to a `tokio::spawn` whose task the fn doesn't await, async blocks, `try`
-  blocks and the bodies of `stream!` and `try_stream!`. Their errors leave the closure or the block,
-  and go wherever the closure's value goes.
+  the fn handles itself, or to a `tokio::spawn` whose task the fn doesn't await, the `let` closures
+  whose calls the fn handles itself or maps with `.context(..)`, `.with_context(..)` or
+  `.map_err(..)`, async blocks, `try` blocks and the bodies of `stream!` and `try_stream!`. Their
+  errors leave the closure or the block, and go wherever the closure's value goes.
 
 The arm bodies of a `select!` run at the fn's own depth. A closure that runs in place is scanned
 once, as part of the fn.
@@ -271,9 +279,10 @@ that the subsection is there exactly when the fn has such a site:
 
 * A fn with at least one confirmed site at its own depth needs the subsection, and gets a finding at
   its `# Errors` header without it. The fn's own depth is its body, the closures it runs in place,
-  the async blocks it awaits directly, the tail async block of a fn that returns an `impl Future`,
-  the closures passed to a call in a return position and what an awaited traced task runs, as [Which
-  sites are reported](#which-sites-are-reported) lists them.
+  the `let` closures it calls by name in a return position, the async blocks it awaits directly, the
+  tail async block of a fn that returns an `impl Future`, the closures passed to a call in a return
+  position and what an awaited traced task runs, as [Which sites are
+  reported](#which-sites-are-reported) lists them.
 * A fn with the subsection but no confirmed site at its own depth gets a finding at the
   subsection's header: either it has no site at its own depth, or none of its sites there is
   confirmed. In the second case, each unconfirmed site also has its own finding.
@@ -375,11 +384,6 @@ The rule is new and runs by default. To migrate a workspace:
 
 ## Known limits and when to suppress
 
-* The sites of a `let` closure that the fn calls stay in a nested scope, so they never require
-  `## Forwarded from values`, until
-  [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22). A `let` closure
-  passed by name to a call in a return position is unwrapped, so its sites are at the fn's own
-  depth.
 * Statements inside macro bodies, such as `select!` and `stream!`, aren't statement units for
   suppressions. Inside a macro body, an own-line `allow` covers only the next line, so it confirms a
   site whose `?` is on that line, and a trailing `allow` confirms the sites on its own line. An
@@ -402,12 +406,11 @@ The rule is new and runs by default. To migrate a workspace:
   is `Some(..)` or `None`, or the method it is passed to needs an `Option`, as `.filter_map(..)`
   does. So `.map(|x| { let p = x.parent?; p.checked_add(1) })` reports `x.parent?`. Confirm the
   site, or write the closure's return type.
-* A `let` closure that the fn calls, such as `let attempt = |x| { load(x)?; .. }; attempt(1)?`,
-  keeps its sites in a closure until
-  [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22) checks its body at
-  the call. When the closure's value isn't a call, such as `|x| { load(x)?; Ok(1) }`, the call
-  `attempt(1)?` is itself an opaque site at the fn's own depth, even if every error in the closure
-  is named.
+* A `let` closure or a closure that runs in place, called under `.context(..)`, `.with_context(..)`
+  or `.map_err(..)`, keeps its sites to itself. When its value isn't a call, such as
+  `|x| { load(x)?; Ok(1) }`, the call `inner(1).context(..)?` is itself an opaque site at the fn's
+  own depth, even if every error in the closure is named. Call it without the adaptor, or confirm
+  the site.
 * A call of a callback in a field, such as `(self.on_archive)(..)?`, is an opaque site.
 * A `let` of an `if` or a `match` whose branches are different calls isn't a binding of the calls,
   so `r` after `let r = if c { a() } else { b() };` is an opaque site. Return the calls from the

@@ -1247,26 +1247,33 @@ while their bodies are visited. The walk's own visit of the closure still counts
 scope, so the closure's callees are nested callees too, and a closure in any other position stays
 nested. An async block that the fn awaits directly, `async { .. }.await`, is handled the same way
 by `classify_in_place_async`, and so is the async block of `timeout(d, async { .. }).await??`.
-An in-place scope bound with `let`, `let r = async { .. }.await;` or `let r = (|| ..)();`, is run
-in place too when its value leaves the fn later. `visit_block` looks ahead in the statements after
-the `let` with `binding_exit_site`: the first `r?` gives its `Try` site, and a `return r` or a tail
-`r` gives `return_site`, each under the error adaptors other than `.map_err(..)`
-(`peel_forwarding_adaptors`) and outside nested scopes. It records the site in
-`in_place_let_sites` by the `let`'s position, and `visit_local` classifies the initializer there,
+An in-place scope bound with `let`, `let r = async { .. }.await;`, `let r = (|| ..)();` or
+`let r = inner(1);` of a `let` closure `inner`, is run in place too when its value leaves the fn
+later. `visit_block` looks ahead in the statements after the `let` with `binding_exit_site`: the
+first `r?` gives its `Try` site, and a `return r` or a tail `r` gives `return_site`, each under the
+error adaptors other than `.map_err(..)` (`peel_forwarding_adaptors`) and outside nested scopes.
+A later binding of `r` hides it from the look-ahead: `BindingExitFinder` stops at a `let` that
+binds `r` again, after its initializer, and skips the `if let`, `while let` and `for` bodies and
+the `match` arms whose patterns bind `r`, except that a `let` that passes `r` on under those
+adaptors (`passes_binding_on`), such as `let r = r.context(..);`, continues it. It records the site
+in `in_place_let_sites` by the `let`'s position, and `visit_local` classifies the initializer there,
 records the `let` in `in_place_lets`, and puts `r` in `in_place_bindings`, so that
-`classify_fallible` records nothing for `r`, under the same adaptors, such as `r.context(..)`. A
-binding whose value doesn't leave, such as one only logged, keeps the scope nested, and so does one
-whose value leaves only through `r.map_err(f)`, which maps the scope's errors: `r.map_err(f)?` is
-then classified like the inline `async { .. }.await.map_err(f)?`. Visiting a body twice records
-nothing twice that matters: the comparison dedups obligations by `ObligationKey`, the facts other
-than `obligations` are sets, `forwarded_sites` is checked before an anyhow macro is recorded, the
-opaque sites are merged by position, and the bindings are recomputed.
-They come out the same unless the closure shadows a binding it used earlier: a tail closure is
-visited a second time after the walk has seen its `let`s, so the earlier use resolves to the
-shadowing binding (see [Known limits](#known-limits)). An in-place closure at the tail of another
-one in a return position is visited twice per visit of the outer one, so the visits grow
-exponentially with the nesting depth of in-place closures in return positions. Real code nests one
-or two.
+`classify_fallible` records nothing for `r`, under the same adaptors, such as `r.context(..)`.
+`bind_local` puts the `r` of a `let` that passes it on in `in_place_bindings` too. A binding whose
+value doesn't leave, such as one only logged, keeps the scope nested, and so does one whose value
+leaves only through `r.map_err(f)`, which maps the scope's errors: `r.map_err(f)?` is then
+classified like the inline `async { .. }.await.map_err(f)?`. A `let` closure's call whose value
+leaves under `.context(..)` or `.with_context(..)` (`has_context_adaptor`), also through a `let`
+that passes it on, keeps the closure nested too, and `r` stays a call binding of its
+`tail_callee`, like the inline `inner(1).context(..)?`. Visiting a body twice records nothing twice
+that matters: the comparison dedups obligations by `ObligationKey`, the
+facts other than `obligations` are sets, `forwarded_sites` is checked before an anyhow macro is
+recorded, the opaque sites are merged by position, and the bindings are recomputed. They come out
+the same unless the closure shadows a binding it used earlier: a tail closure is visited a second
+time after the walk has seen its `let`s, so the earlier use resolves to the shadowing binding (see
+[Known limits](#known-limits)). An in-place closure at the tail of another one in a return position
+is visited twice per visit of the outer one, so the visits grow exponentially with the nesting
+depth of in-place closures in return positions. Real code nests one or two.
 
 The closures and async blocks passed to a call whose error leaves the fn, and the closure or async
 block that a traced spawned task runs, are unwrapped the same way (see [Closures passed to
@@ -1297,10 +1304,13 @@ names itself through a shadowed `let` binding is visited once.
   (`visit_pat` doesn't recurse), so an `Err(Error::X) =>` arm doesn't count as returning `Error::X`.
 
 `BodyFacts::is_infallible` is true when the body has no obligation, no literal error
-(`has_literal_error`, an error built in place as a literal or a message, recorded outside the
-scopes that `literal_error_nesting` counts), and no opaque site at depth 0
-(`has_own_depth_opaque_site`), which is what [`errors-doc-opaque`](#errors-doc-opaque) counts as the
-fn's own depth.
+(`has_literal_error`, an error built in place as a literal or a message, recorded outside the scopes
+that `literal_error_nesting` counts), no opaque site at depth 0 (`has_own_depth_opaque_site`), which
+is what [`errors-doc-opaque`](#errors-doc-opaque) counts as the fn's own depth, and no call of a
+`let` binding of a fn path (`fn_path_binding_calls`). Depth 0 holds the body and the scopes it runs
+there: the closures it runs in place, the `let` closures it calls by name in a return position, the
+async blocks it awaits directly, the closures passed to a call in a return position and what a
+traced task runs.
 
 The hooks that drive classification:
 
@@ -1688,11 +1698,28 @@ parentheses, then takes the first case that applies. An opaque site below is rec
     `visit_macro` records it, and neither does any other macro.
 16. A call that runs a closure in place: the closure called on the spot, `(|..| ..)(..)`, or the
     only argument of an `IN_PLACE_FNS` fn, such as `std::thread::scope(|scope| ..)`, unless the
-    closure is `async` or its body is an `async` block. The closure's body is visited at the current
-    depth, and its value and `return` values are classified at the same site.
+    closure is `async` or its body is an `async` block (`is_async_closure`). The closure's body is
+    visited at the current depth, and its value and `return` values are classified at the same site.
+    A call of a `let` closure by name (`called_let_closure`) is one too, outside nested scopes, when
+    the closure is in `scope_index`, doesn't return an `Option` and isn't async.
+    `classify_let_closure_call` sets `exit_anchor` to the call's `?`, the `?` where a `let` binding
+    of the call leaves, or the closure's name, unless an enclosing one is set, as for a closure
+    passed by name, and adds the closure to `unwrapping`, so a shadowed binding that names the
+    closure in its own body falls back to the `tail_callee`. It records the closure's exits once per
+    `LetClosureExit` in `unwrapped_let_closures`: the closure's position with the `exit_adaptor`,
+    `binding_mapping` and conversion in effect, and whether the call leaves at
+    `unwrapped_value_site`, so a later call of the same closure records nothing unless it maps or
+    converts the errors in another way, or may record an opaque site for a plain value that the
+    earlier call dropped. The call's position goes in `let_closure_call_positions`, where
+    `record_opaque` drops the sites of nested scopes: the walk's own visit of an enclosing closure
+    that is unwrapped too sees the call as nested. `binding_mapping` is kept, as for any in-place
+    closure, so match-forwarding maps the body's calls. `visit_stmts` takes a `let` of such a call
+    as an in-place scope bound with `let`, unless its value leaves under `.context(..)` or
+    `.with_context(..)`, or only a later binding of the same name leaves.
 17. Any other call or method call: `Forward(callee_of(expr))`, whose passed scopes are unwrapped as
     [Closures passed to calls](#closures-passed-to-calls) describes. A call whose callee can't be
-    named, such as `(self.callback)(..)`, is an opaque site.
+    named, such as `(self.callback)(..)`, is an opaque site. A call of a `let` binding of a fn path
+    records nothing, since the check reports it.
 18. A variable with a call binding: `Forward` of the bound callee. A variable with an untraced spawn
     binding: an error-shaped opaque site. A callable parameter that no local binding shadows, such
     as `fut` in `fut.await?`: `Forward` of the parameter.
@@ -1719,9 +1746,19 @@ spellings of callable arguments:
   `let r = std::thread::scope(|_| load()); r?` forwards `load`. The in-place fn itself is never a
   callee, so a bullet for `std::thread::scope` is stale, and the closure's callees are
   asked for instead.
-* A call of a `let` closure binding gives the callee of the closure body's tail. So `fetch(1)?`
-  after `let fetch = |key| load(key);` forwards `load`. A closure can't be named in a doc link, so
-  the binding itself is never a callee.
+* A call of a `let` closure binding in a return position runs the closure (case 16 of [Values that
+  leave the fn](#values-that-leave-the-fn)). Elsewhere, such as under an error adaptor at the call,
+  in a scrutinee or through a handled binding, it gives the callee of the closure body's tail
+  (`tail_callee`). So `fetch(1).map_err(E::A)?` after `let fetch = |key| load(key);` maps `load`. A
+  closure can't be named in a doc link, so the binding itself is never a callee.
+* A call of a `let` binding of a fn path (`fn_path_bindings`), such as `fetch(self, a)` after
+  `let fetch = Self::load;`, has no callee: `path_callee` gives none, `classify_fallible` records
+  nothing for it, and a `let` of its value goes to `in_place_bindings`. `visit_expr_call` records
+  each such call, at any depth, in `fn_path_binding_calls`, which the check reports, and the fn path
+  among `nested_callees`, so that a bullet for it isn't stale. `fn_path_binding` takes a path whose
+  last segment starts with a lowercase letter or `_`, and that is qualified or names no parameter,
+  name bound by a parameter's pattern (`pattern_param_names`), `value_origins` entry or `let`
+  closure, and an alias of such a binding.
 * A closure or `async` block passed to a call is one of the call's `passed_scopes`
   (`with_callable_args`), unless `runs_passed_scopes` excludes the call, and a fn path or a callable
   parameter passed to it is one of its first spellings, as [Closures passed to
@@ -2851,17 +2888,17 @@ Errors the scan can't attribute:
   argument is a closure runs it in place, `crossbeam::scope` included, whose `Err` is a panic
   payload. Method forms (`pool.scope(..)`, `span.in_scope(..)`) don't run in place, but their
   closures are unwrapped as closures passed to a call when the call is in a return position.
-* A bound closure or call that ends in an error adaptor (`let create = |d|
-  create_dir_all(d).context(..)`) keeps only the receiver's callee, not the adaptor's mapped errors,
-  so a call of it is a `Forward`. A bullet for `anyhow::Error` or for the mapped variants alone
-  doesn't document it, while the same call written in place, `create_dir_all(a).context(..)?`, is
-  an `Either`. Bindings could carry the adaptor's `ObligationKind` instead.
-* A call of a `let` closure binding forwards only the `tail_callee` of the closure's body, since the
-  binding stores no syntax. The body's `?` sites, `return Err(..)`s and anyhow macros stay nested,
-  and a call whose result the fn handles records nothing, as any call outside a return position
-  does. [y-scope/yscope-linter#22](https://github.com/y-scope/yscope-linter/issues/22) tracks
-  visiting the body at the site of each call in a return position, as `classify_in_place_closure`
-  does.
+* A call of a `let` closure that isn't unwrapped, under an error adaptor at the call or in a
+  scrutinee (`let create = |d| create_dir_all(d).context(..); create(a).map_err(E::Io)?`), keeps
+  only the `tail_callee` of the closure's body, without the body's own adaptor, which the adaptor at
+  the call then maps. The body's `?` sites, `return Err(..)`s and anyhow macros stay nested, as
+  those of a closure that runs in place under an adaptor do.
+* A `match` that wraps the error of a call of an unwrapped `let` closure, as in
+  `match inner(1) { Err(e) => Err(E::W(e)), .. }`, records only an `Either` of the closure's
+  `tail_callee` (`wrap_binding`), as for a closure that runs in place, so the body's other exits
+  aren't required.
+* The first call of a `let` closure that records its exits is the first in scan order, not source
+  order: the fn's tail is classified after its statements are visited.
 * Mappers and constructors defined in another file, or more than one helper level deep, are
   `EitherUnknown`, whose call bullet takes any linked `as` clause.
 * A pass-through or error-building helper is recognized only by the location, signature and body of
@@ -2898,8 +2935,13 @@ Matching:
   result bound before it leaves (`let r = handle.await?; r?`), and a multi-argument spawn such as
   `Retry::spawn(strategy, || ..)` aren't. A custom one-argument `spawn` is traced as a task.
 * Closures and async blocks inside macro bodies aren't in `scope_index`, so they aren't unwrapped
-  when passed to a call, such as one in a `select!` arm. A `let` closure passed by name is visited
-  with the bindings in effect at the call. An async block bound with `let` and passed by name
+  when passed to a call, such as one in a `select!` arm. A `let` closure passed or called by name is
+  visited with the bindings in effect at the call, and a shadowed binding that names the closure
+  being unwrapped in its own body falls back to its `tail_callee`, so the earlier closure of that
+  name is missed. Only `let name = <fn path>;` binds a fn path: an alias of a callable parameter or
+  of a `let` closure is followed nowhere and forwards the alias, a binding of a fn path passed by
+  name (`.map(read)`) names no callee, and a name that `value_origins` misses, such as one a
+  `while let` binds, is taken as a fn path. An async block bound with `let` and passed by name
   (`let fut = async { .. }; call(fut)`) isn't unwrapped, since only closures have `let` bindings
   that keep their position, so its calls are nested callees.
 * The heuristic of [Closures passed to calls](#closures-passed-to-calls) assumes that a function
