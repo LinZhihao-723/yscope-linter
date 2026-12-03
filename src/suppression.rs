@@ -160,6 +160,22 @@ impl Suppressions {
         })
     }
 
+    /// Decides whether an `allow` that names `rule_id` covers `line` by its lines alone, as for a
+    /// diagnostic without a fn header. For a rule confirmed per statement, once
+    /// [`Self::reject_header_statement_rules`] and [`Self::extend_statements`] have run, this tells
+    /// whether a statement-level `allow` confirms a finding at `line`, since no other form can name
+    /// the rule.
+    ///
+    /// # Returns
+    ///
+    /// Whether such an `allow` covers `line`.
+    pub fn confirms(&self, rule_id: RuleId, line: usize) -> bool {
+        self.suppressions.iter().any(|suppression| {
+            matches!(suppression.scope, Scope::Unit { lines, .. } if lines.contains(line))
+                && suppression.rule_ids.contains(&rule_id)
+        })
+    }
+
     /// Takes the rules confirmed per statement out of each `allow` suppression in a fn's header,
     /// since such a suppression covers every finding of the fn. A suppression is in a header when
     /// its lines, before [`Self::extend_statements`] extends them, intersect one of `fn_headers`:

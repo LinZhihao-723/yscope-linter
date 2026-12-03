@@ -62,9 +62,9 @@ fn load(path: &str) -> Result<Config, Error> {
 ```
 
 > [!IMPORTANT]
-> The format is phase A of
+> The format is phases A and B of
 > [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23). The parts that
-> phases B and C change are listed in [Pending: phases B and C](#pending-phases-b-and-c).
+> phase C changes are listed in [Pending: phase C](#pending-phase-c).
 
 ## Contents
 
@@ -75,7 +75,7 @@ fn load(path: &str) -> Result<Config, Error> {
 * [How calls and errors are matched to bullets](#how-calls-and-errors-are-matched-to-bullets)
 * [The reverse checks](#the-reverse-checks)
 * [Diagnostics](#diagnostics)
-* [Pending: phases B and C](#pending-phases-b-and-c)
+* [Pending: phase C](#pending-phase-c)
 * [Known limits and when to suppress](#known-limits-and-when-to-suppress)
 
 ## Which fns are checked
@@ -481,7 +481,7 @@ fn submit(&self, request: Request) -> Result<(), Error> {
 
 ### `Forwarded from values`
 
-This subsection documents the errors of [opaque sites](#spawned-tasks-and-other-opaque-sources):
+This subsection documents the errors of [opaque sites](#spawned-tasks-and-other-opaque-sites):
 values whose source the rule can't name, such as `res?` on a variable. Its bullets can't be matched
 to sites without types, so `errors-doc` doesn't read them: any content is accepted, and a reviewer
 checks it. The sites themselves are reported by [`errors-doc-opaque`](errors-doc-opaque.md) until a
@@ -491,9 +491,12 @@ statement-level `allow` confirms them.
 /// * <what the value is>'s errors[, as [`E::V`]][, <when>].
 ```
 
-Whether the subsection must be present is [pending](#pending-phases-b-and-c): today it is neither
-required nor reported, except as the fix that the no-subsection finding suggests for a section
-without subsections of a fn whose only error sources are opaque.
+Whether the subsection must be present is checked by `errors-doc-opaque`: a fn needs it exactly
+when it has a confirmed site at its own depth, as [`Forwarded from
+values`](errors-doc-opaque.md#forwarded-from-values) describes. `errors-doc` names it only as the
+fix that the no-subsection finding suggests for a section without subsections of a fn whose only
+error sources are opaque sites at its own depth, and as the place where a stale bullet beside such
+a site may move.
 
 ## Errors returned directly
 
@@ -747,11 +750,11 @@ example.rs:15:16: DOC002 errors-doc: `send` returns [`Error::Transport`] directl
 The fix is ``* [`Error::Transport`] if the channel is closed.`` under `Returned directly`, in place
 of the `transport_error` bullet.
 
-A helper that can't be resolved, such as one in another file, makes the error unknown, which relaxes
-the [reverse checks](#the-reverse-checks). So does a method of a variable bound to a call, of a
-parameter or of a field of `self` that isn't a conversion, an error adaptor or a value method, such
-as `Err(reader.corrupt(..))` or `.ok_or_else(|| reader.corrupt(..))`, which the rule treats as a
-helper too. A helper fn in `.ok_or(helper(..))`, `.ok_or_else(|| helper(..))` and a block-bodied
+A helper that can't be resolved, such as one in another file, makes the error unknown. So does a
+method of a variable bound to a call, of a parameter or of a field of `self` that isn't a
+conversion, an error adaptor or a value method, such as `Err(reader.corrupt(..))` or
+`.ok_or_else(|| reader.corrupt(..))`, which the rule treats as a helper too. A helper fn in
+`.ok_or(helper(..))`, `.ok_or_else(|| helper(..))` and a block-bodied
 `.ok_or_else(|| { ..; helper(..) })` is resolved the same way, so one that can't be resolved, such
 as `crate::error::builder(..)` in another file, is such an error too. The error still needs a
 bullet:
@@ -828,9 +831,8 @@ mapping, and each bullet there must name a function whose errors the body forwar
   return position, such as
   `match fs::remove_file(p) { Err(e) if e.kind() == NotFound => Ok(()), r => r }` at the fn's tail,
   or `r => r?` anywhere. After an arm without a guard that takes every error, such as `Err(_)` or
-  `Err(e)`, the catch-all arm only sees `Ok` values, so it forwards nothing, and its binding is an
-  [opaque source](#spawned-tasks-and-other-opaque-sources) as on any other `match`. The same holds
-  for the `match` of a `let` that keeps the call's `Result`.
+  `Err(e)`, the catch-all arm only sees `Ok` values, so it forwards nothing, and its binding is no
+  error source. The same holds for the `match` of a `let` that keeps the call's `Result`.
 * `.clone()` of a call or of a binding of one: `let r = call(); r.clone()?`.
 * A method of `self` that the file defines, even when its name is a value method's, such as
   `self.expect(b':')?`, and an awaited `.collect()`, such as `body.collect().await?`.
@@ -1045,7 +1047,7 @@ fn queue_upload(&self, job: Job) -> Result<(), Error> {
 A closure passed to a function is different when the function returns the closure's result. Then the
 errors the closure builds leave the fn through that call. Either a bullet for the function under
 `Forwarded from calls` or a bullet for each of those errors under `Returned directly` documents it.
-This either-or is [pending](#pending-phases-b-and-c):
+This either-or is [pending](#pending-phase-c):
 
 ```rust
 /// Runs the job.
@@ -1081,10 +1083,8 @@ documents it.
 
 An async block that the fn awaits directly, such as `async { .. }.await?`, runs in place too: its
 `?` sites, `return`s and value are the fn's own, and its value leaves the fn where the `.await`
-does. So `async { load().await?; Ok(()) }.await?` forwards `load`. Its opaque sources relax the
-reverse checks only through a `?` on the block, and only if the block has an opaque source, error or
-site of its own, as [Spawned tasks and other opaque
-sources](#spawned-tasks-and-other-opaque-sources) describes.
+does. So `async { load().await?; Ok(()) }.await?` forwards `load`, and an opaque site in the block
+is a site at the fn's own depth.
 
 A closure that runs in place is part of the fn when the call's value leaves the fn, in a return
 position. Its value is the call's value, so its `?` sites, `return`s, anyhow macros and value are
@@ -1138,7 +1138,7 @@ example.rs:14:7: DOC002 errors-doc: `run` forwards errors from `store`, but `For
 example.rs:23:23: DOC002 errors-doc: `run` forwards errors from `compress`, but `Forwarded from calls` has no bullet for it; add "* [`compress`]'s errors."
 ```
 
-### Spawned tasks and other opaque sources
+### Spawned tasks and other opaque sites
 
 Some errors leave the fn from a source the rule can't name. Each place where one does is an opaque
 site:
@@ -1150,7 +1150,8 @@ site:
   `x`. A returned `Err(..)?` is none, since its `?` always returns the error.
 * A future of `try_join!` that isn't a call, a macro or an async block, and a `select!` or a
   `try_join!` at a `?` whose arguments the rule can't parse.
-* A `?` inside a macro whose arguments the rule can't parse, such as `sqlx::query!(.. load()?)`.
+* A `?` inside a macro whose arguments the rule can't parse, such as
+  `tracing::info!(id = ?id, "{}", load()?)`.
 * `Err(e)` of a value, such as `Err(error)` or `Err(error.into())`, and a call whose callee can't be
   named, such as `(self.callback)(..)?`.
 * `.map_err(f)`, `.context(..)` or `.ok_or_else(f)` on a value, where the rule can't resolve what it
@@ -1159,19 +1160,12 @@ site:
 These need no bullet under `Returned directly` or `Forwarded from calls`: their errors go under
 [`Forwarded from values`](#forwarded-from-values). Each site is reported by
 [`errors-doc-opaque`](errors-doc-opaque.md), which a reviewer answers by confirming the site with a
-statement-level `allow` once its errors are documented, also in closures and async blocks. Until
-[phase B](#pending-phases-b-and-c), they also relax the reverse checks:
+statement-level `allow` once its errors are documented, also in closures and async blocks. A
+confirmed site at the fn's own depth makes `errors-doc-opaque` require the subsection.
 
-* A bullet under `Forwarded from calls` for a function that the body mentions is kept.
-* A head under `Returned directly` that names an error type rather than a variant, such as
-  `tokio::task::JoinError`, is kept.
-
-An opaque site in an async block that the fn awaits directly, or in an in-place scope bound with
-`let`, relaxes them only through a `?` on the block or a use of the binding, and only if the block
-or the scope has an opaque site of its own. A returned `x?` and a returned index or dereference
-relax nothing. `Ok` and `Some` passed as a callable whose value a method may return, such as the
-`Ok` of `o.map_or_else(|| Err(Error::A), Ok)` or of `call().and_then(Ok)`, build no error, so they
-are no opaque sites, but they relax the reverse checks as one does.
+Opaque sites keep no bullet under `Returned directly` or `Forwarded from calls`, so the [reverse
+checks](#the-reverse-checks) report a bullet for an error that leaves the fn only through such a
+site. A join error head beside an awaited task handle is stale:
 
 ```rust
 /// Uploads the job in a task.
@@ -1192,6 +1186,52 @@ fn run(&self, job: Job) -> Result<(), Error> {
     Ok(())
 }
 ```
+
+```console
+$ yscope-linter example.rs
+example.rs:3:1: DOC005 errors-doc-opaque: `run` forwards errors from values at 2 confirmed opaque sites on line 15, but `# Errors` has no `## Forwarded from values` subsection; add it as the last subsection, and describe those errors in it
+example.rs:7:1: DOC002 errors-doc: [`tokio::task::JoinError`] is documented under `Returned directly`, but `run` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `run` forwards carries it, move the bullet under `Forwarded from values`
+```
+
+The join error moves under `## Forwarded from values`. The `upload` bullet is kept, since the
+call's error leaves the async block that the fn spawns, which makes `upload` a nested callee, as
+[Stale `Forwarded from calls` bullets](#stale-forwarded-from-calls-bullets) describes:
+
+```rust
+/// Uploads the job in a task.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`upload`]'s errors.
+///
+/// ## Forwarded from values
+///
+/// * The upload task's join error, as [`tokio::task::JoinError`], if the task panics.
+fn run(&self, job: Job) -> Result<(), Error> {
+    let handle = tokio::spawn(async move { upload(job).await });
+    // yscope-linter: allow(errors-doc-opaque): the join error and `upload`'s are documented
+    handle.await??;
+    Ok(())
+}
+```
+
+A task that the fn spawns from a call's future, such as `tokio::spawn(upload(job))`, has no call
+whose error leaves the fn or a nested scope of its body, so there the `upload` bullet is stale, and
+`upload`'s errors go under `## Forwarded from values` beside the join error. So do the errors of a
+task that another fn spawns, whose handle the fn receives as a parameter or a field, and those of
+the futures of `select!` arms and of `tokio::join!(..)`: the body forwards none of these calls, so
+their callees' bullets are stale too. Phase C of
+[y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23) will attribute the
+join error and the task's errors of a traceable handle, as [Pending: phase C](#pending-phase-c)
+lists. The bindings of `select!` arms and the outputs of `tokio::join!(..)` stay opaque after phase
+C: attributing them to their futures is a later change, which may move those bullets back under
+`## Forwarded from calls`.
+
+`Ok` and `Some` passed as a callable whose value a method may return, such as the `Ok` of
+`o.map_or_else(|| Err(Error::A), Ok)` or of `call().and_then(Ok)`, build no error, so they are no
+opaque sites.
 
 A literal or a message built in place, such as `Err(())`, `Err(format!(..))` or
 `Err("closed".to_owned())`, is no opaque site: its source is the site itself, and there is no error
@@ -1451,10 +1491,13 @@ A head is never stale in these cases:
 
 * It names the fn's own error type, such as `Error` in a `Result<T, Error>` fn, or `anyhow::Error`
   in an [`anyhow` fn](#anyhow-fns).
-* The body maps an error with a mapper the rule can't resolve. This relaxation is
-  [pending](#pending-phases-b-and-c).
-* The body has an opaque source, and the head names an error type rather than a variant, such as
-  `tokio::task::JoinError`. This relaxation is [pending](#pending-phases-b-and-c) too.
+
+Neither an opaque site nor a mapper the rule can't resolve keeps a head. What a mapper the rule
+can't resolve builds goes in the `as` clause of its call's bullet, such as
+``* [`send`]'s errors, as [`Status`].`` for `send().map_err(to_status)?`, and the call still needs
+that bullet. An error that leaves the fn through an opaque site goes under [`Forwarded from
+values`](#forwarded-from-values): beside an opaque site at the fn's own depth, the finding says that
+the bullet may move there.
 
 A variant that a call's error is mapped into, such as the `X::InvalidId` of `.map_err(X::from)`, is
 documented by the call's bullet with an `as` clause, not by a head: a head for it is stale. So is a
@@ -1527,9 +1570,16 @@ A bullet is kept in these cases:
 * It names, in a code span, a callable parameter of the fn that the body mentions.
 * It names the same-name fn that a trait impl method calls through `Self::`, its type or `self.`,
   and the file has no inherent fn of that name. See [Recursion](#recursion).
-* The body mentions the function and has an opaque source or an unresolved mapper, or the body has
-  an opaque source and some fn of the file calls the function. These relaxations are
-  [pending](#pending-phases-b-and-c).
+
+A function that the body only mentions is stale even beside an opaque site, and its errors go under
+[`Forwarded from values`](#forwarded-from-values). This includes:
+
+* A function whose task another fn spawns.
+* A future of `select!` or `tokio::join!(..)`, whose result reaches the fn as a value.
+* A call inside a macro whose arguments the rule can't parse, such as the `load` of
+  `tracing::info!(id = ?id, "{}", load()?)`.
+
+Beside an opaque site at the fn's own depth, the finding says so.
 
 A bullet that names a type rather than a function gets a format finding instead.
 
@@ -1609,7 +1659,7 @@ documented.
 | `` `f` returns the [`E`] that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds, or "* [`E`] if ..." `` | `Err(h(..))` returns an error that the helper `h` builds, and the scan can't resolve which. `E` is `h`'s return type. | Add a bullet for the error `h` builds. |
 | `` `f` returns an error that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds `` | The same, when `h`'s return type isn't known, such as for a helper in another file. | Add a bullet for the error `h` builds. |
 | `` `f` can fail, but its `# Errors` section has no subsection; document its errors under `## Returned directly` and `## Forwarded from calls` `` | A section without subsections, in a fn whose body has an error source. | Add the subsections. |
-| `` `f` can fail, but its `# Errors` section has no subsection; document the errors of the values it forwards under `## Forwarded from values` `` | The same, in a fn whose only error sources are [opaque](#spawned-tasks-and-other-opaque-sources). | Add the subsection. |
+| `` `f` can fail, but its `# Errors` section has no subsection; document the errors of the values it forwards under `## Forwarded from values` `` | The same, in a fn whose only error sources are [opaque sites](#spawned-tasks-and-other-opaque-sites) at its own depth. A fn whose only opaque sites are in nested scopes, such as closures, gets no finding. | Add the subsection. |
 
 ### `as` clauses
 
@@ -1655,7 +1705,9 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
 | `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, or document the call that returns it under `Forwarded from calls` `` | See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Document the call that returns it, or remove the bullet. |
+| `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `f` forwards carries it, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if the error leaves the fn through the site. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards `` | See [Stale `Forwarded from calls` bullets](#stale-forwarded-from-calls-bullets). The body never calls `g`, or calls it without forwarding its error. | Name the function that is forwarded, or remove the bullet. |
+| `` "[`g`]'s errors" names a function whose errors `f` never forwards from a call; remove the bullet, or, if a value that `f` forwards carries them, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if `g`'s errors reach the fn in a value, such as a task handle or a `select!` arm's binding. |
 | `` "[`g`]'s errors" repeats an earlier bullet with the same `as` clause; remove it `` | Two bullets for the same call and mapping. | Remove one. |
 | `` "[`g`]'s errors" documents a forwarded call; move it to `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
 | `` [`E::V`] documents an error rather than a forwarded call; move it to `Returned directly` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
@@ -1678,6 +1730,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` the subsections go in the order `## Returned directly`, `## Forwarded from calls`, `## Forwarded from values`; move `## Returned directly` up `` | Subsections out of order. | Reorder them. |
 | `` the section has a second `## Forwarded from calls` subsection; merge them `` | Two subsections of a kind. | Merge them. |
 | `` `## Returned directly` documents nothing; add its bullets or remove the subsection `` | An empty subsection. | Remove it. |
+| `` `## Forwarded from values` documents nothing; describe the errors of the values that `f` forwards `` | An empty `Forwarded from values` subsection in a fn with an [opaque site](#spawned-tasks-and-other-opaque-sites) at its own depth, which [`errors-doc-opaque`](errors-doc-opaque.md) requires the subsection for once the site is confirmed. | Describe the values' errors in it. |
 | `` start the bullet with a link to the error it documents, such as "* [`Error::NotFound`] if ..." `` | A `Returned directly` bullet without a linked head. | Link the error. |
 | `` a bullet documents one error; write a bullet for each of [`E::A`] and [`E::B`] `` | Several heads in one bullet. | Split the bullet. |
 | `` this bullet names no function; write "* [`path::to::func`]'s errors." `` | A `Forwarded from calls` bullet that doesn't start with a link or a code span. | Name the function. |
@@ -1774,20 +1827,19 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
   test code, and the parent file can't be read or parsed. See [Which fns are
   checked](#which-fns-are-checked).
 
-## Pending: phases B and C
+## Pending: phase C
 
 These parts of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23) aren't
-implemented yet, so the rule keeps its earlier behavior for them:
+implemented yet, so the rule keeps its current behavior for them:
 
-* **Phase B:** the presence rule of `Forwarded from values`, which will require the subsection when
-  the fn has a confirmed opaque site at its own depth and report it otherwise; and the removal of
-  the relaxations of the reverse checks beside opaque sites and unresolved mappers: an unresolved
-  mapper keeps every `Returned directly` bullet, an opaque source keeps type heads, and a mentioned
-  or file-called function's bullet is kept.
-* **Phase C:** closures passed to a call, whose errors will be documented in the fn's subsections
-  beside a bullet for the call, rather than either-or; spawned tasks, whose join error and task
-  error will be attributed for a traceable handle; and the signature, body and call-site
-  constraints of pass-through helpers.
+* Closures passed to a call, whose errors will be documented in the fn's subsections beside a
+  bullet for the call, rather than either-or. Until then, their opaque sites are nested, so they
+  don't require `Forwarded from values`.
+* Spawned tasks. For a handle that can be traced to its spawn call, the join error will go under
+  `Returned directly` with the head `tokio::task::JoinError`, and the task's errors will be
+  forwarded from what it runs. Until then, an awaited handle is an opaque site, so both go under
+  `Forwarded from values`, and a `tokio::task::JoinError` head is stale.
+* The signature, body and call-site constraints of pass-through helpers.
 
 ## Known limits and when to suppress
 
@@ -1812,7 +1864,7 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   items it collects.
 * A closure passed to a call, such as the `|| read(p).map_err(Error::Io)` of
   `retry(|| read(p).map_err(Error::Io))?`, makes the call's bullet accept either no `as` clause or
-  one naming the closure's errors, until [phase C](#pending-phases-b-and-c) checks such closures.
+  one naming the closure's errors, until [phase C](#pending-phase-c) checks such closures.
   An adaptor of a closure value that converts or adds a context, such as
   `retry(|| read(p).context(..))?`, maps the call as it maps `read`.
 * A binding of a sink call without a type annotation, such as
@@ -1824,6 +1876,9 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * The `anyhow` result type is recognized only as [`anyhow` fns](#anyhow-fns) describes.
 * Different functions with the same last segment, such as two `send` methods, satisfy each other's
   unqualified bullets.
+* A qualified head whose last segment is the name of the fn's own error type, such as
+  ``[`sqlx::Error`]`` or ``[`io::Error`]`` in a `Result<T, Error>` fn, is taken as the own type, so
+  it is never stale, even beside an opaque site or in a fn that returns no error.
 * Query builder types are known only for the `sqlx` fns listed above.
 * A callable argument named by an unqualified path that the file doesn't declare, such as
   `execute(cfg, imported_fn)`, isn't a spelling of the call. Forward `execute`.

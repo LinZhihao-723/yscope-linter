@@ -1,14 +1,22 @@
-//! The entry point of the `errors-doc-opaque` rule: the opaque sites of each documented fn.
+//! The entry point of the `errors-doc-opaque` rule: the opaque sites of each documented fn, and
+//! whether its `# Errors` section has a `Forwarded from values` subsection.
 
 use crate::diagnostic::Diagnostic;
+use crate::diagnostic::counted;
+use crate::diagnostic::join_words;
 use crate::doc::doc_lines;
 use crate::file_context::FileContext;
 use crate::rules::RuleId;
 use crate::rules::errors_doc::body;
+use crate::rules::errors_doc::body::BodyFacts;
 use crate::rules::errors_doc::body::OpaqueSite;
 use crate::rules::errors_doc::errors_section;
+use crate::rules::errors_doc::errors_section::ErrorsSection;
+use crate::rules::errors_doc::errors_section::SectionShape;
+use crate::rules::errors_doc::errors_section::SubsectionKind;
 use crate::rules::errors_doc::file_index::FileIndex;
 use crate::rules::errors_doc::items;
+use crate::rules::errors_doc::items::FnItem;
 
 /// Checks the opaque error sites of the fns in each file of a run.
 #[derive(Debug)]
@@ -31,9 +39,18 @@ impl Checker {
     ///
     /// # Returns
     ///
-    /// A diagnostic at each opaque site of each fn's body, at every depth. Each one's anchor span
-    /// is the whole fn, and none has a fn header, so only a suppression that covers the site's
-    /// statement confirms it.
+    /// For each fn, in this order:
+    ///
+    /// * A diagnostic at each opaque site of its body, at every depth.
+    /// * A diagnostic at the `# Errors` header if a statement-level suppression confirms some
+    ///   opaque site at the fn's own depth, and the section has no `Forwarded from values`
+    ///   subsection.
+    /// * A diagnostic at the `Forwarded from values` header if the section has one, but no opaque
+    ///   site at the fn's own depth is confirmed.
+    ///
+    /// The fn's own depth is its body, the closures it runs in place and the async blocks it awaits
+    /// directly. Each diagnostic's anchor span is the whole fn, and none has a fn header, so only a
+    /// suppression that covers a site's statement confirms the site.
     pub fn check(&self, context: &FileContext<'_>) -> Vec<Diagnostic> {
         let Some(syntax_tree) = context.syntax_tree(RuleId::ErrorsDocOpaque) else {
             return Vec::new();
@@ -44,17 +61,20 @@ impl Checker {
         let mut diagnostics = Vec::new();
         let file_index = FileIndex::build(syntax_tree);
         for fn_item in items::collect(syntax_tree, self.skip_tests) {
-            if fn_item.block.is_none()
-                || errors_section::parse(&doc_lines::collect(fn_item.attrs)).is_none()
-            {
+            if fn_item.block.is_none() {
                 continue;
             }
+            let Some(section) = errors_section::parse(&doc_lines::collect(fn_item.attrs)) else {
+                continue;
+            };
             let facts = body::scan(&fn_item, &file_index);
             diagnostics.extend(
                 facts
                     .opaque_sites
                     .iter()
-                    .map(|opaque_site| site_diagnostic(opaque_site).with_anchor(fn_item.anchor)),
+                    .map(site_diagnostic)
+                    .chain(presence_diagnostic(&fn_item, &section, &facts, context))
+                    .map(|diagnostic| diagnostic.with_anchor(fn_item.anchor)),
             );
         }
         diagnostics
@@ -91,13 +111,136 @@ fn site_diagnostic(opaque_site: &OpaqueSite) -> Diagnostic {
     )
 }
 
+/// Checks that `section`, the `# Errors` section of `fn_item`, has a `Forwarded from values`
+/// subsection exactly when a statement-level suppression confirms some opaque site of `facts` at
+/// the fn's own depth, as `context` decides. A subsection header whose title only resembles
+/// `Forwarded from values`, which `errors-doc` reports, counts as one.
+///
+/// # Returns
+///
+/// The diagnostic of a missing or unneeded subsection, before its anchor is set, or [`None`] if the
+/// section has the subsection exactly when it needs one.
+fn presence_diagnostic(
+    fn_item: &FnItem<'_>,
+    section: &ErrorsSection,
+    facts: &BodyFacts,
+    context: &FileContext<'_>,
+) -> Option<Diagnostic> {
+    let fn_name = &fn_item.name;
+    let is_confirmed = |opaque_site: &&OpaqueSite| {
+        context.is_confirmed(RuleId::ErrorsDocOpaque, opaque_site.position.line)
+    };
+    let (own_sites, nested_sites): (Vec<&OpaqueSite>, Vec<&OpaqueSite>) = facts
+        .opaque_sites
+        .iter()
+        .partition(|opaque_site| opaque_site.nested_scope.is_none());
+    let confirmed_own_sites: Vec<&OpaqueSite> =
+        own_sites.iter().copied().filter(is_confirmed).collect();
+    let values_heading = SubsectionKind::ForwardedFromValues.heading(section.level);
+    let values_header = section
+        .subsections
+        .iter()
+        .find(|subsection| subsection.kind == SubsectionKind::ForwardedFromValues);
+    let message = match values_header {
+        None if !confirmed_own_sites.is_empty() => {
+            let advice = match section.shape {
+                SectionShape::Subsections => "add it as the last subsection",
+                SectionShape::NoSubsections { .. } | SectionShape::Empty => "add it",
+            };
+            format!(
+                "`{fn_name}` forwards errors from values at {} on {}, but `{} Errors` has no \
+                 `{values_heading}` subsection; {advice}, and describe those errors in it",
+                counted(confirmed_own_sites.len(), "confirmed opaque site"),
+                lines_phrase(&confirmed_own_sites),
+                "#".repeat(section.level)
+            )
+        }
+        Some(_) if confirmed_own_sites.is_empty() => {
+            let reason = match own_sites.as_slice() {
+                [] => format!(
+                    "`{fn_name}` has no opaque site at its own depth, so `{values_heading}` \
+                     documents no error that leaves it; remove the subsection"
+                ),
+                [_] => format!(
+                    "`{fn_name}` has `{values_heading}`, but its opaque site at its own depth \
+                     isn't confirmed; confirm the site with `// yscope-linter: \
+                     allow(errors-doc-opaque): <reason>` on its statement if the subsection \
+                     documents its errors, or remove the subsection"
+                ),
+                _ => format!(
+                    "`{fn_name}` has `{values_heading}`, but none of its {} at its own depth is \
+                     confirmed; confirm each site whose errors the subsection documents with `// \
+                     yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or \
+                     remove the subsection",
+                    counted(own_sites.len(), "opaque site")
+                ),
+            };
+            let confirmed_nested_sites: Vec<&OpaqueSite> =
+                nested_sites.into_iter().filter(is_confirmed).collect();
+            format!(
+                "{reason}{}",
+                nested_sites_note(fn_name, &confirmed_nested_sites)
+            )
+        }
+        None | Some(_) => return None,
+    };
+    let position = values_header.map_or(section.header, |values_header| values_header.position);
+    Some(Diagnostic::new(
+        RuleId::ErrorsDocOpaque.into(),
+        position,
+        message,
+    ))
+}
+
+/// # Returns
+///
+/// The note that the errors of `confirmed_nested_sites`, the confirmed opaque sites of `fn_name` in
+/// scopes it doesn't run directly, are documented where their values go, or nothing if there are
+/// none.
+fn nested_sites_note(fn_name: &str, confirmed_nested_sites: &[&OpaqueSite]) -> String {
+    match confirmed_nested_sites {
+        [] => String::new(),
+        [_] => format!(
+            " (its confirmed opaque site on {} is in a closure or block that `{fn_name}` doesn't \
+             run directly, whose errors are documented where its value goes)",
+            lines_phrase(confirmed_nested_sites)
+        ),
+        _ => format!(
+            " (its {} on {} are in closures or blocks that `{fn_name}` doesn't run directly, \
+             whose errors are documented where their values go)",
+            counted(confirmed_nested_sites.len(), "confirmed opaque site"),
+            lines_phrase(confirmed_nested_sites)
+        ),
+    }
+}
+
+/// # Returns
+///
+/// The distinct lines of `opaque_sites`, which are in source order, such as "line 11" or "lines 11
+/// and 14".
+fn lines_phrase(opaque_sites: &[&OpaqueSite]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for opaque_site in opaque_sites {
+        let line = opaque_site.position.line.to_string();
+        if lines.last() != Some(&line) {
+            lines.push(line);
+        }
+    }
+    let noun = if lines.len() == 1 { "line" } else { "lines" };
+    format!("{noun} {}", join_words(&lines))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::config::RuleSet;
     use crate::config::Width;
     use crate::syntax::test_code::TestModuleCache;
+
+    /// The confirmation of an opaque site.
+    const ALLOW: &str = "// yscope-linter: allow(errors-doc-opaque): documented";
 
     /// Checks `source_text` as a file that no other file declares, with a checker that skips test
     /// code if `skip_tests` is set.
@@ -132,6 +275,93 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// Checks `source_text` as [`checked_with`] does, then applies its suppressions as a run of
+    /// only `errors-doc-opaque` does, so that confirmed sites drop out.
+    ///
+    /// # Returns
+    ///
+    /// Each diagnostic left, as `<line>:<column>: <message>` with the kind's code for a diagnostic
+    /// of another kind, sorted by position.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `source_text` doesn't parse.
+    fn finished_with(source_text: &str, skip_tests: bool) -> Vec<String> {
+        syn::parse_file(source_text).expect("valid file");
+        let test_module_cache = TestModuleCache::default();
+        let context = FileContext::new(
+            Path::new("nonexistent-fixture-directory/subject.rs"),
+            source_text,
+            Width::DEFAULT,
+            &test_module_cache,
+        );
+        let diagnostics = Checker::new(skip_tests).check(&context);
+        let rule_set: RuleSet = std::iter::once(RuleId::ErrorsDocOpaque).collect();
+        let test_skipping_rules = if skip_tests {
+            rule_set.clone()
+        } else {
+            std::iter::empty().collect()
+        };
+        let mut diagnostics = context.finish(diagnostics, &rule_set, &test_skipping_rules);
+        diagnostics.sort_by_key(Diagnostic::position);
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let position = diagnostic.position();
+                let kind = diagnostic.kind();
+                let code = if kind.rule_id() == Some(RuleId::ErrorsDocOpaque) {
+                    String::new()
+                } else {
+                    format!("{} ", kind.code())
+                };
+                format!(
+                    "{}:{}: {code}{}",
+                    position.line,
+                    position.column,
+                    diagnostic.message()
+                )
+            })
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The diagnostics left of `source_text`, as [`finished_with`] formats them without skipping
+    /// tests.
+    fn finished(source_text: &str) -> Vec<String> {
+        finished_with(source_text, false)
+    }
+
+    /// # Returns
+    ///
+    /// A fn named `subject` whose `# Errors` section has a `Forwarded from calls` subsection, then
+    /// a `Forwarded from values` subsection if `has_values` is set, and whose body is
+    /// `store.open()?;` then `body`. Without the subsection, `body` starts on line 10, and with it,
+    /// on line 14.
+    fn values_subject(has_values: bool, body: &str) -> String {
+        let values = if has_values {
+            "///\n/// ## Forwarded from values\n///\n/// * The store's pending errors.\n"
+        } else {
+            ""
+        };
+        format!(
+            "/// Does things.\n///\n/// # Errors\n///\n/// ## Forwarded from calls\n///\n/// * \
+             [`Store::open`]'s errors.\n{values}fn subject(store: &Store) -> Result<(), Error> \
+             {{\n    store.open()?;\n{body}}}\n"
+        )
+    }
+
+    /// # Returns
+    ///
+    /// The message of a missing `Forwarded from values` subsection in `subject`, for `sites` on
+    /// `lines` and the `advice` that fits the section's shape.
+    fn missing_message(sites: &str, lines: &str, advice: &str) -> String {
+        format!(
+            "`subject` forwards errors from values at {sites} on {lines}, but `# Errors` has no \
+             `## Forwarded from values` subsection; {advice}, and describe those errors in it"
+        )
     }
 
     /// # Returns
@@ -399,20 +629,338 @@ mod tests {
 
     #[test]
     fn findings_are_anchored_to_the_whole_fn_without_a_fn_header() {
-        let source_text = subject(&[], "    store.pending?;\n    todo!()\n");
-        let test_module_cache = TestModuleCache::default();
-        let context = FileContext::new(
-            Path::new("nonexistent-fixture-directory/subject.rs"),
-            &source_text,
-            Width::DEFAULT,
-            &test_module_cache,
+        let unconfirmed = subject(&[], "    store.pending?;\n    todo!()\n");
+        let missing = values_subject(false, &format!("    store.pending?; {ALLOW}\n    Ok(())\n"));
+        let unneeded = values_subject(true, "    store.pending?;\n    Ok(())\n");
+        for (source_text, last_line, num_findings) in
+            [(unconfirmed, 8, 1), (missing, 12, 2), (unneeded, 16, 2)]
+        {
+            let test_module_cache = TestModuleCache::default();
+            let context = FileContext::new(
+                Path::new("nonexistent-fixture-directory/subject.rs"),
+                &source_text,
+                Width::DEFAULT,
+                &test_module_cache,
+            );
+            let spans: Vec<_> = Checker::new(false)
+                .check(&context)
+                .iter()
+                .map(|diagnostic| (diagnostic.anchor(), diagnostic.fn_header()))
+                .collect();
+            let anchor = crate::line_ranges::LineSpan::new(1, last_line).expect("valid span");
+            assert_eq!(spans, vec![(anchor, None); num_findings], "`{source_text}`");
+        }
+    }
+
+    #[test]
+    fn confirmed_sites_at_the_fn_depth_need_forwarded_from_values() {
+        let missing = |sites: &str, lines: &str| {
+            format!(
+                "3:1: {}",
+                missing_message(sites, lines, "add it as the last subsection")
+            )
+        };
+        for (body, expected) in [
+            (
+                format!("    store.pending?; {ALLOW}\n    Ok(())\n"),
+                missing("1 confirmed opaque site", "line 10"),
+            ),
+            (
+                format!(
+                    "    {ALLOW}\n    store\n        .pending?;\n    store.other?; // \
+                     yscope-linter: allow(DOC005): documented\n    Ok(())\n"
+                ),
+                missing("2 confirmed opaque sites", "lines 12 and 13"),
+            ),
+            (
+                format!("    handle.await??; {ALLOW}\n    Ok(())\n"),
+                missing("2 confirmed opaque sites", "line 10"),
+            ),
+            (
+                format!(
+                    "    std::thread::scope(|_| {{\n        store.pending?; {ALLOW}\n        \
+                     Ok(())\n    }})\n"
+                ),
+                missing("1 confirmed opaque site", "line 11"),
+            ),
+            (
+                format!(
+                    "    async {{\n        store.pending?; {ALLOW}\n        Ok(())\n    }}\n    \
+                     .await\n"
+                ),
+                missing("1 confirmed opaque site", "line 11"),
+            ),
+            (
+                format!(
+                    "    tokio::select! {{\n        r = read_more() => {{\n            r?; \
+                     {ALLOW}\n        }}\n        () = stop() => {{}}\n    }}\n    Ok(())\n"
+                ),
+                missing("1 confirmed opaque site", "line 12"),
+            ),
+        ] {
+            assert_eq!(
+                finished(&values_subject(false, &body)),
+                [expected],
+                "`{body}`"
+            );
+            assert_eq!(
+                finished(&values_subject(true, &body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn tail_async_blocks_of_future_returning_fns_are_at_the_fn_depth() {
+        let source_text = format!(
+            "/// Does things.\n///\n/// # Errors\n///\n/// ## Forwarded from calls\n///\n/// * \
+             [`Store::open`]'s errors.\nfn subject(store: Store) -> impl Future<Output = \
+             Result<(), Error>> {{\n    async move {{\n        store.open().await?;\n        \
+             store.pending?; {ALLOW}\n        Ok(())\n    }}\n}}\n"
         );
-        let spans: Vec<_> = Checker::new(false)
-            .check(&context)
-            .iter()
-            .map(|diagnostic| (diagnostic.anchor(), diagnostic.fn_header()))
-            .collect();
-        let anchor = crate::line_ranges::LineSpan::new(1, 8).expect("valid span");
-        assert_eq!(spans, [(anchor, None)]);
+        assert_eq!(
+            finished(&source_text),
+            [format!(
+                "3:1: {}",
+                missing_message(
+                    "1 confirmed opaque site",
+                    "line 11",
+                    "add it as the last subsection"
+                )
+            )]
+        );
+    }
+
+    #[test]
+    fn unconfirmed_and_nested_sites_need_no_forwarded_from_values() {
+        assert_eq!(
+            finished(&values_subject(false, "    Ok(())\n")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            positions(&values_subject(false, "    store.pending?;\n    Ok(())\n")),
+            ["10:18"]
+        );
+        let nested = format!(
+            "    let items = cursor.map(|res| {{\n        res?; {ALLOW}\n        Ok(())\n    \
+             }});\n    tokio::spawn(async move {{\n        store.pending?; {ALLOW}\n        \
+             Ok(())\n    }});\n    let attempt = || {{\n        store.pending?; {ALLOW}\n        \
+             open()\n    }};\n    attempt()\n"
+        );
+        assert_eq!(
+            finished(&values_subject(false, &nested)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn broad_suppressions_confirm_no_site_for_forwarded_from_values() {
+        let header_allow = format!(
+            "{ALLOW}\n{}",
+            values_subject(false, "    store.pending?;\n    Ok(())\n")
+        );
+        let findings = finished(&header_allow);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings[0].starts_with("1:1: LNT002 "), "{findings:?}");
+        assert!(
+            findings[1].starts_with("11:18: `store.pending?`"),
+            "{findings:?}"
+        );
+        let set_allow = values_subject(
+            false,
+            "    store.pending?; // yscope-linter: allow(DOC): documented\n    Ok(())\n",
+        );
+        let findings = finished(&set_allow);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings[0].starts_with("10:18: `store.pending?`"),
+            "{findings:?}"
+        );
+        assert!(findings[1].starts_with("10:21: LNT002 "), "{findings:?}");
+    }
+
+    #[test]
+    fn forwarded_from_values_without_a_confirmed_site_at_the_fn_depth_is_unneeded() {
+        let no_site = "9:1: `subject` has no opaque site at its own depth, so `## Forwarded from \
+                       values` documents no error that leaves it; remove the subsection";
+        assert_eq!(finished(&values_subject(true, "    Ok(())\n")), [no_site]);
+        assert_eq!(
+            finished(&values_subject(true, "    store.pending?;\n    Ok(())\n")),
+            [
+                "9:1: `subject` has `## Forwarded from values`, but its opaque site at its own \
+                 depth isn't confirmed; confirm the site with `// yscope-linter: \
+                 allow(errors-doc-opaque): <reason>` on its statement if the subsection documents \
+                 its errors, or remove the subsection",
+                "14:18: `store.pending?` forwards the field `store.pending`, which `errors-doc` \
+                 can't attribute; confirm that `# Errors` documents its errors with `// \
+                 yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its \
+                 source, such as with `.map_err(..)`",
+            ]
+        );
+        let two_sites = finished(&values_subject(
+            true,
+            "    store.pending?;\n    store.other?;\n    Ok(())\n",
+        ));
+        assert_eq!(
+            two_sites[0],
+            "9:1: `subject` has `## Forwarded from values`, but none of its 2 opaque sites at its \
+             own depth is confirmed; confirm each site whose errors the subsection documents with \
+             `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or remove \
+             the subsection"
+        );
+        let nested = format!(
+            "    let items = cursor.map(|res| {{\n        res?; {ALLOW}\n        Ok(())\n    \
+             }});\n    Ok(())\n"
+        );
+        assert_eq!(
+            finished(&values_subject(true, &nested)),
+            [format!(
+                "{no_site} (its confirmed opaque site on line 15 is in a closure or block that \
+                 `subject` doesn't run directly, whose errors are documented where its value goes)"
+            )]
+        );
+        let let_closure = format!(
+            "    let attempt = || {{\n        store.pending?; {ALLOW}\n        open()\n    \
+             }};\n    let spawned = tokio::spawn(async move {{\n        store.other?; \
+             {ALLOW}\n        Ok(())\n    }});\n    attempt()\n"
+        );
+        assert_eq!(
+            finished(&values_subject(true, &let_closure)),
+            [format!(
+                "{no_site} (its 2 confirmed opaque sites on lines 15 and 19 are in closures or \
+                 blocks that `subject` doesn't run directly, whose errors are documented where \
+                 their values go)"
+            )]
+        );
+        let header_allow = format!(
+            "{ALLOW}\n{}",
+            values_subject(true, "    store.pending?;\n    Ok(())\n")
+        );
+        let findings = finished(&header_allow);
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert!(findings[0].starts_with("1:1: LNT002 "), "{findings:?}");
+        assert!(
+            findings[1].starts_with("10:1: `subject` has `## Forwarded from values`, but its"),
+            "{findings:?}"
+        );
+        assert!(
+            findings[2].starts_with("15:18: `store.pending?`"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn every_section_shape_without_forwarded_from_values_needs_it() {
+        for (doc, advice) in [
+            (
+                "/// Returns an error if:\n///\n/// * Forwards [`Store::open`]'s return values on \
+                 failure.\n",
+                "add it",
+            ),
+            ("/// Fails when the store does.\n", "add it"),
+            ("", "add it"),
+        ] {
+            let source_text = format!(
+                "/// Does things.\n///\n/// # Errors\n///\n{doc}fn subject(store: &Store) -> \
+                 Result<(), Error> {{\n    store.pending?; {ALLOW}\n    Ok(())\n}}\n"
+            );
+            let line = source_text
+                .lines()
+                .position(|line| line.contains("store.pending?"))
+                .expect("the site has a line")
+                + 1;
+            assert_eq!(
+                finished(&source_text),
+                [format!(
+                    "3:1: {}",
+                    missing_message("1 confirmed opaque site", &format!("line {line}"), advice)
+                )],
+                "`{doc}`"
+            );
+        }
+    }
+
+    #[test]
+    fn misspelled_or_wrongly_placed_forwarded_from_values_headers_count_as_present() {
+        for header in ["## Forwarded From Values:", "### Forwarded from values"] {
+            let source_text =
+                values_subject(true, &format!("    store.pending?; {ALLOW}\n    Ok(())\n"))
+                    .replace("## Forwarded from values", header);
+            assert_eq!(finished(&source_text), Vec::<String>::new(), "`{header}`");
+        }
+    }
+
+    #[test]
+    fn messages_name_the_headings_of_the_sections_level() {
+        let source_text =
+            values_subject(false, &format!("    store.pending?; {ALLOW}\n    Ok(())\n"))
+                .replace("/// # Errors", "/// ## Errors")
+                .replace(
+                    "/// ## Forwarded from calls",
+                    "/// ### Forwarded from calls",
+                );
+        assert_eq!(
+            finished(&source_text),
+            [
+                "3:1: `subject` forwards errors from values at 1 confirmed opaque site on line \
+                 10, but `## Errors` has no `### Forwarded from values` subsection; add it as the \
+                 last subsection, and describe those errors in it"
+            ]
+        );
+    }
+
+    #[test]
+    fn trait_declarations_are_skipped_and_default_methods_are_checked() {
+        let declaration =
+            "trait T {\n    /// Does things.\n    ///\n    /// # Errors\n    ///\n    /// ## \
+             Forwarded from values\n    ///\n    /// * The pending errors.\n    fn subject(&self) \
+             -> Result<(), Error>;\n}\n";
+        assert_eq!(finished(declaration), Vec::<String>::new());
+        let default_method = format!(
+            "trait T {{\n    /// Does things.\n    ///\n    /// # Errors\n    ///\n    /// ## \
+             Returned directly\n    ///\n    /// * [`Error::A`] if a.\n    fn subject(&self) -> \
+             Result<(), Error> {{\n        self.pending?; {ALLOW}\n        Err(Error::A)\n    \
+             }}\n}}\n"
+        );
+        assert_eq!(
+            finished(&default_method),
+            [format!(
+                "4:5: {}",
+                missing_message(
+                    "1 confirmed opaque site",
+                    "line 10",
+                    "add it as the last subsection"
+                )
+            )]
+        );
+    }
+
+    #[test]
+    fn test_code_needs_forwarded_from_values_only_when_tests_are_checked() {
+        let doc = "/// Checks.\n///\n/// # Errors\n///\n/// ## Returned directly\n///\n/// * \
+                   [`E::A`] if a.\n";
+        let source_text = format!(
+            "{doc}#[test]\nfn checks() -> Result<(), E> {{\n    value?; {ALLOW}\n    \
+             Ok(())\n}}\n#[cfg(test)]\nmod tests {{\n{}    fn helper() -> Result<(), E> \
+             {{\n        value?; {ALLOW}\n        Ok(())\n    }}\n}}\n",
+            doc.replace("///", "    ///")
+        );
+        let missing = |fn_name: &str, line: usize| {
+            missing_message(
+                "1 confirmed opaque site",
+                &format!("line {line}"),
+                "add it as the last subsection",
+            )
+            .replace("`subject`", &format!("`{fn_name}`"))
+        };
+        assert_eq!(
+            finished_with(&source_text, false),
+            [
+                format!("3:1: {}", missing("checks", 10)),
+                format!("17:5: {}", missing("helper", 23)),
+            ]
+        );
+        assert_eq!(checked_with(&source_text, true), Vec::<String>::new());
     }
 }

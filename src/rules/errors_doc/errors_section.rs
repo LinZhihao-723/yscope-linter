@@ -101,6 +101,14 @@ impl SubsectionKind {
 
     /// # Returns
     ///
+    /// The heading of the subsection in an `Errors` section at `level`, such as
+    /// `## Returned directly` for `# Errors`.
+    pub fn heading(self, level: usize) -> String {
+        format!("{} {}", "#".repeat(level + 1), self.title())
+    }
+
+    /// # Returns
+    ///
     /// The kind whose title is exactly `title`, or [`None`] if there is none.
     fn of_title(title: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.title() == title)

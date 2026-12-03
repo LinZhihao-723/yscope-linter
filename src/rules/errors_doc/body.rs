@@ -31,19 +31,9 @@ pub struct BodyFacts {
     /// The errors the body must document, in source order.
     pub obligations: Vec<Obligation>,
 
-    /// Whether an error from a source the scan can't name, such as a `?` on a variable, leaves the
-    /// fn outside the scopes that [`BodyScanner::relaxation_nesting`] counts, which relaxes the
-    /// reverse checks.
-    pub has_opaque_source: bool,
-
-    /// Whether an error that a mapper, constructor or conversion the scan can't resolve builds
-    /// leaves the fn outside the scopes that [`BodyScanner::relaxation_nesting`] counts, which
-    /// relaxes the reverse checks.
-    pub has_opaque_error: bool,
-
     /// Whether an error built in place as a literal or a message, such as `Err("closed")`, which
     /// has no error to document, leaves the fn outside the scopes that
-    /// [`BodyScanner::relaxation_nesting`] counts.
+    /// [`BodyScanner::literal_error_nesting`] counts.
     pub has_literal_error: bool,
 
     /// The error sites whose source the scan can't name, such as a `?` on a variable, at every
@@ -65,18 +55,20 @@ pub struct BodyFacts {
 impl BodyFacts {
     /// # Returns
     ///
-    /// Whether the body has no error source: no obligation, no opaque source or error that relaxes
-    /// the reverse checks, no literal error, and no opaque site at the fn's own depth, such as a
-    /// returned dereference, which relaxes nothing.
+    /// Whether the body has no error source: no obligation, no literal error, and no opaque site at
+    /// the fn's own depth.
     pub fn is_infallible(&self) -> bool {
-        self.obligations.is_empty()
-            && !self.has_opaque_source
-            && !self.has_opaque_error
-            && !self.has_literal_error
-            && self
-                .opaque_sites
-                .iter()
-                .all(|opaque_site| opaque_site.nested_scope.is_some())
+        self.obligations.is_empty() && !self.has_literal_error && !self.has_own_depth_opaque_site()
+    }
+
+    /// # Returns
+    ///
+    /// Whether some opaque site is at the fn's own depth: the body, the closures it runs in place
+    /// and the async blocks it awaits directly.
+    pub fn has_own_depth_opaque_site(&self) -> bool {
+        self.opaque_sites
+            .iter()
+            .any(|opaque_site| opaque_site.nested_scope.is_none())
     }
 }
 
@@ -320,8 +312,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         fn_item,
         file_index,
         nested_scopes: Vec::new(),
-        relaxation_nesting: 0,
-        fn_depth_opaque_count: 0,
+        literal_error_nesting: 0,
         closure_bindings: HashMap::new(),
         error_bindings: HashMap::new(),
         call_bindings: HashMap::new(),
@@ -670,15 +661,11 @@ struct BodyScanner<'context, 'ast> {
     /// last. `?` inside them doesn't leave the fn.
     nested_scopes: Vec<NestedScope>,
 
-    /// The number of scopes around the current node whose opaque sources and errors set neither
-    /// [`BodyFacts::has_opaque_source`] nor [`BodyFacts::has_opaque_error`]: the nested scopes, and
-    /// the in-place scopes that the scan runs at the fn's depth other than a closure called at an
-    /// error site, such as `async { .. }.await` or `let x = (|| ..)();`.
-    relaxation_nesting: usize,
-
-    /// The number of opaque sources, opaque errors and opaque sites recorded at the fn's depth, by
-    /// which an in-place scope tells whether it has any.
-    fn_depth_opaque_count: usize,
+    /// The number of scopes around the current node whose literal errors don't set
+    /// [`BodyFacts::has_literal_error`]: the nested scopes, and the in-place scopes that the scan
+    /// runs at the fn's depth other than a closure called at an error site, such as
+    /// `async { .. }.await` or `let x = (|| ..)();`.
+    literal_error_nesting: usize,
 
     /// The closures bound with `let name = |..| ..;`, by name.
     closure_bindings: HashMap<String, ClosureBinding>,
@@ -792,18 +779,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         let position = site.position_or(callee.position);
         let value_adaptor = std::mem::replace(&mut callee.value_adaptor, BoundAdaptor::None);
-        let ErrorSet {
-            errors,
-            has_unknown,
-            has_value,
-            ..
-        } = std::mem::take(&mut callee.closure_error_set);
-        if has_unknown {
-            self.record_opaque_error();
-        }
-        if has_value {
-            self.record_opaque_source();
-        }
+        let ErrorSet { errors, .. } = std::mem::take(&mut callee.closure_error_set);
         let mapping = match mapping {
             Mapping::Unchanged => self.binding_mapping.clone(),
             mapping => mapping,
@@ -834,37 +810,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.record(kind, position);
     }
 
-    /// Records that an error leaves the fn from a source the scan can't name, unless the current
-    /// node is inside a scope that [`Self::relaxation_nesting`] counts.
-    const fn record_opaque_source(&mut self) {
-        if self.nested_scopes.is_empty() {
-            self.fn_depth_opaque_count += 1;
-        }
-        if self.relaxation_nesting == 0 {
-            self.facts.has_opaque_source = true;
-        }
-    }
-
-    /// Records that an error leaves the fn through a mapping the scan can't resolve, unless the
-    /// current node is inside a scope that [`Self::relaxation_nesting`] counts.
-    const fn record_opaque_error(&mut self) {
-        if self.nested_scopes.is_empty() {
-            self.fn_depth_opaque_count += 1;
-        }
-        if self.relaxation_nesting == 0 {
-            self.facts.has_opaque_error = true;
-        }
-    }
-
     /// Records that `callee`'s error leaves the fn at `position` through a mapping the scan can't
-    /// resolve, which `mapper` describes: an opaque error and an `EitherUnknown` obligation. The
-    /// obligation is satisfied by any variant bullet, which the opaque error keeps, so an
-    /// obligation recorded at the fn's depth always comes with it.
+    /// resolve, which `mapper` describes, as an `EitherUnknown` obligation.
     fn record_either_unknown(&mut self, callee: Spellings, mapper: String, position: Position) {
-        self.record_opaque_error();
-        if self.nested_scopes.is_empty() {
-            self.facts.has_opaque_error = true;
-        }
         self.record(ObligationKind::EitherUnknown { callee, mapper }, position);
     }
 
@@ -898,9 +846,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         }
         let depth = self.nested_scopes.len();
-        if depth == 0 {
-            self.fn_depth_opaque_count += 1;
-        }
         let recorded_site = RecordedSite {
             opaque_site: OpaqueSite {
                 position,
@@ -969,8 +914,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   into the fn's own error type first, as [`Self::convert`] describes. If `explicit` is an
     ///   explicit conversion, an error that no `From` conversion of the file respells and that
     ///   isn't of the conversion's target type already is mapped by it.
-    /// * An unknown branch is an opaque error.
-    /// * A value branch, such as a variable, is an opaque source.
     /// * A literal branch is a literal error.
     ///
     /// # Returns
@@ -984,13 +927,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         converts: bool,
         explicit: &Mapping,
     ) -> bool {
-        if error_set.has_unknown {
-            self.record_opaque_error();
-        }
-        if error_set.has_value {
-            self.record_opaque_source();
-        }
-        if error_set.has_literal && self.relaxation_nesting == 0 {
+        if error_set.has_literal && self.literal_error_nesting == 0 {
             self.facts.has_literal_error = true;
         }
         for error in error_set.errors {
@@ -1260,8 +1197,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     }
 
     /// Classifies an expression whose value leaves the fn at `site`. Every source that can't be
-    /// named is an opaque site, which [`Self::record_opaque`] records, and an opaque source or an
-    /// opaque error:
+    /// named is an opaque site, which [`Self::record_opaque`] records:
     ///
     /// * An async block awaited directly, such as `async { .. }.await`, runs in place, as
     ///   [`Self::classify_in_place_async`] describes.
@@ -1269,9 +1205,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   adaptors that [`peel_forwarding_adaptors`] peels, records nothing, since the scope's
     ///   errors are recorded where it runs.
     /// * An awaited `spawn(..)` or `spawn_blocking(..)` fails with a join error, which is an opaque
-    ///   site and an opaque error.
+    ///   site.
     /// * A conversion such as `x.into()` is classified through `x`. A converted value that isn't a
-    ///   call is an opaque site and an opaque source.
+    ///   call is an opaque site.
     /// * `Err(..)` returns its argument's errors directly, and `Ok(..)` and `Some(..)` return none.
     /// * A call that runs a closure in place, as [`in_place_closure`] finds it, is classified by
     ///   [`Self::classify_in_place_closure`].
@@ -1279,22 +1215,19 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   argument, as [`Self::classify_produced_items`] describes.
     /// * Other calls forward their callee, which [`Self::record_forward`] records. A call of a
     ///   closure bound with `let` whose value is an error, such as `|| Err(Error::A)`, returns that
-    ///   error directly. A call whose callee can't be named, such as a field, is an opaque site and
-    ///   an opaque source.
+    ///   error directly. A call whose callee can't be named, such as a field, is an opaque site.
     /// * Method calls are classified by [`Self::classify_method_call`].
     /// * `?` expressions are classified by [`Self::classify_inner_try`].
     /// * Blocks and `if` are classified through their tail expressions, and `match` as
     ///   [`Self::classify_match_value`] describes.
     /// * Macros are classified by [`Self::classify_macro_value`].
     /// * A variable bound with `let x = <call>;` forwards the call's callee.
-    /// * A variable bound with `let x = spawn(..);` is an opaque site and an opaque error, since
-    ///   `?` converts its join error.
+    /// * A variable bound with `let x = spawn(..);` is an opaque site, since `?` converts its join
+    ///   error.
     /// * A callable parameter, such as an awaited `fut: impl Future<Output = Result<..>>`, forwards
     ///   the parameter.
-    /// * Any other variable or field is an opaque site and an opaque source.
-    /// * An index or a dereference is an opaque site, and an opaque source at a `?` site.
-    /// * Anything else is an opaque site and an opaque source at a `?` site, and nothing at a tail
-    ///   site.
+    /// * Any other variable or field, an index and a dereference are opaque sites.
+    /// * Anything else is an opaque site at a `?` site, and nothing at a tail site.
     fn classify_fallible(&mut self, expr: &syn::Expr, site: Site) {
         if let syn::Expr::Path(expr_path) = peel_forwarding_adaptors(expr)
             && let Some(ident) = expr_path.path.get_ident()
@@ -1307,7 +1240,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         }
         if is_awaited_spawn(expr) {
-            self.record_opaque_error();
             self.record_join_error(expr, site, "the join error of a spawned task");
             return;
         }
@@ -1319,7 +1251,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             ) {
                 self.classify_fallible(converted, site);
             } else {
-                self.record_opaque_source();
                 self.record_opaque_value(expr, site, false);
             }
             return;
@@ -1352,7 +1283,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 if let Some(ident) = expr_path.path.get_ident()
                     && self.spawned_bindings.contains(&ident.to_string()) =>
             {
-                self.record_opaque_error();
                 let origin = format!("the join error of {}", self.origin_of(operand));
                 self.record_join_error(expr, site, &origin);
             }
@@ -1367,22 +1297,16 @@ impl<'ast> BodyScanner<'_, 'ast> {
             {
                 self.record_forward(callee, site, Mapping::Unchanged);
             }
-            syn::Expr::Path(_) | syn::Expr::Field(_) => {
-                self.record_opaque_source();
-                self.record_opaque_value(expr, site, false);
-            }
-            syn::Expr::Index(_)
+            syn::Expr::Path(_)
+            | syn::Expr::Field(_)
+            | syn::Expr::Index(_)
             | syn::Expr::Unary(syn::ExprUnary {
                 op: syn::UnOp::Deref(_),
                 ..
             }) => {
-                if site.is_try() {
-                    self.record_opaque_source();
-                }
                 self.record_opaque_value(expr, site, false);
             }
             _ if site.is_try() => {
-                self.record_opaque_source();
                 self.record_opaque_value(expr, site, false);
             }
             _ => {}
@@ -1440,7 +1364,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 .first()
                 .is_some_and(|items| self.classify_produced_items(items, site));
             if !is_classified {
-                self.record_opaque_source();
                 self.record_opaque_value(expr, site, false);
             }
         } else if let Some(callee) = self.callee_of(peel_await_and_parens(expr)) {
@@ -1457,7 +1380,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 );
             }
         } else {
-            self.record_opaque_source();
             self.record_opaque_value(expr, site, false);
         }
     }
@@ -1607,38 +1529,24 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// depth, so its `?` and `return` sites leave the fn too, and its value and `return` values are
     /// classified at `site`.
     ///
-    /// The block's opaque sources and errors relax nothing, as [`Self::relaxation_nesting`]
-    /// describes. Instead, a `?` site of the block, such as in `async { .. }.await?`, is an opaque
-    /// source if the block has an opaque source, error or site at its own depth.
+    /// The block's literal errors don't count, as [`Self::literal_error_nesting`] describes.
     fn classify_in_place_async(&mut self, expr_async: &syn::ExprAsync, site: Site) {
-        let outer_opaque_count = self.fn_depth_opaque_count;
         let outer_return_site = self.in_place_return_site.replace(site);
-        self.relaxation_nesting += 1;
+        self.literal_error_nesting += 1;
         self.visit_block(&expr_async.block);
         self.classify_block_value(&expr_async.block, site);
-        self.relaxation_nesting -= 1;
+        self.literal_error_nesting -= 1;
         self.in_place_return_site = outer_return_site;
-        if site.is_try() && self.fn_depth_opaque_count > outer_opaque_count {
-            self.record_opaque_source();
-        }
     }
 
     /// Classifies the in-place scope `init` of a `let` binding, such as `async { .. }.await` or
     /// `(|| ..)()`, whose value leaves its scope at `site`, as [`Self::classify_fallible`] does.
     ///
-    /// The scope's opaque sources and errors relax nothing, as [`Self::relaxation_nesting`]
-    /// describes. Instead, the binding is an opaque source if the scope has an opaque source, error
-    /// or site at its own depth, unless `init` is a call whose callee the scan can name, which the
-    /// binding forwards.
+    /// The scope's literal errors don't count, as [`Self::literal_error_nesting`] describes.
     fn classify_in_place_binding(&mut self, init: &syn::Expr, site: Site) {
-        let is_call_binding = is_call(init) && self.callee_of(init).is_some();
-        let outer_opaque_count = self.fn_depth_opaque_count;
-        self.relaxation_nesting += 1;
+        self.literal_error_nesting += 1;
         self.classify_fallible(init, site);
-        self.relaxation_nesting -= 1;
-        if !is_call_binding && self.fn_depth_opaque_count > outer_opaque_count {
-            self.record_opaque_source();
-        }
+        self.literal_error_nesting -= 1;
     }
 
     /// Classifies a macro whose value leaves the fn at `site`:
@@ -1647,8 +1555,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * The futures of a `try_join!` are classified as the calls whose errors leave the fn. The
     ///   macro awaits an async block among them in place, as [`Self::classify_in_place_async`]
     ///   describes.
-    /// * A `select!` or a `try_join!` whose tokens don't parse is an opaque site and an opaque
-    ///   source at a `?` site, and nothing at a tail site.
+    /// * A `select!` or a `try_join!` whose tokens don't parse is an opaque site at a `?` site, and
+    ///   nothing at a tail site.
     /// * A macro that [`Self::macro_callee`] names forwards the macro.
     /// * An anyhow macro gives nothing here, since [`Visit::visit_macro`] records it, and neither
     ///   does any other macro.
@@ -1662,7 +1570,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         let Some(macro_body) = macros::parse_body(mac, macro_kind) else {
             if let Site::Try { question_position } = site {
-                self.record_opaque_source();
                 let name = expr_text::path_text(&mac.path);
                 self.record_opaque(
                     question_position,
@@ -1697,8 +1604,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * `.map_err(f)` is classified by [`Self::classify_map_err`].
     /// * `.context(..)` and `.with_context(..)` map the receiver's error into `anyhow::Error`. On a
     ///   receiver's callees, as [`Self::adapted_callees`] finds them. On a receiver without one,
-    ///   they are an opaque site and an opaque source. On an `Err(..)` that passes on a binding
-    ///   whose forwarding is already recorded, they record nothing.
+    ///   they are an opaque site. On an `Err(..)` that passes on a binding whose forwarding is
+    ///   already recorded, they record nothing.
     /// * `.and_then(f)` is classified through its receiver and through `f`.
     /// * `.or_else(f)` replaces the receiver's error, so it is classified through `f` only, whose
     ///   parameter binds the receiver's error, as [`Self::err_param_bindings`] describes.
@@ -1706,17 +1613,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * `.try_for_each(f)` and `.try_fold(init, f)` are classified through the value of `f`.
     /// * Sink methods such as `.collect()` are classified through the items of their receiver, as
     ///   [`Self::classify_produced_items`] describes.
-    /// * Either of them is an opaque site and an opaque source when the scan can't tell where the
-    ///   items come from. An awaited `.collect()` with such items, such as `body.collect().await`,
-    ///   forwards the method instead, since an iterator's `.collect()` can't be awaited.
+    /// * Either of them is an opaque site when the scan can't tell where the items come from. An
+    ///   awaited `.collect()` with such items, such as `body.collect().await`, forwards the method
+    ///   instead, since an iterator's `.collect()` can't be awaited.
     /// * `.clone()` of a call or of a variable bound to one is classified through the call.
-    /// * Methods such as `.unwrap_or(..)` are opaque sites and opaque sources when they may return
-    ///   the receiver's value, and are classified through their arguments when they may return one,
-    ///   unless they are methods of `self` that the file defines, as [`Self::is_own_method_call`]
-    ///   decides. The parameter of the first closure of `.map_or_else(..)` binds the receiver's
-    ///   error, as [`Self::err_param_bindings`] describes.
+    /// * Methods such as `.unwrap_or(..)` are opaque sites when they may return the receiver's
+    ///   value, and are classified through their arguments when they may return one, unless they
+    ///   are methods of `self` that the file defines, as [`Self::is_own_method_call`] decides. The
+    ///   parameter of the first closure of `.map_or_else(..)` binds the receiver's error, as
+    ///   [`Self::err_param_bindings`] describes.
     /// * The unknown and value branches of the errors that `.ok_or(..)` and `.ok_or_else(..)`
-    ///   return are opaque sites, and opaque errors and opaque sources respectively.
+    ///   return are opaque sites.
     /// * Any other method call forwards the method.
     fn classify_method_call(
         &mut self,
@@ -1734,7 +1641,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             "context" | "with_context" => {
                 let callees = self.adapted_callees(&method_call.receiver);
                 if callees.is_empty() {
-                    self.record_opaque_source();
                     self.record_opaque_value(operand, site, true);
                 }
                 for callee in callees {
@@ -1755,7 +1661,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     .last()
                     .is_some_and(|callable| self.classify_callable_value(callable, site));
                 if !is_classified {
-                    self.record_opaque_source();
                     self.record_opaque_value(operand, site, false);
                 }
             }
@@ -1768,7 +1673,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         self.record_forward(callee, site, Mapping::Unchanged);
                     }
                     _ => {
-                        self.record_opaque_source();
                         self.record_opaque_value(operand, site, false);
                     }
                 }
@@ -1781,7 +1685,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             _ if is_value_method(method) && !self.is_own_method_call(method_call) => {
                 if known_apis::RECEIVER_VALUE_METHODS.contains(&method) {
-                    self.record_opaque_source();
                     self.record_opaque_value(operand, site, false);
                 }
                 if known_apis::ARGUMENT_VALUE_METHODS.contains(&method) {
@@ -1890,7 +1793,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A closure, or the constructor `Ok`, `Some` or `Err`, is classified by
     ///   [`Self::classify_passed_callable`].
     /// * A path to a fn forwards that fn.
-    /// * Anything else is an opaque site of the method call `operand`, and an opaque source.
+    /// * Anything else is an opaque site of the method call `operand`.
     fn classify_chained_fn(
         &mut self,
         method_call: &syn::ExprMethodCall,
@@ -1907,7 +1810,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if let Some(callee) = callee {
             self.record_forward(callee, site, Mapping::Unchanged);
         } else {
-            self.record_opaque_source();
             self.record_opaque_value(operand, site, false);
         }
     }
@@ -1919,11 +1821,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   values as [`Self::closure_param_origin`] describes them, and with the error that
     ///   [`Self::err_param_bindings`] finds bound. A parameter that a `let` of the body binds again
     ///   is untraced and binds no error.
-    /// * `Ok` and `Some` wrap a value and build no error, so they are no opaque site. They are an
-    ///   opaque source, as a value is.
+    /// * `Ok` and `Some` wrap a value and build no error, so they are no opaque site.
     /// * `Err`, given the receiver's error as `.or_else(Err)` is, forwards the call that
     ///   [`Self::scrutinee_binding`] finds for the receiver, as `|e| Err(e)` does. Without a call,
-    ///   it is an opaque site of the receiver's error, and an opaque source.
+    ///   it is an opaque site of the receiver's error.
     ///
     /// # Returns
     ///
@@ -1962,7 +1863,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return true;
         }
         if is_value_constructor_path(arg) {
-            self.record_opaque_source();
             return true;
         }
         if !is_constructor_path(arg, "Err") || !passes_receiver_error(method_call, arg_index) {
@@ -1972,7 +1872,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             self.record_bound_forward(call_binding, site);
             return true;
         }
-        self.record_opaque_source();
         let origin = self.closure_param_origin(method_call, arg_index);
         self.record_opaque(
             site.position_or(span::start_position(arg.span())),
@@ -2023,9 +1922,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   callees of both of its sides, as [`Self::and_then_callees`] finds them.
     /// * Without a callee (the receiver is any other variable), constructed errors are returned
     ///   directly, and a conversion or an unknown mapper is an opaque site of the method call
-    ///   `operand`. A conversion is also an opaque source, and an unknown mapper an opaque error. A
-    ///   conversion of an `Err(..)` value, as in `Err(e).map_err(Into::into)?`, returns the errors
-    ///   of the `Err(..)` as [`Self::classify_fallible`] finds them.
+    ///   `operand`. A conversion of an `Err(..)` value, as in `Err(e).map_err(Into::into)?`,
+    ///   returns the errors of the `Err(..)` as [`Self::classify_fallible`] finds them.
     fn classify_map_err(
         &mut self,
         method_call: &syn::ExprMethodCall,
@@ -2063,12 +1961,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             {
                 self.classify_fallible(&method_call.receiver, site);
             }
-            (None, Mapper::Identity | Mapper::Conversion { .. }) => {
-                self.record_opaque_source();
-                self.record_opaque_value(operand, site, true);
-            }
-            (None, Mapper::Unknown { .. }) => {
-                self.record_opaque_error();
+            (None, Mapper::Identity | Mapper::Conversion { .. } | Mapper::Unknown { .. }) => {
                 self.record_opaque_value(operand, site, true);
             }
             (None, Mapper::Errors { errors }) => {
@@ -2246,9 +2139,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// the operand of an outer `?`, or a tail or `return` value, such as `return x?`, whose value
     /// is the `Result` inside `x`. It forwards the timed-out call when `inner`'s chain starts with
     /// `timeout(_, x)` or `timeout_at(_, x)`, and runs `x` in place when it is an async block, as
-    /// [`Self::classify_in_place_async`] describes. It is an opaque site otherwise, and an opaque
-    /// source at a `?` site, unless `inner` is an `Err(..)` value, which diverges at the inner `?`
-    /// and so leaves no `Result` to return.
+    /// [`Self::classify_in_place_async`] describes. It is an opaque site otherwise, unless `inner`
+    /// is an `Err(..)` value, which diverges at the inner `?` and so leaves no `Result` to return.
     fn classify_inner_try(&mut self, expr: &syn::Expr, inner_try: &syn::ExprTry, site: Site) {
         let timed_out_call = match chain_root(&inner_try.expr) {
             syn::Expr::Call(call)
@@ -2266,9 +2158,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if let Some(callee) = timed_out_call.and_then(|future| self.callee_of(future)) {
             self.record_forward(callee, site, Mapping::Unchanged);
             return;
-        }
-        if site.is_try() {
-            self.record_opaque_source();
         }
         if is_err_value(&inner_try.expr) {
             return;
@@ -3118,13 +3007,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * The errors that a helper call such as `Err(self.classify(error))` or
     ///   `Err(reader.corrupt(..))` builds are returned directly too. The helper returns an error
     ///   rather than a `Result`, so it can't fail and is never a callee to forward.
-    /// * A value, such as `Err(error)` or `Err(error.into())`, is an opaque site. A converted value
-    ///   is also an opaque error, since it becomes some variant of the fn's error type, and a plain
-    ///   value an opaque source.
+    /// * A value, such as `Err(error)` or `Err(error.into())`, is an opaque site.
     /// * An unknown helper is an opaque site too, since it may also pass on an error it is given,
     ///   unless the helper call's errors are all unknown. That call is a `HelperError` instead, of
-    ///   the type that [`Self::helper_error_type`] finds. Either way, an unknown helper is both an
-    ///   opaque source and an opaque error.
+    ///   the type that [`Self::helper_error_type`] finds.
     /// * A helper that may pass on an argument unchanged forwards the callee whose error the
     ///   argument binds, as [`Self::record_passed_arguments`] describes.
     fn record_err_call(&mut self, call: &syn::ExprCall, site: Site) {
@@ -3135,7 +3021,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         }
         let Some(arg) = call.args.first() else {
-            self.record_opaque_source();
             self.record_opaque(position, site, true, "`Err()` returns no error".to_owned());
             return;
         };
@@ -3185,12 +3070,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
             && error_set.has_value
             && is_conversion(arg);
         let is_unattributed = if is_converted_value {
-            self.record_opaque_error();
             true
         } else {
-            if error_set.has_unknown {
-                self.record_opaque_source();
-            }
             let is_attributed = self.record_helper_error(arg, &error_set, converts, position);
             self.record_error_set(error_set, position, converts, &explicit) && !is_attributed
         };
@@ -3239,7 +3120,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * An argument that an enclosing `Err(binding)` pattern binds forwards the callee whose error
     ///   the pattern binds, such as `foo` for `Err(e) => Err(classify(e))` of `match foo()`.
     /// * Any other argument is an opaque site at `position`, the position of the `Err` around the
-    ///   helper call, and an opaque source.
+    ///   helper call.
     fn record_passed_arguments(
         &mut self,
         helper_call: &syn::Expr,
@@ -3253,7 +3134,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
             if let Some(callee) = callee {
                 self.record_forward(callee, self.return_site(), Mapping::Unchanged);
             } else {
-                self.record_opaque_source();
                 let origin = argument
                     .map_or_else(|| UNTRACED_ORIGIN.to_owned(), |arg| self.site_origin(arg));
                 let helper = expr_text::render(helper_call)
@@ -3880,9 +3760,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
             kind,
             returns_option,
         });
-        self.relaxation_nesting += 1;
+        self.literal_error_nesting += 1;
         visit(self);
-        self.relaxation_nesting -= 1;
+        self.literal_error_nesting -= 1;
         self.nested_scopes.pop();
         self.in_place_return_site = outer_return_site;
     }
@@ -4306,9 +4186,6 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
             }
             if macros::is_quasi_quote(mac) {
                 return;
-            }
-            if macros::has_try_operator(&mac.tokens) {
-                self.record_opaque_source();
             }
             let name = expr_text::path_text(&mac.path);
             let record_unparsed_sites = |body_scanner: &mut Self| {
@@ -5881,7 +5758,6 @@ mod tests {
                 "either-unknown c",
             ]
         );
-        assert!(facts_of(&source_text).has_opaque_error);
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
     }
 
@@ -5899,7 +5775,6 @@ mod tests {
                 "direct anyhow::Error"
             ]
         );
-        assert!(facts_of(&source_text).has_opaque_source);
         assert_eq!(sites_of(&source_text), ["3:19"]);
     }
 
@@ -5929,11 +5804,11 @@ mod tests {
                 "either timeout Error::Timeout"
             ]
         );
-        assert!(!facts_of(&source_text).has_opaque_source);
+        assert_eq!(sites_of(&source_text), Vec::<String>::new());
     }
 
     #[test]
-    fn variables_fields_handles_and_sinks_are_opaque_sources() {
+    fn variables_fields_handles_and_sinks_are_opaque_sites() {
         for body in [
             "value?;\nOk(())",
             "self.field?;\nOk(())",
@@ -5947,12 +5822,12 @@ mod tests {
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(facts.obligations, [], "obligations of `{body}`");
-            assert!(facts.has_opaque_source, "opaque source of `{body}`");
+            assert!(facts.has_own_depth_opaque_site(), "opaque site of `{body}`");
         }
     }
 
     #[test]
-    fn spawned_handles_and_converted_variables_are_opaque_errors() {
+    fn spawned_handles_and_converted_variables_are_opaque_sites() {
         for body in [
             "let x = tokio::task::spawn_blocking(f).await??;\nOk(())",
             "(|| tokio::spawn(load()))().await??;\nOk(())",
@@ -5961,7 +5836,7 @@ mod tests {
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(facts.obligations, [], "obligations of `{body}`");
-            assert!(facts.has_opaque_error, "opaque error of `{body}`");
+            assert!(facts.has_own_depth_opaque_site(), "opaque site of `{body}`");
         }
     }
 
@@ -6011,7 +5886,6 @@ mod tests {
             ]
         );
         let facts = facts_of(&source_text);
-        assert!(!facts.has_opaque_source && !facts.has_opaque_error);
         assert_eq!(sites(&facts), Vec::<String>::new());
     }
 
@@ -6086,7 +5960,6 @@ mod tests {
         assert_eq!(obligations_of(&source_text), ["forward load"]);
         let source_text = subject("let fetch = |key| key + 1;\nfetch(1)?;\nOk(())");
         assert_eq!(obligations_of(&source_text), Vec::<String>::new());
-        assert!(facts_of(&source_text).has_opaque_source);
         assert_eq!(sites_of(&source_text), ["3:9"]);
     }
 
@@ -6127,7 +6000,6 @@ mod tests {
     fn try_join_forwards_its_futures() {
         let source_text = subject("tokio::try_join!(a(), self.b())?;\nOk(())");
         assert_eq!(obligations_of(&source_text), ["forward a", "forward b"]);
-        assert!(!facts_of(&source_text).has_opaque_source);
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
     }
 
@@ -6150,7 +6022,6 @@ mod tests {
             ]
         );
         let facts = facts_of(&source_text);
-        assert!(!facts.has_opaque_source);
         assert_eq!(sites(&facts), Vec::<String>::new());
         let write_macro = SymbolPath::parse("write!").expect("valid path");
         assert!(facts.mentions.contains(&write_macro));
@@ -6323,7 +6194,6 @@ mod tests {
                 "forward load",
             ]
         );
-        assert!(!facts_of(&source_text).has_opaque_source);
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
     }
 
@@ -6338,7 +6208,6 @@ mod tests {
             ["direct Error::B", "forward foo", "forward run"]
         );
         let facts = facts_of(&source_text);
-        assert!(facts.has_opaque_error && !facts.has_opaque_source);
         assert_eq!(sites(&facts), ["7:8"]);
     }
 
@@ -6378,7 +6247,6 @@ mod tests {
             obligations_of(&in_match),
             ["forward insert", "direct DbError::PayloadRejected"]
         );
-        assert!(!facts.has_opaque_source);
         assert_eq!(sites(&facts), Vec::<String>::new());
 
         let in_if_let = format!(
@@ -6400,7 +6268,6 @@ mod tests {
             obligations_of(&unbound),
             ["direct DbError::PayloadRejected"]
         );
-        assert!(facts.has_opaque_source);
         assert_eq!(sites(&facts), ["12:9"]);
 
         let converting = concat!(
@@ -6499,18 +6366,14 @@ mod tests {
         let facts = facts_of(&subject(
             "sqlx::query!(SELECT x FROM t WHERE id = load()?);\nOk(())",
         ));
-        assert!(facts.has_opaque_source);
         assert_eq!(sites(&facts), ["2:47"]);
         let facts = facts_of(&subject("tracing::info!(id = ?id, %name, \"x\");\nOk(())"));
-        assert!(!facts.has_opaque_source);
         assert_eq!(sites(&facts), Vec::<String>::new());
         let facts = facts_of(&subject(
             "let t = quote::quote! { let v = #f(input)?; #x? };\nOk(())",
         ));
-        assert!(!facts.has_opaque_source);
         assert_eq!(sites(&facts), Vec::<String>::new());
         let facts = facts_of(&subject("m! { impl ?Sized for X {} }\nOk(())"));
-        assert!(facts.has_opaque_source);
         assert_eq!(sites(&facts), Vec::<String>::new());
     }
 
@@ -6623,7 +6486,6 @@ mod tests {
         assert_eq!(obligations_of(&source_text), ["forward foo in context"]);
         let facts = facts_of(&subject("let r = x.map_err(Error::Wrap);\nr?;\nOk(())"));
         assert_eq!(facts.obligations, []);
-        assert!(facts.has_opaque_source);
         assert_eq!(sites(&facts), ["3:2"]);
     }
 
@@ -6644,7 +6506,6 @@ mod tests {
             obligations_of(&source_text),
             ["forward spawn_child in context"]
         );
-        assert!(facts_of(&source_text).has_opaque_source);
         assert_eq!(sites_of(&source_text), ["6:5"]);
 
         let source_text = subject("tokio::task::block_in_place(|| { load()?; store() })");
@@ -6652,7 +6513,6 @@ mod tests {
             obligations_of(&source_text),
             ["forward load", "forward store"]
         );
-        assert!(!facts_of(&source_text).has_opaque_source);
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
 
         let source_text = subject("std::thread::scope(|s| { a()?; b() })?;\nOk(())");
@@ -6771,7 +6631,6 @@ mod tests {
         assert_eq!(obligations_of(&source_text), ["forward load"]);
         let store = SymbolPath::parse("store").expect("valid path");
         assert!(facts.nested_callees.contains(&store));
-        assert!(!facts.has_opaque_source);
         assert_eq!(sites(&facts), Vec::<String>::new());
 
         let source_text = subject("let r = (|| load())();\nr?;\nOk(())");
@@ -6804,7 +6663,6 @@ mod tests {
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(facts.obligations, [], "obligations of `{body}`");
-            assert!(facts.has_opaque_source, "opaque source of `{body}`");
             assert_eq!(sites(&facts), ["2:45"], "sites of `{body}`");
             let load = SymbolPath::parse("load").expect("valid path");
             assert!(
@@ -6869,7 +6727,6 @@ mod tests {
         );
         let facts = facts_of(&source_text);
         assert_eq!(obligations_of(&source_text), ["forward b in context"]);
-        assert!(facts.has_opaque_source);
         assert_eq!(sites(&facts), ["3:37"]);
         for nested_callee in ["a", "c"] {
             let path = SymbolPath::parse(nested_callee).expect("valid path");
@@ -6980,15 +6837,11 @@ mod tests {
             let facts = facts_of(&subject(body));
             assert_eq!(facts.obligations, [], "obligations of `{body}`");
             assert_eq!(sites(&facts), expected, "sites of `{body}`");
-            assert!(
-                facts.has_opaque_source || facts.has_opaque_error,
-                "relaxation of `{body}`"
-            );
         }
     }
 
     #[test]
-    fn returned_deref_index_and_try_sites_set_no_relaxation_flag() {
+    fn returned_deref_index_and_try_values_are_sites_at_the_start_of_the_returned_expression() {
         for (body, expected, obligations) in [
             ("*rows", "2:1", vec![]),
             ("rows[0]", "2:1", vec![]),
@@ -7003,23 +6856,14 @@ mod tests {
             let facts = facts_of(&source_text);
             assert_eq!(sites(&facts), [expected], "sites of `{body}`");
             assert_eq!(obligations_of(&source_text), obligations, "`{body}`");
-            assert!(
-                !facts.has_opaque_source && !facts.has_opaque_error,
-                "relaxation of `{body}`"
-            );
             assert!(!facts.is_infallible(), "fallibility of `{body}`");
         }
         let facts = facts_of(&subject("x?"));
         assert_eq!(sites(&facts), ["2:1", "2:2"]);
-        assert!(facts.has_opaque_source);
     }
 
     #[test]
-    fn closures_passed_to_a_forwarded_call_relax_by_the_errors_they_build() {
-        let facts = facts_of(&subject("run(|e| Err(e))?;\nOk(())"));
-        assert!(facts.has_opaque_source && !facts.has_opaque_error);
-        let facts = facts_of(&subject("run(|| Err(make_error()))?;\nOk(())"));
-        assert!(facts.has_opaque_error && !facts.has_opaque_source);
+    fn closures_passed_to_a_forwarded_call_forward_only_the_call() {
         for body in [
             "run(|e| Err(e))?;\nOk(())",
             "run(|| Err(make_error()))?;\nOk(())",
@@ -7029,48 +6873,30 @@ mod tests {
     }
 
     #[test]
-    fn in_place_scopes_relax_only_where_the_nested_scan_did() {
-        for (body, has_opaque_source) in [
-            ("async { pending?; Ok(()) }.await", false),
-            ("async { pending?; Ok(()) }.await?;\nOk(())", true),
-            ("let r = async { pending?; Ok(()) }.await;\nr", true),
-            (
-                "let r = async { pending?; Ok(()) }.await;\nr?;\nOk(())",
-                true,
-            ),
-            ("let r = (|| { value?; Ok(()) })();\nr?;\nOk(())", true),
-            ("let r = (|| { value?; load() })();\nr?;\nOk(())", false),
-            (
-                "tokio::try_join!(async { pending?; Ok(()) }, load())?;\nOk(())",
-                true,
-            ),
-            (
-                "tokio::time::timeout(D, async { pending?; Ok(()) }).await??;\nOk(())",
-                true,
-            ),
-            (
-                "tokio::time::timeout(D, async { pending?; Ok(()) }).await?",
-                false,
-            ),
-            ("(|| { value?; Ok(()) })()?;\nOk(())", true),
+    fn sites_of_in_place_scopes_are_at_the_fn_depth() {
+        for body in [
+            "async { pending?; Ok(()) }.await",
+            "async { pending?; Ok(()) }.await?;\nOk(())",
+            "let r = async { pending?; Ok(()) }.await;\nr",
+            "let r = async { pending?; Ok(()) }.await;\nr?;\nOk(())",
+            "let r = (|| { value?; Ok(()) })();\nr?;\nOk(())",
+            "let r = (|| { value?; load() })();\nr?;\nOk(())",
+            "tokio::try_join!(async { pending?; Ok(()) }, load())?;\nOk(())",
+            "tokio::time::timeout(D, async { pending?; Ok(()) }).await??;\nOk(())",
+            "tokio::time::timeout(D, async { pending?; Ok(()) }).await?",
+            "(|| { value?; Ok(()) })()?;\nOk(())",
         ] {
             let facts = facts_of(&subject(body));
-            assert_eq!(
-                facts.has_opaque_source, has_opaque_source,
-                "opaque source of `{body}`"
-            );
-            assert!(!facts.has_opaque_error, "opaque error of `{body}`");
-            assert_ne!(sites(&facts), Vec::<String>::new(), "sites of `{body}`");
+            assert!(facts.has_own_depth_opaque_site(), "opaque site of `{body}`");
         }
         let facts = facts_of(&subject(
             "async { pending.map_err(to_error)?; Ok(()) }.await",
         ));
         assert_eq!(sites(&facts), ["2:34"]);
-        assert!(!facts.has_opaque_source && !facts.has_opaque_error);
     }
 
     #[test]
-    fn in_place_scopes_without_opaque_sites_relax_nothing() {
+    fn in_place_scopes_without_opaque_sites_forward_their_calls() {
         for body in [
             "async { load().await?; Ok(()) }.await?;\nOk(())",
             "let r = async { load()?; Ok(()) }.await;\nr",
@@ -7081,10 +6907,6 @@ mod tests {
             let facts = facts_of(&source_text);
             assert_eq!(sites(&facts), Vec::<String>::new(), "sites of `{body}`");
             assert!(
-                !facts.has_opaque_source && !facts.has_opaque_error,
-                "relaxation of `{body}`"
-            );
-            assert!(
                 obligations_of(&source_text).contains(&"forward load".to_owned()),
                 "`{body}`"
             );
@@ -7092,38 +6914,29 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_mappings_recorded_at_the_fn_depth_are_opaque_errors() {
-        for (body, has_opaque_source) in [
-            ("send().map_err(to_status)?;\nOk(())", false),
-            (
-                "match load() { Err(e) => Err(e.in_archive(1)), Ok(v) => Ok(v) }",
-                false,
-            ),
-            (
-                "async { send().map_err(to_status)?; Ok(()) }.await?;\nOk(())",
-                true,
-            ),
-            ("async { send().map_err(to_status)?; Ok(()) }.await", false),
+    fn unresolved_mappings_recorded_at_the_fn_depth_are_no_opaque_sites() {
+        for body in [
+            "send().map_err(to_status)?;\nOk(())",
+            "match load() { Err(e) => Err(e.in_archive(1)), Ok(v) => Ok(v) }",
+            "async { send().map_err(to_status)?; Ok(()) }.await?;\nOk(())",
+            "async { send().map_err(to_status)?; Ok(()) }.await",
         ] {
             let source_text = subject(body);
             let facts = facts_of(&source_text);
-            assert!(facts.has_opaque_error, "opaque error of `{body}`");
-            assert_eq!(
-                facts.has_opaque_source, has_opaque_source,
-                "opaque source of `{body}`"
-            );
             assert_eq!(sites(&facts), Vec::<String>::new(), "sites of `{body}`");
             let has_either_unknown = obligations_of(&source_text)
                 .iter()
                 .any(|obligation| obligation.starts_with("either-unknown"));
             assert!(has_either_unknown, "`{body}`");
         }
-        let facts = facts_of(&subject("let c = || send().map_err(to_status);\nOk(())"));
-        assert!(!facts.has_opaque_error);
+        assert_eq!(
+            obligations_of(&subject("let c = || send().map_err(to_status);\nOk(())")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
-    fn literal_errors_and_quoted_code_are_no_opaque_sources() {
+    fn literal_errors_and_quoted_code_are_no_opaque_sites() {
         for body in [
             "Err(())",
             "x.ok_or_else(|| 0)?;\nOk(())",
@@ -7131,10 +6944,6 @@ mod tests {
             "let t = quote::quote! { let v = #f(input)?; };\nOk(())",
         ] {
             let facts = facts_of(&subject(body));
-            assert!(
-                !facts.has_opaque_source && !facts.has_opaque_error,
-                "relaxation of `{body}`"
-            );
             assert_eq!(sites(&facts), Vec::<String>::new(), "sites of `{body}`");
         }
     }
@@ -7232,8 +7041,6 @@ mod tests {
             obligations_of(&subject("let v = match foo() { r => r? };\nOk(v)")),
             ["forward foo"]
         );
-        assert!(facts_of(&subject("let v = match foo() { r => r? };\nOk(v)")).has_opaque_source);
-        assert!(facts_of(&subject("send().map_err(to_status)?;\nOk(())")).has_opaque_error);
         let source_text = "fn subject(fut: impl Future<Output = Result<(), Error>>) -> Result<(), \
                            Error> {\n    fut.await?;\n    Ok(())\n}";
         assert_eq!(obligations_of(source_text), ["forward fut"]);
@@ -7488,7 +7295,6 @@ mod tests {
             "Ok(try_stream! { for await x in input { x?; yield 1; } })",
         ));
         assert_eq!(sites(&facts), ["2:42 Generator"]);
-        assert!(facts.has_opaque_source);
     }
 
     #[test]
@@ -7962,7 +7768,6 @@ mod tests {
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(sites(&facts), Vec::<String>::new(), "`{body}`");
-            assert!(!facts.has_opaque_source, "`{body}`");
             assert_eq!(
                 obligations_of(&subject(body)),
                 ["direct Error::B"],
@@ -7972,7 +7777,6 @@ mod tests {
         let source_text = subject("match load() { Ok(v) => Ok(v), Err(e) => Err(e)? }");
         let facts = facts_of(&source_text);
         assert_eq!(sites(&facts), Vec::<String>::new());
-        assert!(!facts.has_opaque_source);
         assert_eq!(obligations_of(&source_text), ["forward load"]);
     }
 
@@ -7986,12 +7790,10 @@ mod tests {
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(sites(&facts), Vec::<String>::new(), "`{body}`");
-            assert!(facts.has_opaque_source, "`{body}`");
         }
         let source_text = subject("load().and_then(Ok)");
         let facts = facts_of(&source_text);
         assert_eq!(sites(&facts), Vec::<String>::new());
-        assert!(facts.has_opaque_source);
         assert_eq!(obligations_of(&source_text), ["forward load"]);
     }
 
@@ -8004,13 +7806,11 @@ mod tests {
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(sites(&facts), Vec::<String>::new(), "`{body}`");
-            assert!(!facts.has_opaque_source, "`{body}`");
             assert_eq!(obligations_of(&subject(body)), ["forward load"], "`{body}`");
         }
         let source_text = "fn subject(x: R) -> Result<(), Error> {\n    x.or_else(Err)\n}";
         let facts = facts_of(source_text);
         assert_eq!(sites(&facts), ["2:15"]);
-        assert!(facts.has_opaque_source);
         assert_eq!(
             descriptions_of(source_text),
             ["`Err` returns the error of the parameter `x`"]
@@ -8031,7 +7831,6 @@ mod tests {
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(sites(&facts).len(), 1, "`{body}`");
-            assert!(facts.has_opaque_source, "`{body}`");
             assert_eq!(
                 obligations_of(&subject(body)),
                 Vec::<String>::new(),
@@ -8042,7 +7841,6 @@ mod tests {
                            Result<Vec<u8>, Error> = xs.into_iter().collect();\n    v\n}";
         let facts = facts_of(source_text);
         assert_eq!(sites(&facts), ["3:5"]);
-        assert!(facts.has_opaque_source);
         assert_eq!(obligations_of(source_text), Vec::<String>::new());
         assert_eq!(
             obligations_of(&subject(
@@ -8076,7 +7874,6 @@ mod tests {
         ] {
             let facts = facts_of(&subject(body));
             assert_eq!(sites(&facts).len(), 1, "`{body}`");
-            assert!(facts.has_opaque_source, "`{body}`");
             assert_eq!(
                 obligations_of(&subject(body)),
                 Vec::<String>::new(),
@@ -8207,7 +8004,6 @@ mod tests {
         ] {
             let source_text = subject(body);
             assert_eq!(obligations_of(&source_text), expected, "`{body}`");
-            assert!(facts_of(&source_text).has_opaque_source, "`{body}`");
         }
     }
 

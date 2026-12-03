@@ -150,30 +150,6 @@ pub fn identifiers(tokens: &TokenStream) -> Vec<syn::Ident> {
 
 /// # Returns
 ///
-/// Whether `tokens` hold a postfix `?`, one that follows an identifier or a parenthesized or
-/// bracketed group, including in nested groups. A `?` after `=` or `,`, such as in
-/// `tracing::info!(id = ?id)`, is a formatting sigil and doesn't count.
-pub fn has_try_operator(tokens: &TokenStream) -> bool {
-    let mut previous: Option<TokenTree> = None;
-    for token_tree in tokens.clone() {
-        let is_try = match (&token_tree, &previous) {
-            (TokenTree::Punct(punct), Some(TokenTree::Ident(_))) => punct.as_char() == '?',
-            (TokenTree::Punct(punct), Some(TokenTree::Group(group))) => {
-                punct.as_char() == '?' && group.delimiter() != proc_macro2::Delimiter::Brace
-            }
-            (TokenTree::Group(group), _) => has_try_operator(&group.stream()),
-            _ => false,
-        };
-        if is_try {
-            return true;
-        }
-        previous = Some(token_tree);
-    }
-    false
-}
-
-/// # Returns
-///
 /// Whether `mac` is a quasi-quoting macro, such as `quote!`, whose tokens are code it builds rather
 /// than code it runs.
 pub fn is_quasi_quote(mac: &syn::Macro) -> bool {
@@ -410,7 +386,11 @@ mod tests {
             ("m!(a, b)", false),
         ] {
             let mac = macro_of(source_text);
-            assert_eq!(has_try_operator(&mac.tokens), has_try, "{source_text}");
+            assert_eq!(
+                !try_operator_positions(&mac.tokens).is_empty(),
+                has_try,
+                "{source_text}"
+            );
         }
     }
 

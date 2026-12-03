@@ -19,10 +19,12 @@ use crate::rules::RuleId;
 use crate::suppression;
 use crate::suppression::ParsedComments;
 use crate::suppression::StatementRuleRejection;
+use crate::suppression::Suppressions;
 use crate::syntax::item_lines;
 use crate::syntax::item_lines::ItemLines;
 use crate::syntax::span;
 use crate::syntax::statement_lines;
+use crate::syntax::statement_lines::StatementLines;
 use crate::syntax::test_code;
 use crate::syntax::test_code::TestModuleCache;
 use crate::syntax::test_code::TestModuleVerdict;
@@ -40,6 +42,16 @@ pub struct FileContext<'source> {
     syntax_tree: OnceCell<syn::Result<syn::File>>,
     test_module_cache: &'source TestModuleCache,
     test_module_verdict: OnceCell<TestModuleVerdict>,
+
+    /// The header lines of the file's fns, or [`None`] if the file fails to lex or to parse.
+    fn_headers: OnceCell<Option<Vec<LineSpan>>>,
+
+    /// The lines of the file's statements, or [`None`] if the file fails to lex or to parse.
+    statement_lines: OnceCell<Option<Vec<StatementLines>>>,
+
+    /// The suppressions with the `allow`s in fn headers rejected and own-line `allow`s extended
+    /// through their statements, as [`Self::finish`] applies them.
+    confirming_suppressions: OnceCell<Suppressions>,
 
     /// The rules that asked for the syntax tree of a file that `syn` fails to parse.
     rules_skipped_by_parse_error: RefCell<Vec<RuleId>>,
@@ -74,6 +86,9 @@ impl<'source> FileContext<'source> {
             syntax_tree: OnceCell::new(),
             test_module_cache,
             test_module_verdict: OnceCell::new(),
+            fn_headers: OnceCell::new(),
+            statement_lines: OnceCell::new(),
+            confirming_suppressions: OnceCell::new(),
             rules_skipped_by_parse_error: RefCell::new(Vec::new()),
             rules_unsure_of_test_module: RefCell::new(Vec::new()),
         }
@@ -136,6 +151,28 @@ impl<'source> FileContext<'source> {
         verdict.is_test_module
     }
 
+    /// Decides whether a statement-level `allow` that names `rule_id` by its name or code covers
+    /// `line`, for a rule confirmed per statement, as [`Self::finish`] decides it for a diagnostic
+    /// without a fn header: an `allow` in a fn's header doesn't count, and an own-line `allow`
+    /// covers the statement below it through its end.
+    ///
+    /// # Returns
+    ///
+    /// Whether a finding of `rule_id` at `line` is confirmed.
+    pub fn is_confirmed(&self, rule_id: RuleId, line: usize) -> bool {
+        self.confirming_suppressions
+            .get_or_init(|| {
+                let mut suppressions = self.parsed_comments.suppressions.clone();
+                self.confine_units(
+                    &mut suppressions,
+                    self.parsed_comments.needs_fn_headers(),
+                    &mut Vec::new(),
+                );
+                suppressions
+            })
+            .confirms(rule_id, line)
+    }
+
     /// Completes the rules' diagnostics with the ones the file's lexing, parsing and suppressions
     /// produce:
     ///
@@ -167,7 +204,7 @@ impl<'source> FileContext<'source> {
     ///
     /// The file's diagnostics, unsorted.
     pub fn finish(
-        self,
+        mut self,
         rule_diagnostics: Vec<Diagnostic>,
         rule_set: &RuleSet,
         test_skipping_rules: &RuleSet,
@@ -177,51 +214,38 @@ impl<'source> FileContext<'source> {
             .suppressions
             .has_unlocated_items()
             .then(|| self.item_lines());
-        let fn_headers = self
-            .parsed_comments
-            .needs_fn_headers()
-            .then(|| self.optional_syntax_tree().map(item_lines::fn_headers))
-            .flatten();
-        let statement_lines = self
-            .parsed_comments
-            .suppressions
-            .has_statement_units()
-            .then(|| self.optional_syntax_tree().map(statement_lines::collect))
-            .flatten();
-        let skipped_test_lines =
-            if fn_headers.is_some() || !self.parsed_comments.statement_rule_rejections.is_empty() {
-                self.statement_rules_skipped_test_lines(rule_set, test_skipping_rules)
-            } else {
-                HashMap::new()
-            };
+        let needs_fn_headers = self.parsed_comments.needs_fn_headers();
+        let skipped_test_lines = if (needs_fn_headers && self.fn_headers().is_some())
+            || !self.parsed_comments.statement_rule_rejections.is_empty()
+        {
+            self.statement_rules_skipped_test_lines(rule_set, test_skipping_rules)
+        } else {
+            HashMap::new()
+        };
         let meta_diagnostics: Vec<Diagnostic> = self
             .parse_error_diagnostic()
             .into_iter()
             .chain(self.test_module_diagnostic())
             .collect();
-        let Self {
-            source_text,
-            lex_error,
-            mut parsed_comments,
-            ..
-        } = self;
-        let mut invalid_suppressions = parsed_comments.invalid_suppressions;
+        let mut suppressions = std::mem::take(&mut self.parsed_comments.suppressions);
+        let mut invalid_suppressions =
+            std::mem::take(&mut self.parsed_comments.invalid_suppressions);
         let mut statement_rule_rejections =
-            std::mem::take(&mut parsed_comments.statement_rule_rejections);
+            std::mem::take(&mut self.parsed_comments.statement_rule_rejections);
         match item_lines {
             Some(Ok(item_lines)) => {
-                invalid_suppressions.extend(parsed_comments.suppressions.locate_items(&item_lines));
+                invalid_suppressions.extend(suppressions.locate_items(&item_lines));
             }
             Some(Err(reason)) => {
-                invalid_suppressions.extend(parsed_comments.suppressions.reject_items(&reason));
+                invalid_suppressions.extend(suppressions.reject_items(&reason));
             }
             None => {}
         }
-        if let Some(fn_headers) = fn_headers {
-            parsed_comments
-                .suppressions
-                .reject_header_statement_rules(&fn_headers, &mut statement_rule_rejections);
-        }
+        self.confine_units(
+            &mut suppressions,
+            needs_fn_headers,
+            &mut statement_rule_rejections,
+        );
         invalid_suppressions.extend(
             statement_rule_rejections
                 .into_iter()
@@ -237,12 +261,7 @@ impl<'source> FileContext<'source> {
                 })
                 .map(StatementRuleRejection::into_diagnostic),
         );
-        if let Some(statement_lines) = statement_lines {
-            parsed_comments
-                .suppressions
-                .extend_statements(&statement_lines, source_text);
-        }
-        let lex_diagnostic = lex_error.map(|lex_error| {
+        let lex_diagnostic = self.lex_error.take().map(|lex_error| {
             Diagnostic::new(
                 DiagnosticKind::ParseError,
                 Position {
@@ -255,7 +274,7 @@ impl<'source> FileContext<'source> {
                 ),
             )
         });
-        let mut diagnostics = parsed_comments.suppressions.apply(
+        let mut diagnostics = suppressions.apply(
             lex_diagnostic
                 .into_iter()
                 .chain(meta_diagnostics)
@@ -264,8 +283,59 @@ impl<'source> FileContext<'source> {
             rule_set,
         );
         diagnostics.extend(invalid_suppressions);
-        diagnostics.extend(parsed_comments.deprecated_rules);
+        diagnostics.extend(self.parsed_comments.deprecated_rules);
         diagnostics
+    }
+
+    /// Narrows the units of the `allow`s of `suppressions`, which are the file's, to the statements
+    /// they confirm:
+    ///
+    /// * If `needs_fn_headers` is set, an `allow` in a fn's header loses the rules confirmed per
+    ///   statement, and each one is added to `rejections`, as
+    ///   [`Suppressions::reject_header_statement_rules`] describes.
+    /// * Each own-line `allow` above a statement is then extended through the statement's end, as
+    ///   [`Suppressions::extend_statements`] describes.
+    ///
+    /// The syntax tree is parsed only if a step needs it. If the file fails to lex or parse, both
+    /// steps change nothing.
+    fn confine_units(
+        &self,
+        suppressions: &mut Suppressions,
+        needs_fn_headers: bool,
+        rejections: &mut Vec<StatementRuleRejection>,
+    ) {
+        if needs_fn_headers && let Some(fn_headers) = self.fn_headers() {
+            suppressions.reject_header_statement_rules(fn_headers, rejections);
+        }
+        if suppressions.has_statement_units()
+            && let Some(statement_lines) = self.statement_lines()
+        {
+            suppressions.extend_statements(statement_lines, self.source_text);
+        }
+    }
+
+    /// Finds the header lines of the file's fns on the first call, as [`item_lines::fn_headers`]
+    /// does.
+    ///
+    /// # Returns
+    ///
+    /// The header lines, or [`None`] if the file fails to lex or to parse.
+    fn fn_headers(&self) -> Option<&[LineSpan]> {
+        self.fn_headers
+            .get_or_init(|| self.optional_syntax_tree().map(item_lines::fn_headers))
+            .as_deref()
+    }
+
+    /// Finds the lines of the file's statements on the first call, as [`statement_lines::collect`]
+    /// does.
+    ///
+    /// # Returns
+    ///
+    /// The statement lines, or [`None`] if the file fails to lex or to parse.
+    fn statement_lines(&self) -> Option<&[StatementLines]> {
+        self.statement_lines
+            .get_or_init(|| self.optional_syntax_tree().map(statement_lines::collect))
+            .as_deref()
     }
 
     /// Finds the lines of the test code that each rule confirmed per statement skips, for the rules
@@ -633,5 +703,39 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn is_confirmed_follows_the_statement_level_allows_of_the_rule() {
+        let source_text = concat!(
+            "// yscope-linter: allow(errors-doc-opaque): header\n",
+            "/// Does things.\n",
+            "fn f() {\n",
+            "    // yscope-linter: allow(errors-doc-opaque): statement\n",
+            "    store\n",
+            "        .pending?;\n",
+            "    other?;\n",
+            "    pending?; // yscope-linter: allow(DOC005): trailing\n",
+            "    a?; // yscope-linter: allow(DOC): set\n",
+            "    b?; // yscope-linter: allow(errors-doc): other rule\n",
+            "    // yscope-linter: allow-item(DOC005): item\n",
+            "    let c = || d?;\n",
+            "    // yscope-linter: allow-start(DOC005): region\n",
+            "    e?;\n",
+            "    // yscope-linter: allow-end(DOC005)\n",
+            "}\n",
+            "fn g() { h?; } // yscope-linter: allow(errors-doc-opaque): one-line fn\n",
+        );
+        let test_module_cache = TestModuleCache::default();
+        let context = FileContext::new(
+            Path::new("a.rs"),
+            source_text,
+            Width::DEFAULT,
+            &test_module_cache,
+        );
+        let confirmed: Vec<usize> = (1..=source_text.lines().count())
+            .filter(|line| context.is_confirmed(RuleId::ErrorsDocOpaque, *line))
+            .collect();
+        assert_eq!(confirmed, [5, 6, 8]);
     }
 }

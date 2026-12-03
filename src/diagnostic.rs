@@ -233,6 +233,17 @@ pub fn counted(count: usize, noun: &str) -> String {
     }
 }
 
+/// # Returns
+///
+/// `words` joined with commas and a final "and", such as "`a`, `b` and `c`".
+pub fn join_words(words: &[String]) -> String {
+    match words {
+        [] => String::new(),
+        [word] => word.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
 /// Escapes the message of a GitHub workflow command.
 ///
 /// # Returns

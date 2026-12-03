@@ -34,6 +34,35 @@ const OPAQUE_SITES: &str = concat!(
     "}\n",
 );
 
+/// [`OPAQUE_SITES`] with a `## Forwarded from values` subsection, which shifts the sites to lines
+/// 15 and 17.
+const OPAQUE_SITES_WITH_VALUES: &str = concat!(
+    "/// Streams the messages.\n",
+    "///\n",
+    "/// # Errors\n",
+    "///\n",
+    "/// ## Forwarded from calls\n",
+    "///\n",
+    "/// * [`Store::open`]'s errors.\n",
+    "///\n",
+    "/// ## Forwarded from values\n",
+    "///\n",
+    "/// * The store's pending error, as [`Error::Pending`].\n",
+    "fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {\n",
+    "    let cursor = store.open()?;\n",
+    "    let pending = store.pending;\n",
+    "    pending?;\n",
+    "    Ok(cursor.map(|res| {\n",
+    "        let doc = res?;\n",
+    "        Ok(doc.message)\n",
+    "    }))\n",
+    "}\n",
+);
+
+/// The confirmation of the opaque site on the `pending?;` line of [`OPAQUE_SITES`].
+const PENDING_CONFIRMED: &str =
+    "    pending?; // yscope-linter: allow(errors-doc-opaque): the pending error\n";
+
 /// The DOC005 findings of [`OPAQUE_SITES`] in `a.rs`.
 const OPAQUE_SITE_FINDINGS: [&str; 2] = [
     "a.rs:11:12: DOC005 errors-doc-opaque: `pending?` forwards `pending`, bound from \
@@ -956,11 +985,8 @@ fn errors_doc_opaque_reports_unconfirmed_sites() {
 #[test]
 fn errors_doc_opaque_sites_are_confirmed_one_statement_at_a_time() {
     let directory = test_directory("errors_doc_opaque_sites_are_confirmed_one_statement_at_a_time");
-    let confirmed = OPAQUE_SITES
-        .replace(
-            "    pending?;\n",
-            "    pending?; // yscope-linter: allow(errors-doc-opaque): the pending error\n",
-        )
+    let confirmed = OPAQUE_SITES_WITH_VALUES
+        .replace("    pending?;\n", PENDING_CONFIRMED)
         .replace(
             "        let doc = res?;\n",
             "        // yscope-linter: allow(errors-doc-opaque): becomes `Error::Mongo`\n        \
@@ -978,7 +1004,7 @@ fn errors_doc_opaque_sites_are_confirmed_one_statement_at_a_time() {
         Vec::<String>::new()
     );
 
-    let whole_statement = OPAQUE_SITES
+    let whole_statement = OPAQUE_SITES_WITH_VALUES
         .replace(
             "    pending?;\n",
             "    // yscope-linter: allow(errors-doc-opaque): the pending error\n    pending?;\n",
@@ -1029,8 +1055,12 @@ fn errors_doc_opaque_confirmations_are_independent_of_errors_doc() {
     assert_eq!(
         stdout_lines(&run(&directory, &["a.rs"], "")),
         [
+            "a.rs:3:1: DOC005 errors-doc-opaque: `messages` forwards errors from values at 1 \
+             confirmed opaque site on line 13, but `# Errors` has no `## Forwarded from values` \
+             subsection; add it as the last subsection, and describe those errors in it",
             "a.rs:7:1: DOC002 errors-doc: \"[`Store::open`]'s errors\" names a function whose \
-             errors `messages` never forwards",
+             errors `messages` never forwards from a call; remove the bullet, or, if a value that \
+             `messages` forwards carries them, move the bullet under `Forwarded from values`",
             "a.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc-opaque covers no \
              finding on line 10; remove it",
             "a.rs:10:30: DOC002 errors-doc: `messages` forwards errors from `load`, but \
@@ -1042,11 +1072,8 @@ fn errors_doc_opaque_confirmations_are_independent_of_errors_doc() {
 #[test]
 fn rewritten_sites_leave_unused_confirmations() {
     let directory = test_directory("rewritten_sites_leave_unused_confirmations");
-    let confirmed = OPAQUE_SITES
-        .replace(
-            "    pending?;\n",
-            "    pending?; // yscope-linter: allow(errors-doc-opaque): the pending error\n",
-        )
+    let confirmed = OPAQUE_SITES_WITH_VALUES
+        .replace("    pending?;\n", PENDING_CONFIRMED)
         .replace(
             "        let doc = res?;\n",
             "        // yscope-linter: allow(errors-doc-opaque): becomes `Error::Mongo`\n        \
@@ -1063,21 +1090,188 @@ fn rewritten_sites_leave_unused_confirmations() {
     assert_eq!(
         stdout_lines(&run(&directory, &["a.rs"], "")),
         [
-            "a.rs:13:9: LNT003 unused-suppression: this suppression of errors-doc-opaque covers \
-             no finding on line 14; remove it",
+            "a.rs:17:9: LNT003 unused-suppression: this suppression of errors-doc-opaque covers \
+             no finding on line 18; remove it",
         ]
     );
 
-    let removed = confirmed.replace(
-        "    pending?; // yscope-linter: allow(errors-doc-opaque): the pending error\n",
-        "    drop(pending); // yscope-linter: allow(errors-doc-opaque): the pending error\n",
-    );
+    let removed = confirmed
+        .replace(
+            "///\n/// ## Forwarded from values\n///\n/// * The store's pending error, as \
+             [`Error::Pending`].\n",
+            "",
+        )
+        .replace(
+            PENDING_CONFIRMED,
+            "    drop(pending); // yscope-linter: allow(errors-doc-opaque): the pending error\n",
+        );
     write_file(&directory, "a.rs", &removed);
     assert_eq!(
         stdout_lines(&run(&directory, &["a.rs"], "")),
         [
             "a.rs:11:20: LNT003 unused-suppression: this suppression of errors-doc-opaque covers \
              no finding on line 11; remove it",
+        ]
+    );
+}
+
+#[test]
+fn forwarded_from_values_follows_confirmed_sites() {
+    let directory = test_directory("forwarded_from_values_follows_confirmed_sites");
+    write_file(
+        &directory,
+        "a.rs",
+        &OPAQUE_SITES.replace("    pending?;\n", PENDING_CONFIRMED),
+    );
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:3:1: DOC005 errors-doc-opaque: `messages` forwards errors from values at 1 \
+             confirmed opaque site on line 11, but `# Errors` has no `## Forwarded from values` \
+             subsection; add it as the last subsection, and describe those errors in it",
+            OPAQUE_SITE_FINDINGS[1],
+        ]
+    );
+
+    let documented = OPAQUE_SITES_WITH_VALUES
+        .replace("    pending?;\n", PENDING_CONFIRMED)
+        .replace(
+            "        let doc = res?;\n",
+            "        let doc = res?; // yscope-linter: allow(errors-doc-opaque): the items' \
+             errors\n",
+        );
+    write_file(&directory, "a.rs", &documented);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+
+    let unconfirmed = documented.replace(PENDING_CONFIRMED, "    pending?;\n");
+    write_file(&directory, "a.rs", &unconfirmed);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:9:1: DOC005 errors-doc-opaque: `messages` has `## Forwarded from values`, but \
+             its opaque site at its own depth isn't confirmed; confirm the site with `// \
+             yscope-linter: allow(errors-doc-opaque): <reason>` on its statement if the \
+             subsection documents its errors, or remove the subsection (its confirmed opaque site \
+             on line 17 is in a closure or block that `messages` doesn't run directly, whose \
+             errors are documented where its value goes)",
+            "a.rs:15:12: DOC005 errors-doc-opaque: `pending?` forwards `pending`, bound from \
+             `store.pending`, which `errors-doc` can't attribute; confirm that `# Errors` \
+             documents its errors with `// yscope-linter: allow(errors-doc-opaque): <reason>` on \
+             its statement, or name its source, such as with `.map_err(..)`",
+        ]
+    );
+}
+
+#[test]
+fn diff_that_changes_a_line_of_a_fn_reports_its_missing_forwarded_from_values() {
+    let directory = test_directory(
+        "diff_that_changes_a_line_of_a_fn_reports_its_missing_forwarded_from_values",
+    );
+    write_file(
+        &directory,
+        "a.rs",
+        &OPAQUE_SITES.replace("    pending?;\n", PENDING_CONFIRMED),
+    );
+    let diff_text = "\
+--- a/a.rs
++++ b/a.rs
+@@ -14 +14 @@
+-        Ok(doc.text)
++        Ok(doc.message)
+";
+    let output = run(
+        &directory,
+        &["--rule", "errors-doc-opaque", "--diff", "-"],
+        diff_text,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let positions: Vec<String> = stdout_lines(&output)
+        .iter()
+        .map(|line| {
+            line.split(": ")
+                .next()
+                .expect("a diagnostic has a position")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(positions, ["a.rs:3:1", "a.rs:13:22"]);
+}
+
+#[test]
+fn opaque_sites_keep_no_errors_doc_bullets() {
+    let directory = test_directory("opaque_sites_keep_no_errors_doc_bullets");
+    let finish = concat!(
+        "/// Finishes the archive.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Returned directly\n",
+        "///\n",
+        "/// * [`tokio::task::JoinError`] if the indexing task panics.\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`run_indexer`]'s errors.\n",
+        "async fn finish(indexer: JoinHandle<Result<(), Error>>) -> Result<(), Error> {\n",
+        "    indexer.await??; // yscope-linter: allow(errors-doc-opaque): the indexer's errors\n",
+        "    Ok(())\n",
+        "}\n",
+        "async fn run_indexer() -> Result<(), Error> {\n",
+        "    Ok(())\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", finish);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:3:1: DOC005 errors-doc-opaque: `finish` forwards errors from values at 2 \
+             confirmed opaque sites on line 13, but `# Errors` has no `## Forwarded from values` \
+             subsection; add it as the last subsection, and describe those errors in it",
+            "a.rs:7:1: DOC002 errors-doc: [`tokio::task::JoinError`] is documented under \
+             `Returned directly`, but `finish` never returns it directly; remove the bullet, \
+             document the call that returns it under `Forwarded from calls`, or, if a value that \
+             `finish` forwards carries it, move the bullet under `Forwarded from values`",
+            "a.rs:11:1: DOC002 errors-doc: \"[`run_indexer`]'s errors\" names a function whose \
+             errors `finish` never forwards from a call; remove the bullet, or, if a value that \
+             `finish` forwards carries them, move the bullet under `Forwarded from values`",
+        ]
+    );
+
+    let moved = finish.replace(
+        "/// ## Returned directly\n///\n/// * [`tokio::task::JoinError`] if the indexing task \
+         panics.\n///\n/// ## Forwarded from calls\n///\n/// * [`run_indexer`]'s errors.\n",
+        "/// ## Forwarded from values\n///\n/// * The indexing task's join error, as \
+         [`tokio::task::JoinError`].\n/// * The indexing task's errors, from [`run_indexer`].\n",
+    );
+    write_file(&directory, "a.rs", &moved);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+
+    let spawned_here = finish
+        .replace("indexer: JoinHandle<Result<(), Error>>", "store: Store")
+        .replace(
+            "    indexer.await??;",
+            "    let indexer = tokio::spawn(async move { run_indexer().await });\n    \
+             indexer.await??;",
+        );
+    write_file(&directory, "a.rs", &spawned_here);
+    let output = run(&directory, &["--rule", "errors-doc", "a.rs"], "");
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:7:1: DOC002 errors-doc: [`tokio::task::JoinError`] is documented under \
+             `Returned directly`, but `finish` never returns it directly; remove the bullet, \
+             document the call that returns it under `Forwarded from calls`, or, if a value that \
+             `finish` forwards carries it, move the bullet under `Forwarded from values`",
         ]
     );
 }

@@ -25,7 +25,7 @@ packages of a cargo workspace, or only the lines a pull request changes.
 | `DOC002` | [`errors-doc`](docs/rules/errors-doc.md) | The `# Errors` section of a fn's docstring documents every error the fn returns directly under `## Returned directly`, every function whose errors it forwards under `## Forwarded from calls`, with an `as` clause for an explicit mapping, and nothing it doesn't; `## Forwarded from values` holds the errors it can't attribute. |
 | `DOC003` | [`type-params-doc`](docs/rules/type-params-doc.md) | A documented item with generic parameters has a `# Type Parameters` section with one bullet per type, lifetime and const parameter, and nothing else. |
 | `DOC004` | [`trait-params-doc`](docs/rules/trait-params-doc.md) | A documented trait method declaration has a `# Parameters` section with one bullet per parameter, and no other item has a `# Parameters` section. |
-| `DOC005` | [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md) | Every error site of a documented fn whose source `errors-doc` can't name, such as `res?` on a variable, is confirmed by a statement-level `allow` with a reason. |
+| `DOC005` | [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md) | Every error site of a documented fn whose source `errors-doc` can't name, such as `res?` on a variable, is confirmed by a statement-level `allow` with a reason, and `# Errors` has a `## Forwarded from values` subsection exactly when a site at the fn's own depth is confirmed. |
 | `DOC006` | [`tuple-returns-doc`](docs/rules/tuple-returns-doc.md) | The `# Returns` section of a documented fn that returns a tuple, or a `Result` of one, starts with "A tuple containing:" or "A tuple on success, containing:" and lists one bullet per element. |
 | `ORG001` | [`symbol-order`](docs/rules/symbol-order.md) | The items of each module are grouped by visibility (`pub` first, private last), and within a group ordered consts, statics, types, then fns, with each type directly followed by its impl blocks. Inside an inherent impl, associated consts come before fns, and `pub` fns before private ones. |
 
@@ -81,9 +81,60 @@ its name or code.
 > * An `# Errors:` header with a colon is reported, and every `errors-doc` message is reworded, so
 >   a parser of the messages needs updating.
 >
-> Phases B and C of [#23](https://github.com/y-scope/yscope-linter/issues/23) follow: the
-> presence rule of `## Forwarded from values` and the removal of the relaxations beside opaque
-> sites, then closures passed to calls, spawned tasks and pass-through helpers.
+> Phase B of [#23](https://github.com/y-scope/yscope-linter/issues/23), in the note below, and
+> phase C follow.
+
+> [!IMPORTANT]
+> Phase B of [#23](https://github.com/y-scope/yscope-linter/issues/23) checks
+> `## Forwarded from values` and stops opaque sites from keeping bullets. A run that passed before
+> may fail:
+>
+> * `errors-doc-opaque` (`DOC005`) requires `## Forwarded from values` when a statement-level
+>   `allow(errors-doc-opaque)` or `allow(DOC005)` confirms an opaque site at the fn's own depth:
+>   its body, the closures it runs in place, the async blocks it awaits directly and the tail async
+>   block of an `impl Future` fn. The finding is at the `# Errors` header. A fn that has the
+>   subsection without such a site gets a finding at the subsection's header. Unconfirmed sites,
+>   and sites in closures and async blocks that the fn doesn't run directly, don't count. The
+>   subsection's content isn't read, and these findings can't be suppressed.
+> * `errors-doc` keeps no stale bullet beside an opaque site or an unresolved mapper:
+>   * a `## Returned directly` bullet is stale beside a mapper, a helper or a conversion that the
+>     rule can't resolve, such as `send().map_err(to_status)?`, whose errors go in the `as` clause
+>     of the call's bullet, which is still required;
+>   * a head that names an error type other than the fn's own, such as
+>     ``[`tokio::task::JoinError`]`` beside `handle.await??`, is stale; a qualified head whose last
+>     segment is the own type's name, such as ``[`sqlx::Error`]`` in a `Result<T, Error>` fn, is
+>     still taken as the own type;
+>   * a `## Forwarded from calls` bullet is stale for a function that:
+>     * the body only mentions;
+>     * another fn of the file calls, such as the task fn of a handle the fn receives;
+>     * the body calls for the future of a `select!` arm or of `tokio::join!(..)`;
+>     * the fn spawns, such as the `upload` of `tokio::spawn(upload(job))`;
+>     * the body calls inside a macro whose arguments the rule can't parse, such as the `load` of
+>       `tracing::info!(id = ?id, "{}", load()?)`.
+>
+>   Beside an opaque site at the fn's own depth, these findings say that the bullet may move under
+>   `## Forwarded from values`.
+> * A `# Errors` section without subsections, or an empty one, is told to add
+>   `## Forwarded from values` only when the fn has an opaque site at its own depth, not for any `?`
+>   of its body. So a `?` in a `try_stream!` or `stream!` body that the rule can't parse, a `?`
+>   token of a macro that isn't a postfix `?`, such as the `?Sized` of
+>   `m! { impl ?Sized for X {} }`, and `Ok` passed as a callable, as in
+>   `o.map_or_else(|| Ok(0), Ok)`, no longer make a fn fail, and an opaque site in an async block
+>   that the fn awaits directly now does.
+> * `DOC005` and `errors-doc` have new messages, so a parser of the messages needs updating.
+>
+> To migrate: add `## Forwarded from values` after the other subsections of each fn with a
+> confirmed site at its own depth, and describe the sites' errors in it; move the bullets that
+> `errors-doc` now reports as stale there when their errors reach the fn through the site's value,
+> or rewrite the site with a mapper, such as `.map_err(Error::Scan)?`; and remove the subsection
+> where nothing at the fn's own depth is confirmed. See
+> [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). Phase C will attribute the join
+> error and the task's errors of a traceable spawned task, which may move them back under
+> `## Returned directly` and `## Forwarded from calls`, and will check the closures passed to calls,
+> whose sites stay nested until then, as do those of `let` closures until
+> [#22](https://github.com/y-scope/yscope-linter/issues/22). The bindings of `select!` arms and the
+> outputs of `tokio::join!(..)` stay opaque after phase C; attributing them to their futures is a
+> later change, which may move their bullets back under `## Forwarded from calls`.
 
 > [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
@@ -143,9 +194,9 @@ its name or code.
 > `.map_err(Error::Variant)?`; add the bullets that `errors-doc` now asks for, remove the
 > bullets it now reports as stale, and name the other rules of a set prefix explicitly. See
 > [`errors-doc-opaque`](docs/rules/errors-doc-opaque.md#migrating). The errors of confirmed sites
-> are documented under `## Forwarded from values`; requiring that subsection, and removing the
-> relaxations of `errors-doc`'s stale checks beside opaque sites, come with phase B of
-> [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
+> are documented under `## Forwarded from values`, which phase B of
+> [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23) requires, as the
+> note above describes.
 
 The design and the internals are in [`docs/design.md`](docs/design.md).
 
