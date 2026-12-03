@@ -12,6 +12,7 @@ use crate::doc::section::Bullet;
 use crate::doc::section::DocSection;
 use crate::doc::section::SectionContent;
 use crate::syntax::symbol_path::SymbolPath;
+use crate::syntax::symbol_path::WrittenPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
 
 /// The title of the subsection that documents the errors a fn builds and returns.
@@ -154,6 +155,9 @@ pub struct DirectBullet {
     /// The link the bullet starts with.
     pub head: SymbolPath,
 
+    /// Whether the head as written starts with `::`, `crate` or `super`.
+    pub is_rooted: bool,
+
     /// The targets of the bullet's `, as [..]` clause, or [`None`] if it has none. A target that
     /// isn't a linked path gets a format finding and is left out.
     pub as_targets: Option<Vec<SymbolPath>>,
@@ -181,6 +185,9 @@ impl DirectBullet {
 pub struct CallBullet {
     /// The linked function, or the parameter in a code span, that the bullet starts with.
     pub callee: SymbolPath,
+
+    /// Whether the callee as written starts with `::`, `crate` or `super`.
+    pub is_rooted: bool,
 
     /// Whether the bullet starts with a bare code span rather than a link.
     pub is_code_span: bool,
@@ -600,7 +607,10 @@ impl SectionReader<'_> {
         if heads.len() > 1 {
             self.push_finding(
                 FormatFindingKind::MultipleHeads {
-                    heads: heads.clone(),
+                    heads: heads
+                        .iter()
+                        .map(|written_head| written_head.path.clone())
+                        .collect(),
                 },
                 bullet.position,
             );
@@ -657,7 +667,10 @@ impl SectionReader<'_> {
         if callees.len() > 1 {
             self.push_finding(
                 FormatFindingKind::MultipleCallees {
-                    callees: callees.clone(),
+                    callees: callees
+                        .iter()
+                        .map(|written_callee| written_callee.path.clone())
+                        .collect(),
                 },
                 bullet.position,
             );
@@ -696,11 +709,11 @@ impl SectionReader<'_> {
             self.push_malformed_call(callee, !is_link, bullet);
             return;
         }
-        let names_type = is_link && is_upper_camel_case(callee.last());
+        let names_type = is_link && is_upper_camel_case(callee.path.last());
         if names_type {
             self.push_finding(
                 FormatFindingKind::ForwardNamesType {
-                    path: callee.clone(),
+                    path: callee.path.clone(),
                 },
                 bullet.position,
             );
@@ -727,11 +740,11 @@ impl SectionReader<'_> {
 
     /// Records a format finding for a `Forwarded from calls` bullet that names `callee`, in a code
     /// span if `is_code_span` is set, with another wording, and the call it documents.
-    fn push_malformed_call(&mut self, callee: SymbolPath, is_code_span: bool, bullet: &Bullet) {
+    fn push_malformed_call(&mut self, callee: WrittenPath, is_code_span: bool, bullet: &Bullet) {
         self.push_finding(
             FormatFindingKind::MalformedCallBullet {
                 callee: CalleeReference {
-                    path: callee.clone(),
+                    path: callee.path.clone(),
                     is_code_span,
                 },
             },
@@ -743,13 +756,14 @@ impl SectionReader<'_> {
     /// Records a direct bullet `bullet` with `head`, `as_targets` and `status`.
     fn push_direct(
         &mut self,
-        head: SymbolPath,
+        head: WrittenPath,
         as_targets: Option<Vec<SymbolPath>>,
         status: BulletStatus,
         bullet: &Bullet,
     ) {
         self.section.direct_bullets.push(DirectBullet {
-            head,
+            head: head.path,
+            is_rooted: head.is_rooted,
             as_targets,
             status,
             position: bullet.position,
@@ -760,14 +774,15 @@ impl SectionReader<'_> {
     /// `as_targets` and `status`.
     fn push_call(
         &mut self,
-        callee: SymbolPath,
+        callee: WrittenPath,
         is_code_span: bool,
         as_targets: Option<Vec<SymbolPath>>,
         status: BulletStatus,
         bullet: &Bullet,
     ) {
         self.section.call_bullets.push(CallBullet {
-            callee,
+            callee: callee.path,
+            is_rooted: callee.is_rooted,
             is_code_span,
             as_targets,
             status,
@@ -788,14 +803,16 @@ impl SectionReader<'_> {
 /// The path of the reference that starts at byte offset `start` of the text `references` were found
 /// in: a link to a path, or also a one-segment bare code span if `allows_code` is set. It is
 /// [`None`] if there is no such reference.
-fn path_at(references: &[Reference], start: usize, allows_code: bool) -> Option<SymbolPath> {
+fn path_at(references: &[Reference], start: usize, allows_code: bool) -> Option<WrittenPath> {
     let reference = references
         .iter()
         .find(|reference| reference.start == start)?;
-    let path = SymbolPath::parse(&reference.path_text)?;
+    let written_path = WrittenPath::parse(&reference.path_text)?;
     match reference.kind {
-        ReferenceKind::Link => Some(path),
-        ReferenceKind::BareCode => (allows_code && path.len() == 1).then_some(path),
+        ReferenceKind::Link => Some(written_path),
+        ReferenceKind::BareCode => {
+            (allows_code && written_path.path.len() == 1).then_some(written_path)
+        }
     }
 }
 
@@ -817,7 +834,7 @@ fn quoted_as_clause(as_targets: Option<&Vec<SymbolPath>>) -> String {
 ///
 /// The paths of the references that start `text`, one after another joined by [`HEAD_SEPARATORS`],
 /// up to an `as` clause: links, or also one-segment code spans if `allows_code` is set.
-fn joined_paths(text: &str, references: &[Reference], allows_code: bool) -> Vec<SymbolPath> {
+fn joined_paths(text: &str, references: &[Reference], allows_code: bool) -> Vec<WrittenPath> {
     let mut paths = Vec::new();
     let mut start = 0;
     while let Some(path) = path_at(references, start, allows_code) {

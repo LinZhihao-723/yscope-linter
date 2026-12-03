@@ -10,6 +10,7 @@ mod check;
 mod known_apis;
 mod macros;
 mod pass_through;
+mod resolve;
 mod symbol;
 
 pub use check::Checker;

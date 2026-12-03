@@ -97,13 +97,11 @@ impl SymbolScope {
             .any(|prefix| self.matches_exactly(documented, &prefix))
     }
 
-    /// Pairs body facts with documented paths in two passes:
+    /// Pairs body facts with documented paths in the two passes of [`pair_by`]:
     ///
     /// 1. Every fact and documented path that match exactly are paired.
     /// 2. The facts left without a pair are paired with the documented paths left without one when
     ///    their last segments are equal and `qualifier_links` links their qualifiers.
-    ///
-    /// Each fact and documented path carries a key, and several of them may share one.
     ///
     /// # Type Parameters
     ///
@@ -120,45 +118,19 @@ impl SymbolScope {
         documented: &[KeyedPath<'_, DocKeyType>],
         qualifier_links: &QualifierLinks,
     ) -> Pairing<FactKeyType, DocKeyType> {
-        let mut paired_facts = HashSet::new();
-        let mut paired_docs = HashSet::new();
-        let mut pairs = HashSet::new();
-        for (fact_index, fact) in facts.iter().enumerate() {
-            for (doc_index, doc) in documented.iter().enumerate() {
-                if self.matches_exactly(fact.path, doc.path) {
-                    paired_facts.insert(fact_index);
-                    paired_docs.insert(doc_index);
-                    pairs.insert((fact.key, doc.key));
-                }
-            }
-        }
-        let unpaired_docs: Vec<usize> = (0..documented.len())
-            .filter(|doc_index| !paired_docs.contains(doc_index))
-            .collect();
-        for (fact_index, fact) in facts.iter().enumerate() {
-            if paired_facts.contains(&fact_index) {
-                continue;
-            }
-            for doc_index in &unpaired_docs {
-                let doc_path = documented[*doc_index].path;
-                if doc_path.last() == fact.path.last()
-                    && let (Some(fact_qualifier), Some(doc_qualifier)) =
-                        (fact.path.qualifier(), doc_path.qualifier())
-                    && qualifier_links.are_linked(fact_qualifier, doc_qualifier)
-                {
-                    paired_facts.insert(fact_index);
-                    paired_docs.insert(*doc_index);
-                    pairs.insert((fact.key, documented[*doc_index].key));
-                }
-            }
-        }
-        Pairing {
-            paired_docs: paired_docs
-                .into_iter()
-                .map(|index| documented[index].key)
-                .collect(),
-            pairs,
-        }
+        pair_by(
+            facts,
+            documented,
+            |fact, doc| self.matches_exactly(fact, doc),
+            |fact, doc| {
+                doc.last() == fact.last()
+                    && fact.qualifier().zip(doc.qualifier()).is_some_and(
+                        |(fact_qualifier, doc_qualifier)| {
+                            qualifier_links.are_linked(fact_qualifier, doc_qualifier)
+                        },
+                    )
+            },
+        )
     }
 }
 
@@ -212,13 +184,21 @@ impl QualifierLinks {
 ///
 /// # Type Parameters
 ///
+/// * `KeyType` - The type of the key.
+/// * `ItemType` - The type of the fact or the documented path.
+#[derive(Debug, Clone, Copy)]
+pub struct Keyed<KeyType, ItemType> {
+    pub key: KeyType,
+    pub item: ItemType,
+}
+
+/// A body fact or a documented path that is a symbol path, with its key.
+///
+/// # Type Parameters
+///
 /// * `'path` - The lifetime of the path.
 /// * `KeyType` - The type of the key.
-#[derive(Debug, Clone, Copy)]
-pub struct KeyedPath<'path, KeyType> {
-    pub key: KeyType,
-    pub path: &'path SymbolPath,
-}
+pub type KeyedPath<'path, KeyType> = Keyed<KeyType, &'path SymbolPath>;
 
 /// The result of pairing body facts with documented paths.
 ///
@@ -233,6 +213,68 @@ pub struct Pairing<FactKeyType, DocKeyType> {
 
     /// The keys of each fact and documented path that were paired with each other.
     pub pairs: HashSet<(FactKeyType, DocKeyType)>,
+}
+
+/// Pairs body facts with documented paths in two passes:
+///
+/// 1. Every fact and documented path that `matches_first` matches are paired.
+/// 2. The facts left without a pair are paired with the documented paths left without one that
+///    `matches_second` matches.
+///
+/// Each fact and documented path carries a key, and several of them may share one.
+///
+/// # Type Parameters
+///
+/// * `FactKeyType` - The key of a body fact.
+/// * `DocKeyType` - The key of a documented path.
+/// * `FactType` - The type of a body fact.
+/// * `DocType` - The type of a documented path.
+///
+/// # Returns
+///
+/// The keys of the documented paths that were paired, and the pairs of keys of the facts and the
+/// documented paths that were paired with each other.
+pub fn pair_by<FactKeyType: Copy + Eq + Hash, DocKeyType: Copy + Eq + Hash, FactType, DocType>(
+    facts: &[Keyed<FactKeyType, FactType>],
+    documented: &[Keyed<DocKeyType, DocType>],
+    matches_first: impl Fn(&FactType, &DocType) -> bool,
+    matches_second: impl Fn(&FactType, &DocType) -> bool,
+) -> Pairing<FactKeyType, DocKeyType> {
+    let mut paired_facts = HashSet::new();
+    let mut paired_docs = HashSet::new();
+    let mut pairs = HashSet::new();
+    for (fact_index, fact) in facts.iter().enumerate() {
+        for (doc_index, doc) in documented.iter().enumerate() {
+            if matches_first(&fact.item, &doc.item) {
+                paired_facts.insert(fact_index);
+                paired_docs.insert(doc_index);
+                pairs.insert((fact.key, doc.key));
+            }
+        }
+    }
+    let unpaired_docs: Vec<usize> = (0..documented.len())
+        .filter(|doc_index| !paired_docs.contains(doc_index))
+        .collect();
+    for (fact_index, fact) in facts.iter().enumerate() {
+        if paired_facts.contains(&fact_index) {
+            continue;
+        }
+        for doc_index in &unpaired_docs {
+            let doc = &documented[*doc_index];
+            if matches_second(&fact.item, &doc.item) {
+                paired_facts.insert(fact_index);
+                paired_docs.insert(*doc_index);
+                pairs.insert((fact.key, doc.key));
+            }
+        }
+    }
+    Pairing {
+        paired_docs: paired_docs
+            .into_iter()
+            .map(|index| documented[index].key)
+            .collect(),
+        pairs,
+    }
 }
 
 #[cfg(test)]
@@ -285,7 +327,7 @@ mod tests {
         paths
             .iter()
             .enumerate()
-            .map(|(key, path)| KeyedPath { key, path })
+            .map(|(key, path)| KeyedPath { key, item: path })
             .collect()
     }
 

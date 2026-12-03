@@ -27,6 +27,7 @@ use crate::syntax::expr_text;
 use crate::syntax::patterns;
 use crate::syntax::span;
 use crate::syntax::symbol_path::SymbolPath;
+use crate::syntax::symbol_path::is_rooted_syn_path;
 use crate::syntax::symbol_path::is_upper_camel_case;
 use crate::syntax::types::DeclaredReturn;
 use crate::syntax::types::declared_return;
@@ -54,7 +55,7 @@ pub struct BodyFacts {
     /// obligations if they left the fn, the callees of possibly recursive calls, which trait impl
     /// methods may forward, the fn paths called by the calls in [`Self::fn_path_binding_calls`],
     /// and the callable parameters that the body hands to a spawn fn by name.
-    pub nested_callees: HashSet<SymbolPath>,
+    pub nested_callees: HashSet<CalleePath>,
 
     /// The names that the body binds closures to with `let`, which are never callees.
     pub closure_names: HashSet<String>,
@@ -166,17 +167,23 @@ pub enum ObligationKind {
     Direct { error: Spellings, mapping: Mapping },
 
     /// The body propagates `callee`'s error, mapped as `mapping` tells.
-    Forward { callee: Spellings, mapping: Mapping },
+    Forward {
+        callee: CalleeSpellings,
+        mapping: Mapping,
+    },
 
     /// The body maps `callee`'s error into `errors`, so either may be documented.
     Either {
-        callee: Spellings,
+        callee: CalleeSpellings,
         errors: Vec<Spellings>,
     },
 
     /// The body maps `callee`'s error with a mapper the scan can't resolve, which `mapper`
     /// describes for messages.
-    EitherUnknown { callee: Spellings, mapper: String },
+    EitherUnknown {
+        callee: CalleeSpellings,
+        mapper: String,
+    },
 
     /// The body returns an error that `helper` builds, which the scan can't resolve. The helper
     /// can't fail, so only a bullet for an error of `error_type`, or for any error if the type is
@@ -203,7 +210,7 @@ impl ObligationKind {
     ///
     /// The callee of any kind but a `Direct` or a `HelperError`, or [`None`] for those, whose
     /// helpers can't fail.
-    pub const fn callee(&self) -> Option<&Spellings> {
+    pub const fn callee(&self) -> Option<&CalleeSpellings> {
         match self {
             Self::Forward { callee, .. }
             | Self::Either { callee, .. }
@@ -306,20 +313,6 @@ impl Spellings {
     ///
     /// # Returns
     ///
-    /// The spellings holding only `primary`.
-    fn new(primary: SymbolPath) -> Self {
-        Self {
-            paths: vec![primary],
-            error_type: None,
-            wrapper: None,
-            converted_from: None,
-        }
-    }
-
-    /// Factory function.
-    ///
-    /// # Returns
-    ///
     /// The spellings of an error value of `error_type`, holding only `primary`.
     fn of_error(primary: SymbolPath, error_type: Option<SymbolPath>) -> Self {
         Self {
@@ -334,6 +327,136 @@ impl Spellings {
     fn push(&mut self, alternative: SymbolPath) {
         if !self.paths.contains(&alternative) {
             self.paths.push(alternative);
+        }
+    }
+}
+
+/// How a call names its callee, which decides how a bullet's path is matched with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallForm {
+    /// A call written as a path, such as `Storage::load(..)`, `load(..)` or `Self::load(..)`, a
+    /// macro, a fn path that a `let` binds, or a method of a query builder qualified by the
+    /// builder's type, such as `QueryAs::fetch_all`.
+    Path,
+
+    /// A path whose first segment is a type parameter in scope, such as `T::new(..)` or
+    /// `C::Codec::decode(..)`, or a qualified-self path without a trait, such as `<T>::f(..)`.
+    Generic,
+
+    /// A method call on a receiver other than `self`, such as `self.store.load(..)`, or an earlier
+    /// method of a chain.
+    Method,
+
+    /// A method call on `self` of a method that the file doesn't define for the fn's own type, such
+    /// as one reached through `Deref` or a trait of another file.
+    SelfMethod,
+
+    /// A method call on `self` of a method that the file defines for the fn's own type.
+    OwnMethod,
+
+    /// A call of a callable parameter or of a local binding.
+    Local,
+}
+
+/// One spelling of a callee: its path, how the call names it, and whether the path is rooted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CalleePath {
+    /// The path, normalized as [`SymbolPath::from_syn_path`] and the fn's scope normalize it. A
+    /// method call's path is the method's name, unless the scan qualifies it.
+    pub path: SymbolPath,
+
+    pub form: CallForm,
+
+    /// Whether the path as written starts with `::`, `crate` or `super`.
+    pub is_rooted: bool,
+}
+
+impl CalleePath {
+    /// # Returns
+    ///
+    /// The callee as messages name it: `Self::name` for a method call on `self`, and the path
+    /// otherwise.
+    pub fn display(&self) -> String {
+        match self.form {
+            CallForm::OwnMethod | CallForm::SelfMethod => format!("Self::{}", self.path.last()),
+            CallForm::Path | CallForm::Generic | CallForm::Method | CallForm::Local => {
+                self.path.to_string()
+            }
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The path that a bullet for the callee is suggested with: `<type>::name` for a method call on
+    /// another receiver, whose type the scan can't name, and [`Self::display`] otherwise.
+    pub fn suggested(&self) -> String {
+        match self.form {
+            CallForm::Method => format!("<type>::{}", self.path.last()),
+            CallForm::Path
+            | CallForm::Generic
+            | CallForm::SelfMethod
+            | CallForm::OwnMethod
+            | CallForm::Local => self.display(),
+        }
+    }
+}
+
+/// The spellings that may document one callee. A method at the end of a builder chain, such as
+/// `find(..).with_options(..)`, is spelled as the last method first and the earlier calls of the
+/// chain after it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CalleeSpellings {
+    paths: Vec<CalleePath>,
+}
+
+impl CalleeSpellings {
+    /// # Returns
+    ///
+    /// The spelling that messages use.
+    pub fn primary(&self) -> &CalleePath {
+        &self.paths[0]
+    }
+
+    /// # Returns
+    ///
+    /// Every spelling, the primary one first.
+    pub fn paths(&self) -> &[CalleePath] {
+        &self.paths
+    }
+
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The spellings holding only `primary`.
+    fn new(primary: CalleePath) -> Self {
+        Self {
+            paths: vec![primary],
+        }
+    }
+
+    /// Adds `alternative` as a further spelling, unless it is already one.
+    fn push(&mut self, alternative: CalleePath) {
+        if !self.paths.contains(&alternative) {
+            self.paths.push(alternative);
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The paths of the spellings, as the spellings of a helper that builds an error.
+    fn into_spellings(self) -> Spellings {
+        let mut paths: Vec<SymbolPath> = Vec::new();
+        for callee_path in self.paths {
+            if !paths.contains(&callee_path.path) {
+                paths.push(callee_path.path);
+            }
+        }
+        Spellings {
+            paths,
+            error_type: None,
+            wrapper: None,
+            converted_from: None,
         }
     }
 }
@@ -518,7 +641,7 @@ impl ErrorSet {
 /// A called function or method, as written in the body.
 #[derive(Debug, Clone)]
 struct Callee {
-    spellings: Spellings,
+    spellings: CalleeSpellings,
 
     /// The position of the callee's last path segment or method name.
     position: Position,
@@ -634,8 +757,8 @@ struct LetClosureExit {
 /// `let fetch = Self::load;`.
 #[derive(Debug, Clone)]
 struct FnPathBinding {
-    /// The fn path, normalized with the fn's scope.
-    path: SymbolPath,
+    /// The fn path, normalized with the fn's scope, as a callee.
+    callee: CalleePath,
 
     /// The fn path as written, with its qualified self type and generic arguments, for messages.
     text: String,
@@ -2048,6 +2171,33 @@ impl<'ast> BodyScanner<'_, 'ast> {
         SymbolPath::from_syn_path(path).map(|symbol_path| self.fn_item.scope.normalize(symbol_path))
     }
 
+    /// Spells the callee of a call to `path`, normalized as [`Self::symbol`] normalizes it:
+    ///
+    /// * A one-segment path that a parameter or a local binding in effect binds, as
+    ///   [`Self::is_local_binding`] decides, is a `Local`.
+    /// * A path whose first segment is a type parameter in scope is a `Generic`.
+    /// * Any other path is a `Path`.
+    ///
+    /// # Returns
+    ///
+    /// The spelling, or [`None`] if nothing is left of `path`.
+    fn callee_path(&self, path: &syn::Path) -> Option<CalleePath> {
+        let symbol_path = self.symbol(path)?;
+        let first = path.segments.first()?.ident.to_string();
+        let form = if path.segments.len() == 1 && self.is_local_binding(&first) {
+            CallForm::Local
+        } else if self.fn_item.scope.is_generic_param(&first) {
+            CallForm::Generic
+        } else {
+            CallForm::Path
+        };
+        Some(CalleePath {
+            path: symbol_path,
+            form,
+            is_rooted: is_rooted_syn_path(path),
+        })
+    }
+
     /// Classifies an expression whose value leaves the fn at `site`, as
     /// [`Self::classify_fallible_value`] describes, where `expr` isn't known to be a future that
     /// the fn runs.
@@ -2591,7 +2741,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return None;
         }
         Some(Callee {
-            spellings: Spellings::new(SymbolPath::single(&name)),
+            spellings: CalleeSpellings::new(CalleePath {
+                path: SymbolPath::single(&name),
+                form: CallForm::Local,
+                is_rooted: false,
+            }),
             position: span::start_position(ident.span()),
             recursion: Recursion::No,
             passed_scopes: Vec::new(),
@@ -3697,7 +3851,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 {
                     return self.callee_in(future, true);
                 }
-                let callee = self.path_callee(&expr_path.path, is_future || is_awaited)?;
+                let mut callee = self.path_callee(&expr_path.path, is_future || is_awaited)?;
+                if expr_path
+                    .qself
+                    .as_ref()
+                    .is_some_and(|qself| qself.position == 0)
+                {
+                    for callee_path in &mut callee.spellings.paths {
+                        callee_path.form = CallForm::Generic;
+                        callee_path.is_rooted = false;
+                    }
+                }
                 let runs_scopes = call_path_last(call)
                     .is_some_and(|last| runs_passed_scopes(&last, false, call.args.len()));
                 Some(self.with_passed_scopes(callee, &call.args, runs_scopes))
@@ -3721,16 +3885,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 } else {
                     Recursion::No
                 };
-                let spellings = if recursion == Recursion::Possible {
-                    Spellings::new(SymbolPath::parse(&format!("Self::{method}"))?)
-                } else {
-                    let mut spellings = Spellings::new(self.method_path(method_call));
-                    for chain_method in chain_methods(&method_call.receiver) {
-                        spellings.push(chain_method);
-                    }
-                    spellings
-                };
-                let declared_return = if is_ident_path(peel_parens(&method_call.receiver), "self") {
+                let is_on_self = is_ident_path(peel_parens(&method_call.receiver), "self");
+                let spellings = self.method_call_spellings(method_call, recursion)?;
+                let declared_return = if is_on_self {
                     self.self_method_return(&method, is_future || is_awaited)
                 } else {
                     DeclaredReturn::Unknown
@@ -3749,6 +3906,57 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
+    /// Spells the callee of `method_call`, whose recursion is `recursion`:
+    ///
+    /// * A possibly recursive `self.name(..)` call, as [`Self::self_call_recursion`] decides, is
+    ///   spelled `Self::name`, an `OwnMethod`.
+    /// * A method of a query builder qualified by [`Self::method_path`] is a `Path`.
+    /// * A method of `self` is an `OwnMethod` if the file defines it for the fn's own type, as
+    ///   [`Self::is_own_method_call`] decides, and a `SelfMethod` otherwise.
+    /// * A method of any other receiver is a `Method`, and so are the earlier method calls of its
+    ///   chain, which are alternative spellings.
+    ///
+    /// # Returns
+    ///
+    /// The spellings, or [`None`] if `Self::name` isn't a path.
+    fn method_call_spellings(
+        &self,
+        method_call: &syn::ExprMethodCall,
+        recursion: Recursion,
+    ) -> Option<CalleeSpellings> {
+        let method = method_call.method.to_string();
+        if recursion == Recursion::Possible {
+            return Some(CalleeSpellings::new(CalleePath {
+                path: SymbolPath::parse(&format!("Self::{method}"))?,
+                form: CallForm::OwnMethod,
+                is_rooted: false,
+            }));
+        }
+        let path = self.method_path(method_call);
+        let form = if path.len() > 1 {
+            CallForm::Path
+        } else if !is_ident_path(peel_parens(&method_call.receiver), "self") {
+            CallForm::Method
+        } else if self.is_own_method_call(method_call) {
+            CallForm::OwnMethod
+        } else {
+            CallForm::SelfMethod
+        };
+        let mut spellings = CalleeSpellings::new(CalleePath {
+            path,
+            form,
+            is_rooted: false,
+        });
+        for chain_method in chain_methods(&method_call.receiver) {
+            spellings.push(CalleePath {
+                path: chain_method,
+                form: CallForm::Method,
+                is_rooted: false,
+            });
+        }
+        Some(spellings)
+    }
+
     /// # Returns
     ///
     /// The callee of the macro `mac`, spelled as its path with `!`, such as `write!`, or [`None`]
@@ -3761,7 +3969,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let symbol_path = SymbolPath::from_macro_path(&mac.path)?;
         let last_segment = mac.path.segments.last()?;
         Some(Callee {
-            spellings: Spellings::new(self.fn_item.scope.normalize(symbol_path)),
+            spellings: CalleeSpellings::new(CalleePath {
+                path: self.fn_item.scope.normalize(symbol_path),
+                form: CallForm::Path,
+                is_rooted: is_rooted_syn_path(&mac.path),
+            }),
             position: span::start_position(last_segment.ident.span()),
             recursion: Recursion::No,
             passed_scopes: Vec::new(),
@@ -4081,7 +4293,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// The callee, or [`None`] if `path` names no fn the scan can name.
     fn path_callee(&self, path: &syn::Path, is_future: bool) -> Option<Callee> {
-        let symbol_path = self.symbol(path)?;
+        let callee_path = self.callee_path(path)?;
+        let symbol_path = &callee_path.path;
         if matches!(symbol_path.last(), "Ok" | "Some" | "Err") {
             return None;
         }
@@ -4110,7 +4323,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             Recursion::No
         };
         Some(Callee {
-            spellings: Spellings::new(symbol_path),
+            spellings: CalleeSpellings::new(callee_path),
             position: span::start_position(last_segment.ident.span()),
             recursion,
             passed_scopes: Vec::new(),
@@ -5065,7 +5278,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let Some(helper) = self.helper_callee(built) else {
                 return false;
             };
-            (helper.spellings, self.helper_error_type(built, converts))
+            (
+                helper.spellings.into_spellings(),
+                self.helper_error_type(built, converts),
+            )
         };
         self.record(
             ObligationKind::HelperError { helper, error_type },
@@ -5533,7 +5749,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         && self.closure_bindings.contains_key(&ident.to_string()) =>
                 {
                     Some(Callee {
-                        spellings: Spellings::new(SymbolPath::single(&ident.to_string())),
+                        spellings: CalleeSpellings::new(CalleePath {
+                            path: SymbolPath::single(&ident.to_string()),
+                            form: CallForm::Local,
+                            is_rooted: false,
+                        }),
                         position: span::start_position(ident.span()),
                         recursion: Recursion::No,
                         passed_scopes: Vec::new(),
@@ -6001,7 +6221,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return None;
         }
         Some(FnPathBinding {
-            path: self.symbol(path)?,
+            callee: self.callee_path(path)?,
             text: expr_text::expr_path_text(expr_path),
         })
     }
@@ -6103,7 +6323,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             };
         }
         let helper_error = HelperErrorBinding {
-            helper: helper.spellings,
+            helper: helper.spellings.into_spellings(),
             error_type: self.helper_error_type(init, false),
         };
         self.helper_error_bindings.insert(name, helper_error);
@@ -6626,7 +6846,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         {
             self.facts
                 .nested_callees
-                .insert(fn_path_binding.path.clone());
+                .insert(fn_path_binding.callee.clone());
             let position = span::start_position(ident.span());
             let fn_path_binding_call = FnPathBindingCall {
                 position,
@@ -6674,9 +6894,13 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
     fn visit_macro(&mut self, mac: &'node syn::Macro) {
         let macro_kind = macros::kind(mac);
         if let Some(callee) = self.macro_callee(mac) {
-            self.facts
-                .mentions
-                .extend(callee.spellings.paths().iter().cloned());
+            self.facts.mentions.extend(
+                callee
+                    .spellings
+                    .paths()
+                    .iter()
+                    .map(|callee_path| callee_path.path.clone()),
+            );
         }
         if macro_kind == MacroKind::Anyhow {
             self.facts.mentions.insert(SymbolPath::anyhow_error());
@@ -8593,6 +8817,29 @@ mod tests {
         scan(&fn_item, &file_index)
     }
 
+    /// # Returns
+    ///
+    /// The paths of the nested callees of `facts`.
+    fn nested_paths(facts: &BodyFacts) -> HashSet<SymbolPath> {
+        facts
+            .nested_callees
+            .iter()
+            .map(|callee_path| callee_path.path.clone())
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The paths of the spellings of `callee`, joined with `|`.
+    fn spelled_callee(callee: &CalleeSpellings) -> String {
+        callee
+            .paths()
+            .iter()
+            .map(|callee_path| callee_path.path.to_string())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
     fn spelled(spellings: &Spellings) -> String {
         spellings
             .paths()
@@ -8633,15 +8880,15 @@ mod tests {
                     format!("direct {}{}", spelled(error), mapped(mapping))
                 }
                 ObligationKind::Forward { callee, mapping } => {
-                    format!("forward {}{}", spelled(callee), mapped(mapping))
+                    format!("forward {}{}", spelled_callee(callee), mapped(mapping))
                 }
                 ObligationKind::Either { callee, errors } => format!(
                     "either {} {}",
-                    spelled(callee),
+                    spelled_callee(callee),
                     errors.iter().map(spelled).collect::<Vec<_>>().join(",")
                 ),
                 ObligationKind::EitherUnknown { callee, .. } => {
-                    format!("either-unknown {}", spelled(callee))
+                    format!("either-unknown {}", spelled_callee(callee))
                 }
                 ObligationKind::HelperError { helper, error_type } => format!(
                     "helper-error {} {}",
@@ -9477,7 +9724,7 @@ mod tests {
             let mut nested_callees: Vec<String> = facts_of(&source_text)
                 .nested_callees
                 .iter()
-                .map(ToString::to_string)
+                .map(|callee_path| callee_path.path.to_string())
                 .collect();
             nested_callees.sort();
             assert_eq!(nested_callees, expected, "`{body}`");
@@ -10193,7 +10440,7 @@ mod tests {
         assert_eq!(facts.obligations, []);
         for nested_callee in ["register", "Self::insert"] {
             let path = SymbolPath::parse(nested_callee).expect("valid path");
-            assert!(facts.nested_callees.contains(&path), "`{nested_callee}`");
+            assert!(nested_paths(&facts).contains(&path), "`{nested_callee}`");
         }
     }
 
@@ -10249,9 +10496,10 @@ mod tests {
             let mut nested_callees: Vec<String> = facts_of(source_text)
                 .nested_callees
                 .iter()
-                .map(ToString::to_string)
+                .map(|callee_path| callee_path.path.to_string())
                 .collect();
             nested_callees.sort();
+            nested_callees.dedup();
             nested_callees
         };
         for inherent in ["", "impl Other { fn subject(&self) {} }\n"] {
@@ -10497,7 +10745,7 @@ mod tests {
         let facts = facts_of(&source_text);
         assert_eq!(obligations_of(&source_text), ["forward load"]);
         let store = SymbolPath::parse("store").expect("valid path");
-        assert!(facts.nested_callees.contains(&store));
+        assert!(nested_paths(&facts).contains(&store));
         assert_eq!(sites(&facts), Vec::<String>::new());
 
         let source_text = subject("let r = (|| load())();\nr?;\nOk(())");
@@ -10533,7 +10781,7 @@ mod tests {
             assert_eq!(sites(&facts), ["2:45"], "sites of `{body}`");
             let load = SymbolPath::parse("load").expect("valid path");
             assert!(
-                facts.nested_callees.contains(&load),
+                nested_paths(&facts).contains(&load),
                 "nested `load` of `{body}`"
             );
         }
@@ -10553,7 +10801,7 @@ mod tests {
         assert_eq!(obligations_of(&source_text), ["forward load"]);
         for nested_callee in ["store", "flush", "send"] {
             let path = SymbolPath::parse(nested_callee).expect("valid path");
-            assert!(facts.nested_callees.contains(&path), "`{nested_callee}`");
+            assert!(nested_paths(&facts).contains(&path), "`{nested_callee}`");
         }
     }
 
@@ -10589,7 +10837,7 @@ mod tests {
         );
         for nested_callee in ["a", "c", "e"] {
             let path = SymbolPath::parse(nested_callee).expect("valid path");
-            assert!(facts.nested_callees.contains(&path), "`{nested_callee}`");
+            assert!(nested_paths(&facts).contains(&path), "`{nested_callee}`");
         }
     }
 
@@ -10604,7 +10852,7 @@ mod tests {
         assert_eq!(sites(&facts), ["3:37"]);
         for nested_callee in ["a", "c"] {
             let path = SymbolPath::parse(nested_callee).expect("valid path");
-            assert!(facts.nested_callees.contains(&path), "`{nested_callee}`");
+            assert!(nested_paths(&facts).contains(&path), "`{nested_callee}`");
         }
     }
 
@@ -10632,7 +10880,7 @@ mod tests {
                 "`{body}`"
             );
             assert_eq!(
-                facts_of(&source_text).nested_callees,
+                nested_paths(&facts_of(&source_text)),
                 HashSet::from([self_subject.clone()]),
                 "`{body}`"
             );
@@ -10853,11 +11101,7 @@ mod tests {
         let facts = facts_of(&handled);
         assert_eq!(obligations_of(&handled), ["forward store"]);
         assert_eq!(sites(&facts), ["3:27 Closure"]);
-        assert!(
-            facts
-                .nested_callees
-                .contains(&SymbolPath::parse("load").expect("valid path"))
-        );
+        assert!(nested_paths(&facts).contains(&SymbolPath::parse("load").expect("valid path")));
     }
 
     #[test]
@@ -10980,9 +11224,7 @@ mod tests {
             assert_eq!(obligations_of(&source_text), expected, "`{call}`");
             assert_eq!(sites(&facts), ["2:29 Closure"], "`{call}`");
             assert!(
-                facts
-                    .nested_callees
-                    .contains(&SymbolPath::parse("load").expect("valid path")),
+                nested_paths(&facts).contains(&SymbolPath::parse("load").expect("valid path")),
                 "`{call}`"
             );
         }
@@ -11092,9 +11334,7 @@ mod tests {
                 "`{body}`"
             );
             assert!(
-                facts
-                    .nested_callees
-                    .contains(&SymbolPath::parse("load").expect("valid path")),
+                nested_paths(&facts).contains(&SymbolPath::parse("load").expect("valid path")),
                 "`{body}`"
             );
         }
@@ -11119,11 +11359,7 @@ mod tests {
         );
         let facts = facts_of(&source_text);
         assert_eq!(obligations_of(&source_text), ["forward store"]);
-        assert!(
-            facts
-                .nested_callees
-                .contains(&SymbolPath::parse("load").expect("valid path"))
-        );
+        assert!(nested_paths(&facts).contains(&SymbolPath::parse("load").expect("valid path")));
     }
 
     #[test]
@@ -11175,9 +11411,7 @@ mod tests {
         assert_eq!(sites(&facts), Vec::<String>::new());
         assert!(!facts.is_infallible());
         assert!(
-            facts
-                .nested_callees
-                .contains(&SymbolPath::parse("Self::load").expect("valid path"))
+            nested_paths(&facts).contains(&SymbolPath::parse("Self::load").expect("valid path"))
         );
         assert_eq!(
             fn_path_binding_calls_of(fetch_pair),
@@ -11761,7 +11995,7 @@ mod tests {
             for callee in ["load", "open"] {
                 let path = SymbolPath::parse(callee).expect("valid path");
                 assert!(
-                    !facts.nested_callees.contains(&path),
+                    !nested_paths(&facts).contains(&path),
                     "`{callee}` of `{body}`"
                 );
             }
@@ -11849,10 +12083,7 @@ mod tests {
         ));
         assert_eq!(kept.obligations, []);
         assert_eq!(sites(&kept), ["2:27 AsyncBlock"]);
-        assert!(
-            kept.nested_callees
-                .contains(&SymbolPath::parse("plan").expect("valid path"))
-        );
+        assert!(nested_paths(&kept).contains(&SymbolPath::parse("plan").expect("valid path")));
     }
 
     #[test]
@@ -13026,9 +13257,7 @@ mod tests {
                 let facts = facts_of(&subject(body));
                 assert_eq!(obligations_of(&subject(body)), [expected], "`{body}`");
                 assert!(
-                    facts
-                        .nested_callees
-                        .contains(&SymbolPath::parse("load").expect("valid path")),
+                    nested_paths(&facts).contains(&SymbolPath::parse("load").expect("valid path")),
                     "`{body}`"
                 );
             }
@@ -13113,7 +13342,7 @@ mod tests {
         let facts = facts_of(&source_text);
         assert_eq!(obligations_of(&source_text), Vec::<String>::new());
         let ping = SymbolPath::parse("ping").expect("valid path");
-        assert!(facts.nested_callees.contains(&ping));
+        assert!(nested_paths(&facts).contains(&ping));
         let source_text = subject("retry(|| { store.pending?; Ok(()) }).is_ok();\nOk(())");
         assert_eq!(sites_of(&source_text), ["2:25 Closure"]);
     }
@@ -13237,7 +13466,7 @@ mod tests {
         let facts = facts_of(&handled);
         assert_eq!(obligations_of(&handled), ["forward outer"]);
         let load = SymbolPath::parse("load").expect("valid path");
-        assert!(facts.nested_callees.contains(&load));
+        assert!(nested_paths(&facts).contains(&load));
         assert_eq!(
             obligations_of(&subject("std::thread::scope(|_| retry(|| load()))")),
             ["forward retry", "forward load"]
@@ -13369,7 +13598,7 @@ mod tests {
         let facts = facts_of(&timed);
         assert_eq!(obligations_of(&timed), ["forward tokio::time::timeout"]);
         let load = SymbolPath::parse("load").expect("valid path");
-        assert!(facts.nested_callees.contains(&load));
+        assert!(nested_paths(&facts).contains(&load));
         assert_eq!(
             obligations_of(&subject(
                 "rt.block_on(async {\nload().await?;\nif c { return Err(Error::A); \
@@ -14704,7 +14933,7 @@ mod tests {
         let mut nested_callees: Vec<String> = facts_of(source_text)
             .nested_callees
             .iter()
-            .map(ToString::to_string)
+            .map(|callee_path| callee_path.path.to_string())
             .collect();
         nested_callees.sort();
         nested_callees
@@ -15646,5 +15875,126 @@ mod tests {
         }
         assert_eq!(obligations_of(&subject("Err(-1)")), Vec::<String>::new());
         assert_eq!(sites_of(&subject("Err(-1)")), Vec::<String>::new());
+    }
+
+    /// # Returns
+    ///
+    /// `callee_path` as `<path> <form>`, followed by ` rooted` if it is rooted.
+    fn formed(callee_path: &CalleePath) -> String {
+        let rooted = if callee_path.is_rooted { " rooted" } else { "" };
+        format!("{} {:?}{rooted}", callee_path.path, callee_path.form)
+    }
+
+    /// # Returns
+    ///
+    /// The spellings of the callee of each obligation of the fn `subject` in `source_text`, as
+    /// [`formed`] gives them, joined with `|`.
+    fn callee_forms_of(source_text: &str) -> Vec<String> {
+        facts_of(source_text)
+            .obligations
+            .iter()
+            .filter_map(|obligation| obligation.kind.callee())
+            .map(|callee| {
+                callee
+                    .paths()
+                    .iter()
+                    .map(formed)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn path_calls_macros_and_callable_parameters_have_their_forms() {
+        let source_text = concat!(
+            "fn subject<T: Make>(cb: impl Fn() -> Result<(), Error>) -> Result<(), Error> {\n",
+            "    Storage::load()?;\n",
+            "    load()?;\n",
+            "    crate::storage::load()?;\n",
+            "    super::load()?;\n",
+            "    self::load()?;\n",
+            "    ::std::fs::read(p)?;\n",
+            "    T::make()?;\n",
+            "    T::Codec::decode(b)?;\n",
+            "    <T>::build()?;\n",
+            "    <T as Make>::make()?;\n",
+            "    write!(out, \"x\")?;\n",
+            "    cb()?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            callee_forms_of(source_text),
+            [
+                "Storage::load Path",
+                "load Path",
+                "storage::load Path rooted",
+                "load Path rooted",
+                "load Path",
+                "std::fs::read Path rooted",
+                "make Generic",
+                "T::Codec::decode Generic",
+                "build Generic",
+                "Make::make Path",
+                "write! Path",
+                "cb Local",
+            ]
+        );
+    }
+
+    #[test]
+    fn method_calls_have_the_form_of_their_receiver() {
+        let in_impl = |defines_method: bool, body: &str| {
+            let own_method = if defines_method {
+                "    fn send(&self) -> Result<(), Error> { Ok(()) }\n"
+            } else {
+                ""
+            };
+            format!(
+                "impl Client {{\n{own_method}    fn subject(&self) -> Result<(), Error> \
+                 {{\n{body}\n}}\n}}\n"
+            )
+        };
+        for (defines_method, body, expected) in [
+            (true, "self.send()", "send OwnMethod"),
+            (true, "(self).send()", "send OwnMethod"),
+            (false, "self.send()", "send SelfMethod"),
+            (true, "self.inner.send()", "send Method"),
+            (false, "client.send()", "send Method"),
+            (
+                false,
+                "self.collection.find(f).with_options(o)",
+                "with_options Method|find Method",
+            ),
+            (
+                false,
+                "sqlx::query_as(SQL).bind(x).fetch_one(&self.pool)",
+                "QueryAs::fetch_one Path|bind Method",
+            ),
+        ] {
+            assert_eq!(
+                callee_forms_of(&in_impl(defines_method, body)),
+                [expected],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_callees_and_bound_fn_paths_keep_their_forms() {
+        let source_text = subject(concat!(
+            "let task = async { self.store.load().await?; Ok::<_, Error>(()) };\n",
+            "let fetch = crate::store::fetch;\n",
+            "fetch(1);\n",
+            "Ok(())",
+        ));
+        let mut nested: Vec<String> = facts_of(&source_text)
+            .nested_callees
+            .iter()
+            .map(formed)
+            .collect();
+        nested.sort();
+        assert_eq!(nested, ["load Method", "store::fetch Path rooted"]);
     }
 }

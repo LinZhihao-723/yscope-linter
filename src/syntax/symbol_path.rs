@@ -107,6 +107,19 @@ impl SymbolPath {
 
     /// # Returns
     ///
+    /// The first segment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the path has no segment, which every factory function rules out.
+    pub fn first(&self) -> &str {
+        self.segments
+            .first()
+            .expect("a symbol path has at least one segment")
+    }
+
+    /// # Returns
+    ///
     /// The second-to-last segment, or [`None`] for a one-segment path.
     pub fn qualifier(&self) -> Option<&str> {
         self.segments
@@ -129,6 +142,35 @@ impl SymbolPath {
         (self.segments.len() > 1).then(|| Self {
             segments: self.segments[..self.segments.len() - 1].to_vec(),
         })
+    }
+
+    /// # Returns
+    ///
+    /// Whether `self` is `suffix` inside modules: its last segments are the segments of `suffix`,
+    /// and each segment before them starts with a lowercase letter or `_`, as a module's name does.
+    pub fn is_inside_modules(&self, suffix: &Self) -> bool {
+        self.segments.ends_with(&suffix.segments)
+            && self.segments[..self.segments.len() - suffix.segments.len()]
+                .iter()
+                .all(|segment| {
+                    segment.starts_with(|first: char| first.is_lowercase() || first == '_')
+                })
+    }
+
+    /// # Returns
+    ///
+    /// The path with its first segment replaced by the segments of `prefix`, such as
+    /// `spider_core::JobState::try_from` for `JobState::try_from` and the prefix
+    /// `spider_core::JobState`.
+    pub fn with_first_replaced(&self, prefix: &Self) -> Self {
+        Self {
+            segments: prefix
+                .segments
+                .iter()
+                .chain(&self.segments[1..])
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Two type paths name the same type when their last segments are equal and, if both are
@@ -199,11 +241,81 @@ impl fmt::Display for SymbolPath {
     }
 }
 
+/// A symbol path with whether it was written rooted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenPath {
+    pub path: SymbolPath,
+
+    /// Whether the path as written starts with `::`, `crate` or `super`.
+    pub is_rooted: bool,
+}
+
+impl WrittenPath {
+    /// Parses a path written in doc text, as [`SymbolPath::parse`] does, with its rootedness, as
+    /// [`is_rooted_text`] decides.
+    ///
+    /// # Returns
+    ///
+    /// The path, or [`None`] if the text isn't a path of identifiers.
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(Self {
+            path: SymbolPath::parse(text)?,
+            is_rooted: is_rooted_text(text),
+        })
+    }
+
+    /// Converts a `syn` path, as [`SymbolPath::from_syn_path`] does, with its rootedness, as
+    /// [`is_rooted_syn_path`] decides.
+    ///
+    /// # Returns
+    ///
+    /// The path, or [`None`] if nothing is left after normalization.
+    pub fn from_syn_path(path: &syn::Path) -> Option<Self> {
+        Some(Self {
+            path: SymbolPath::from_syn_path(path)?,
+            is_rooted: is_rooted_syn_path(path),
+        })
+    }
+}
+
+/// # Returns
+///
+/// Whether `path` is rooted: it starts with `::`, `crate` or `super`.
+pub fn is_rooted_syn_path(path: &syn::Path) -> bool {
+    path.leading_colon.is_some()
+        || path
+            .segments
+            .first()
+            .is_some_and(|segment| segment.ident == "crate" || segment.ident == "super")
+}
+
 /// # Returns
 ///
 /// Whether `name` is in upper camel case: it starts with an uppercase letter and has no underscore.
 pub fn is_upper_camel_case(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase) && !name.contains('_')
+}
+
+/// # Returns
+///
+/// Whether the path written in doc text `text` is rooted: after the disambiguator and the qualified
+/// self that [`SymbolPath::parse`] rewrites, it starts with `::`, `crate` or `super`.
+fn is_rooted_text(text: &str) -> bool {
+    let mut text = text.trim();
+    if let Some((disambiguator, rest)) = text.split_once('@')
+        && is_identifier(disambiguator)
+    {
+        text = rest;
+    }
+    let Some(rewritten) = rewrite_qualified_self(text) else {
+        return false;
+    };
+    let rewritten = rewritten.trim_start();
+    rewritten.starts_with("::")
+        || rewritten
+            .split("::")
+            .next()
+            .is_some_and(|first| matches!(first.trim(), "crate" | "super"))
 }
 
 /// # Returns
@@ -325,6 +437,61 @@ mod tests {
             "<Server as Trait",
         ] {
             assert_eq!(SymbolPath::parse(text), None, "parsing `{text}`");
+        }
+    }
+
+    #[test]
+    fn paths_are_inside_modules_and_have_their_first_segment_replaced() {
+        assert!(path("db::store::load").is_inside_modules(&path("store::load")));
+        assert!(path("store::load").is_inside_modules(&path("store::load")));
+        assert!(path("_private::load").is_inside_modules(&path("load")));
+        assert!(!path("storage::Storage::load").is_inside_modules(&path("load")));
+        assert!(!path("store::load").is_inside_modules(&path("other::load")));
+        assert!(!path("load").is_inside_modules(&path("store::load")));
+        assert_eq!(path("JobState::try_from").first(), "JobState");
+        assert_eq!(
+            path("JobState::try_from")
+                .with_first_replaced(&path("spider_core::JobState"))
+                .to_string(),
+            "spider_core::JobState::try_from"
+        );
+        assert_eq!(
+            path("load")
+                .with_first_replaced(&path("a::load"))
+                .to_string(),
+            "a::load"
+        );
+    }
+
+    #[test]
+    fn rooted_paths_start_with_a_leading_colon_crate_or_super() {
+        for text in [
+            "crate::store::load",
+            "super::load",
+            "::std::fs::read",
+            "fn@crate::load",
+            "<Server as crate::Loader>::load",
+        ] {
+            assert!(is_rooted_text(text), "`{text}`");
+        }
+        for text in [
+            "self::load",
+            "load",
+            "storage::load",
+            "crates::load",
+            "<Server as Loader>::load",
+        ] {
+            assert!(!is_rooted_text(text), "`{text}`");
+        }
+        for (text, is_rooted) in [
+            ("crate::store::load", true),
+            ("super::load", true),
+            ("::std::fs::read", true),
+            ("self::load", false),
+            ("storage::load", false),
+        ] {
+            let syn_path: syn::Path = syn::parse_str(text).expect("valid path");
+            assert_eq!(is_rooted_syn_path(&syn_path), is_rooted, "`{text}`");
         }
     }
 

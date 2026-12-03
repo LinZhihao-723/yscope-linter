@@ -447,6 +447,9 @@ fn open(session: &Session) -> Result<(), Error> {
   ``[`write!`]'s errors``, and a link to `write` doesn't name the macro `write!`, nor the other way
   round. One function per bullet. A code span that names
   no parameter is reported, and is told to link the function.
+* The link spells the function as the file's `use` items resolve it, with a qualifier for a method
+  call, such as ``[`Store::insert`]`` for `self.store.insert(..)`, as [How calls and errors are
+  matched to bullets](#how-calls-and-errors-are-matched-to-bullets) describes.
 * An `as` clause, `, as ` followed by links joined by ` or `, names what the function's errors are
   mapped into. It is required for an explicit mapping, and rejected otherwise. See [The `as`
   clause](#the-as-clause).
@@ -1123,12 +1126,12 @@ fn run(&self, job: Job) -> Result<(), Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:10:45: DOC002 errors-doc: `run` forwards errors from `plan`, but `Forwarded from calls` has no bullet for it; add "* [`plan`]'s errors."
-example.rs:12:21: DOC002 errors-doc: `run` forwards errors from `skip`, but `Forwarded from calls` has no bullet for it; add "* [`skip`]'s errors."
-example.rs:15:11: DOC002 errors-doc: `run` forwards errors from `execute`, but `Forwarded from calls` has no bullet for it; add "* [`execute`]'s errors."
-example.rs:16:16: DOC002 errors-doc: `run` forwards errors from `start`, but `Forwarded from calls` has no bullet for it; add "* [`start`]'s errors."
+example.rs:10:45: DOC002 errors-doc: `run` forwards errors from `plan`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::plan`]'s errors.", with the method's type or trait in place of `<type>`
+example.rs:12:21: DOC002 errors-doc: `run` forwards errors from `Self::skip`, but `Forwarded from calls` has no bullet for it; add "* [`Self::skip`]'s errors."
+example.rs:15:11: DOC002 errors-doc: `run` forwards errors from `execute`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::execute`]'s errors.", with the method's type or trait in place of `<type>`
+example.rs:16:16: DOC002 errors-doc: `run` forwards errors from `Self::start`, but `Forwarded from calls` has no bullet for it; add "* [`Self::start`]'s errors."
 example.rs:20:76: DOC002 errors-doc: `run` forwards errors from `parse_id`, but `Forwarded from calls` has no bullet for it; add "* [`parse_id`]'s errors."
-example.rs:21:10: DOC002 errors-doc: `run` forwards errors from `finish`, but `Forwarded from calls` has no bullet for it; add "* [`finish`]'s errors."
+example.rs:21:10: DOC002 errors-doc: `run` forwards errors from `Self::finish`, but `Forwarded from calls` has no bullet for it; add "* [`Self::finish`]'s errors."
 ```
 
 The `let` of a plain block and of a value that is always `Ok(..)`:
@@ -1356,7 +1359,7 @@ impl Job {
 
 ```console
 $ yscope-linter example.rs
-example.rs:14:37: DOC002 errors-doc: `read` forwards errors from `context`, but `Forwarded from calls` has no bullet for it; add "* [`context`]'s errors."
+example.rs:14:37: DOC002 errors-doc: `read` forwards errors from `Self::context`, but `Forwarded from calls` has no bullet for it; add "* [`Self::context`]'s errors."
 ```
 
 ### Closures, async blocks and nested items
@@ -1568,7 +1571,7 @@ fn start(&self) -> Result<JobId, Error> {
 ```console
 $ yscope-linter example.rs
 example.rs:9:5: LNT003 unused-suppression: this suppression of errors-doc covers no finding on lines 10-16; remove it
-example.rs:17:28: DOC002 errors-doc: `start` forwards errors from `create_job`, but `Forwarded from calls` has no bullet for it; add "* [`create_job`]'s errors."
+example.rs:17:28: DOC002 errors-doc: `start` forwards errors from `create_job`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::create_job`]'s errors.", with the method's type or trait in place of `<type>`
 example.rs:17:28: DOC002 errors-doc: `start` returns [`Error::Closed`] directly, but `Returned directly` has no bullet for it; add "* [`Error::Closed`] if ..."
 ```
 
@@ -1721,7 +1724,7 @@ fn start(&self, job: Job) -> Result<JobId, Error> {
 ```console
 $ yscope-linter example.rs
 example.rs:11:20: DOC002 errors-doc: `start` returns [`Error::Closed`] directly, but `Returned directly` has no bullet for it; add "* [`Error::Closed`] if ..."
-example.rs:13:21: DOC002 errors-doc: `start` forwards errors from `start_job`, but `Forwarded from calls` has no bullet for it; add "* [`start_job`]'s errors."
+example.rs:13:21: DOC002 errors-doc: `start` forwards errors from `start_job`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::start_job`]'s errors.", with the method's type or trait in place of `<type>`
 ```
 
 The fix adds ``* [`Error::Closed`] if the client is closed.`` under `Returned directly` and
@@ -1796,7 +1799,7 @@ fn start(&self) -> Result<(), Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:10:32: DOC002 errors-doc: `start` forwards errors from `start_job`, but `Forwarded from calls` has no bullet for it; add "* [`start_job`]'s errors."
+example.rs:10:32: DOC002 errors-doc: `start` forwards errors from `start_job`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::start_job`]'s errors.", with the method's type or trait in place of `<type>`
 ```
 
 The findings of a `let` closure passed by name are at the call, not in the closure: at the call's
@@ -1848,7 +1851,7 @@ fn start(&self) -> Result<(), Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:15:45: DOC002 errors-doc: `start` forwards errors from `start_job`, but `Forwarded from calls` has no bullet for it; add "* [`start_job`]'s errors."
+example.rs:15:45: DOC002 errors-doc: `start` forwards errors from `start_job`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::start_job`]'s errors.", with the method's type or trait in place of `<type>`
 example.rs:15:45: DOC002 errors-doc: `start` returns [`Error::Closed`] directly, but `Returned directly` has no bullet for it; add "* [`Error::Closed`] if ..."
 ```
 
@@ -2471,33 +2474,277 @@ Each side is reduced to a path of identifiers before matching:
 
 * Generic arguments and a trailing `()` are dropped. A trailing `!` is kept, so a macro and a fn of
   the same name never match.
-* A leading `::`, `crate`, `self` and `super` are dropped.
+* A leading `::`, `crate`, `self` and `super` are dropped. A path that started with `::`, `crate`
+  or `super` is rooted.
 * `<T as Trait>::f` becomes `Trait::f`.
 * A qualifier that is a type parameter of the fn or its impl, such as `T` in `T::new`, is dropped.
 
-Two paths match when both of these hold:
+### Calls
+
+A call's path and the path of a bullet under `Forwarded from calls`, or of a head that names a
+function, are resolved through the names in scope: the `use` items and the items of the fn's body,
+then those of the fn's module, then those of each enclosing module that the module inside it
+imports with `use super::*;`:
+
+* A path whose first segment a `use` item imports is the imported path followed by the rest. Under
+  `use spider_core::JobState;`, `JobState::try_from` is `spider_core::JobState::try_from`, and
+  under `use spider_core::JobState as CoreState;`, so is `CoreState::try_from`.
+* A path whose first segment the module declares, such as a fn, a type, a trait or a module, names
+  the module's item.
+* A rooted path is taken as written.
+* `Self::f`, and a path through the impl's self type or the implemented or enclosing trait, such as
+  `Store::f` in `impl Store` or `Loader::f` in `impl Loader for Store`, names the fn `f` of the fn's
+  own type.
+* Any other path is unresolved: a name from a glob import other than `use super::*;` or from the
+  prelude, a type parameter, an associated type, a macro, and a name that two items or imports bind
+  differently.
+
+How a bullet must name a call depends on how the call names its callee:
+
+| Call | Bullet |
+| ---- | ------ |
+| A path that resolves, such as `JobState::try_from(raw)`, or `load(id)` of a same-file `fn load` | A path that resolves to the same full path, such as ``[`JobState::try_from`]`` or ``[`spider_core::JobState::try_from`]``, and ``[`load`]``. |
+| `Self::f(..)`, a path through the own type or trait, or `self.f()` of a method that the file defines for the fn's own type | ``[`Self::f`]``, or the path of the type or the trait, such as ``[`Store::f`]``. |
+| `self.f()` of a method that the file doesn't define for the fn's own type, such as one reached through `Deref` or a trait of another file | Any qualified bullet, such as ``[`Inner::f`]``. The findings suggest ``[`Self::f`]``. |
+| A method call on another receiver, such as `self.store.load(id)`, and the last method of a chain | Any qualified bullet, such as ``[`Store::load`]``. The receiver's type is unknown, so the qualifier isn't checked. |
+| A path that doesn't resolve, a path through a type parameter, a callable parameter or a local binding | The same last segment and, if the call is qualified, a qualified bullet with the same second-to-last segment, or both names of `Self`. |
+
+Two full paths are equal when they are the same path. The linter doesn't know the file's own module
+path, so a rooted path is also equal to a path that is relative to the module, when it ends with
+that path and the segments before it are module names in snake case. A path is relative when it
+names an item that the module declares, or when it is imported by a `use` item that starts with
+`self`, `super` or a module that the module declares. So ``[`crate::store::load`]`` documents
+`load(id)` of a same-file `fn load`, and ``[`crate::db::storage::Storage::load`]`` documents
+`Storage::load(id)` under `use super::storage::Storage;`. An unresolved bullet is taken as written,
+so ``[`spider_core::JobState::try_from`]`` documents a call that `use spider_core::JobState;`
+resolves.
+
+So:
+
+* ``[`load`]`` documents only a free fn `load`, one that the module declares or that a `use` item
+  imports, and an unresolved one-segment call, never `Storage::load(id)`, `Self::load(id)`,
+  `self.load(id)` or `self.store.load(id)`.
+* ``[`other::JobState::try_from`]`` documents neither `storage::JobState::try_from(raw)` nor
+  `JobState::try_from(raw)`.
+* Another path to a re-exported item, such as ``[`spider_core::types::JobState::try_from`]`` for
+  `JobState::try_from(raw)` under `use spider_core::JobState;`, is stale.
+* In a method chain such as `collection.find(filter).with_options(options).await?`, the last method
+  and the earlier methods of the chain all match a qualified bullet. The call at the root of the
+  chain doesn't.
+
+```rust
+use spider_core::JobState;
+
+use crate::storage;
+
+/// Converts a raw state.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`JobState::try_from`]'s errors, as [`ClientError::Transport`].
+fn convert(raw: i32) -> Result<JobState, ClientError> {
+    let proto_state = storage::JobState::try_from(raw)
+        .map_err(|error| ClientError::Transport(error.to_string()))?;
+    JobState::try_from(proto_state).map_err(|error| ClientError::Transport(error.to_string()))
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:14:68: DOC002 errors-doc: `convert` maps errors from `storage::JobState::try_from` into [`ClientError::Transport`], but `Forwarded from calls` has no bullet for it; add "* [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`]."
+```
+
+The fix is ``[`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`].``, or the
+same with `crate::storage::JobState::try_from`.
+
+A call of the fn's own type needs a bullet that names that type:
+
+```rust
+impl Store {
+    /// Reloads an entry.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`load`]'s errors.
+    fn reload(&self, id: u64) -> Result<(), Error> {
+        Self::load(id)
+    }
+
+    /// Refreshes an entry.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`load`]'s errors.
+    fn refresh(&self, id: u64) -> Result<(), Error> {
+        self.load(id)
+    }
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:8:5: DOC002 errors-doc: "[`load`]'s errors" names a function whose errors `reload` never forwards; if it documents a call that `reload` spells differently, write [`Self::load`]
+example.rs:10:15: DOC002 errors-doc: `reload` forwards errors from `Self::load`, but `Forwarded from calls` has no bullet for it; add "* [`Self::load`]'s errors."
+example.rs:19:5: DOC002 errors-doc: "[`load`]'s errors" names a function whose errors `refresh` never forwards; if it documents a call that `refresh` spells differently, write [`Self::load`]
+example.rs:21:14: DOC002 errors-doc: `refresh` forwards errors from `Self::load`, but `Forwarded from calls` has no bullet for it; add "* [`Self::load`]'s errors."
+```
+
+A method call on another receiver needs a qualified bullet, whose qualifier names the method's type
+or trait:
+
+```rust
+impl Server {
+    /// Reads an entry.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`load`]'s errors.
+    fn read(&self, id: u64) -> Result<Entry, Error> {
+        self.store.load(id)
+    }
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:8:5: DOC002 errors-doc: "[`load`]'s errors" names a function whose errors `read` never forwards; if it documents a call that `read` spells differently, write [`<type>::load`], with the method's type or trait in place of `<type>`
+example.rs:10:20: DOC002 errors-doc: `read` forwards errors from `load`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::load`]'s errors.", with the method's type or trait in place of `<type>`
+```
+
+A call that doesn't resolve is matched as written. Here `load_all` comes from a glob import,
+`String` from the prelude and `T` is a type parameter, so ``[`storage::load_all`]`` and
+``[`Parse::parse`]`` document their calls, while the one-segment ``[`from_utf8`]`` doesn't document
+the qualified `String::from_utf8(bytes)`:
+
+```rust
+use crate::storage::*;
+
+/// Decodes a frame.
+///
+/// # Type Parameters
+///
+/// * `T` - The type of the frame.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`storage::load_all`]'s errors.
+/// * [`from_utf8`]'s errors.
+/// * [`Parse::parse`]'s errors.
+fn decode<T: Parse>(bytes: Vec<u8>) -> Result<T, Error> {
+    load_all(&bytes)?;
+    let text = String::from_utf8(bytes)?;
+    T::parse(&text)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:14:1: DOC002 errors-doc: "[`from_utf8`]'s errors" names a function whose errors `decode` never forwards; if it documents a call that `decode` spells differently, write [`String::from_utf8`]
+example.rs:18:40: DOC002 errors-doc: `decode` forwards errors from `String::from_utf8`, but `Forwarded from calls` has no bullet for it; add "* [`String::from_utf8`]'s errors."
+```
+
+A call through a different type than the bullet's is reported, both as missing and as stale:
+
+```rust
+/// Runs the job.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`Cache::load`]'s errors.
+fn run(&self, job: Job) -> Result<(), Error> {
+    Storage::load(job.id)?;
+    Ok(())
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: "[`Cache::load`]'s errors" names a function whose errors `run` never forwards; if it documents a call that `run` spells differently, write [`Storage::load`]
+example.rs:9:26: DOC002 errors-doc: `run` forwards errors from `Storage::load`, but `Forwarded from calls` has no bullet for it; add "* [`Storage::load`]'s errors."
+```
+
+When no match exists, a second pass also accepts different qualifiers that the file links, for a
+call written as a path or through a type parameter and a bullet, both qualified as written:
+
+* A trait that the file declares or implements, or that a `use` item imports and the file never
+  names again. This covers a trait imported only to call its methods.
+* An alias, `type Y = X`. A rename, `use X as Y`, links no call, since a call's path is resolved
+  through it.
+
+```rust
+use spider_utils::config::YamlConfig;
+
+/// Loads the server config.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`YamlConfig::from_yaml_file`]'s errors.
+fn load(path: &Path) -> Result<ServerConfig, Error> {
+    ServerConfig::from_yaml_file(path)
+}
+```
+
+Methods of `sqlx` query builders are qualified by the builder's type, and their bullets are matched
+as unresolved paths. The builder fns are `query` and `query_with` (`Query`), `query_as` and
+`query_as_with` (`QueryAs`), and `query_scalar` and `query_scalar_with` (`QueryScalar`). The type
+passes through `.bind(..)` and `.persistent(..)`:
+
+```rust
+/// Counts the jobs.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::Query::fetch_one`]'s errors.
+fn count(&self, id: u64) -> Result<i64, Error> {
+    let count = sqlx::query_scalar(SQL).bind(id).fetch_one(&self.pool).await?;
+    Ok(count)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: "[`sqlx::query::Query::fetch_one`]'s errors" names a function whose errors `count` never forwards; if it documents a call that `count` spells differently, write [`QueryScalar::fetch_one`]
+example.rs:9:77: DOC002 errors-doc: `count` forwards errors from `QueryScalar::fetch_one`, but `Forwarded from calls` has no bullet for it; add "* [`QueryScalar::fetch_one`]'s errors."
+```
+
+The fix is ``[`sqlx::query::QueryScalar::fetch_one`]'s errors.``
+
+### Errors and `as` targets
+
+The heads of `Returned directly` bullets, the targets of `as` clauses and the paths that the body
+mentions aren't resolved through the file's `use` items. Two such paths match when both of these
+hold:
 
 * Their last segments are equal.
 * If both have a qualifier, the second-to-last segment, the qualifiers are equal. `Self`, the impl's
   type and the implemented trait are equal to each other inside an impl.
 
-So:
+When no match exists, a second pass also accepts different qualifiers that the file links, as for
+calls, and also those of a rename, `use X as Y`.
 
-* A method call has no qualifier. So a bullet for `Store::load` or `load` matches
-  `self.store.load(id)`.
-* An unqualified bullet matches any qualifier. A bullet for `load` matches `Storage::load(id)`.
-* A bullet for `Cache::load` doesn't match `Storage::load(id)`.
-* In a method chain such as `collection.find(filter).with_options(options).await?`, the last method
-  and the earlier methods of the chain all match. The call at the root of the chain doesn't.
-
-The same rules match the targets of an `as` clause with the errors of the mapping, but types are
-matched strictly. An error counts as already of a conversion's target type, an `as` target counts as
-naming that type or one of its variants, and an `as` target counts as naming `anyhow::Error`, only
-when both paths name the same type: after a one-segment name that the file doesn't declare is
-resolved through the file's `use` items, both are unqualified or both have the same qualifier. So a
-local `Error` converted into `anyhow::Error`, or `db::Error::Corrupted` converted into a local
-`Error`, needs its `as` clause, and ``, as [`Error`]`` doesn't document a conversion into
-`anyhow::Error`.
+Types are matched strictly. An error counts as already of a conversion's target type, an `as`
+target counts as naming that type or one of its variants, and an `as` target counts as naming
+`anyhow::Error`, only when both paths name the same type: after a one-segment name that the file
+doesn't declare is resolved through the file's `use` items, both are unqualified or both have the
+same qualifier. So a local `Error` converted into `anyhow::Error`, or `db::Error::Corrupted`
+converted into a local `Error`, needs its `as` clause, and ``, as [`Error`]`` doesn't document a
+conversion into `anyhow::Error`.
 
 ```rust
 /// The errors of a run.
@@ -2523,73 +2770,6 @@ pub fn run() -> anyhow::Result<()> {
 $ yscope-linter example.rs
 example.rs:14:1: DOC002 errors-doc: `run` returns [`Error::NotFound`] directly, converted into [`anyhow::Error`], but its bullet has no `as` clause; write "* [`Error::NotFound`], as [`anyhow::Error`], if ..."
 ```
-
-```rust
-/// Runs the job.
-///
-/// # Errors
-///
-/// ## Forwarded from calls
-///
-/// * [`Cache::load`]'s errors.
-fn run(&self, job: Job) -> Result<(), Error> {
-    Storage::load(job.id)?;
-    Ok(())
-}
-```
-
-```console
-$ yscope-linter example.rs
-example.rs:7:1: DOC002 errors-doc: "[`Cache::load`]'s errors" names a function whose errors `run` never forwards
-example.rs:9:26: DOC002 errors-doc: `run` forwards errors from `Storage::load`, but `Forwarded from calls` has no bullet for it; add "* [`Storage::load`]'s errors."
-```
-
-When no exact match exists, a second pass also accepts different qualifiers that the file links:
-
-* A trait that the file declares or implements, or that a `use` item imports and the file never
-  names again. This covers a trait imported only to call its methods.
-* A rename, `use X as Y`, or an alias, `type Y = X`.
-
-```rust
-use spider_utils::config::YamlConfig;
-
-/// Loads the server config.
-///
-/// # Errors
-///
-/// ## Forwarded from calls
-///
-/// * [`YamlConfig::from_yaml_file`]'s errors.
-fn load(path: &Path) -> Result<ServerConfig, Error> {
-    ServerConfig::from_yaml_file(path)
-}
-```
-
-Methods of `sqlx` query builders are qualified by the builder's type. The builder fns are `query`
-and `query_with` (`Query`), `query_as` and `query_as_with` (`QueryAs`), and `query_scalar` and
-`query_scalar_with` (`QueryScalar`). The type passes through `.bind(..)` and `.persistent(..)`:
-
-```rust
-/// Counts the jobs.
-///
-/// # Errors
-///
-/// ## Forwarded from calls
-///
-/// * [`sqlx::query::Query::fetch_one`]'s errors.
-fn count(&self, id: u64) -> Result<i64, Error> {
-    let count = sqlx::query_scalar(SQL).bind(id).fetch_one(&self.pool).await?;
-    Ok(count)
-}
-```
-
-```console
-$ yscope-linter example.rs
-example.rs:7:1: DOC002 errors-doc: "[`sqlx::query::Query::fetch_one`]'s errors" names a function whose errors `count` never forwards
-example.rs:9:77: DOC002 errors-doc: `count` forwards errors from `QueryScalar::fetch_one`, but `Forwarded from calls` has no bullet for it; add "* [`QueryScalar::fetch_one`]'s errors."
-```
-
-The fix is ``[`sqlx::query::QueryScalar::fetch_one`]'s errors.``
 
 ## The reverse checks
 
@@ -2701,6 +2881,33 @@ $ yscope-linter example.rs
 example.rs:7:1: DOC002 errors-doc: "[`plan_events`]'s errors" names a function whose errors `run` never forwards
 ```
 
+When the body forwards functions of the same name that no bullet documents, the finding suggests
+how the file spells them, as [How calls and errors are matched to
+bullets](#how-calls-and-errors-are-matched-to-bullets) resolves them: the calls whose errors leave
+the fn first, in source order, then the nested ones. A method call on another receiver is suggested
+as ``[`<type>::f`]``, with the method's type or trait in place of `<type>`:
+
+```rust
+use crate::storage::Storage;
+
+/// Loads an entry.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`load`]'s errors.
+fn load_entry(id: u64) -> Result<Entry, Error> {
+    Storage::load(id)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:9:1: DOC002 errors-doc: "[`load`]'s errors" names a function whose errors `load_entry` never forwards; if it documents a call that `load_entry` spells differently, write [`Storage::load`]
+example.rs:11:14: DOC002 errors-doc: `load_entry` forwards errors from `Storage::load`, but `Forwarded from calls` has no bullet for it; add "* [`Storage::load`]'s errors."
+```
+
 A bullet is kept in these cases:
 
 * The function is forwarded inside a closure or an `async` block that the fn doesn't run, such as
@@ -2775,7 +2982,7 @@ fn run(&self, job: Job) -> Result<(), Error> {
 ```console
 $ yscope-linter example.rs
 example.rs:7:1: DOC002 errors-doc: "[`load`]'s errors" documents a forwarded call; move it to `Forwarded from calls`
-example.rs:8:1: DOC002 errors-doc: [`Error::Sql`] is what `run` maps `fetch_one`'s errors into; replace the bullet with "* [`fetch_one`]'s errors, as [`Error::Sql`]." under `Forwarded from calls`
+example.rs:8:1: DOC002 errors-doc: [`Error::Sql`] is what `run` maps `fetch_one`'s errors into; replace the bullet with "* [`<type>::fetch_one`]'s errors, as [`Error::Sql`]." under `Forwarded from calls`, with the method's type or trait in place of `<type>`
 example.rs:12:1: DOC002 errors-doc: [`Error::Closed`] documents an error rather than a forwarded call; move it to `Returned directly`
 ```
 
@@ -2801,7 +3008,8 @@ documented.
 | `` `f` returns [`X::V`] directly, converted into [`E`], but `Returned directly` has no bullet for it; add "* [`X::V`], as [`E`], if ..." `` | The body converts `X::V` explicitly, such as with `.into()`. | Add the converted bullet. |
 | `` `f` returns [`X`] directly, wrapped in [`E::V`], but `Returned directly` has no bullet for it; add "* [`X`], as [`E::V`], if ..." `` | The body wraps `X` in `E::V`. | Add the converted bullet, or one for `E::V`. |
 | `` `f` returns [`X`] directly, mapped into [`E::V`], but `Returned directly` has no bullet for it; add "* [`X`], as [`E::V`], if ..." `` | A traced task's join error, or an error that a closure passed to a call builds, is mapped explicitly, such as with `.map_err(E::V)`, or wrapped in an anyhow context outside an `anyhow` fn, as [`anyhow::Error`]. | Add the bullet with its `as` clause. |
-| `` `f` forwards errors from `g`, but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors." `` | The body forwards `g`'s errors, and no bullet names `g`. | Add the bullet, with `g`'s full path. |
+| `` `f` forwards errors from `g`, but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors." `` | The body forwards `g`'s errors, and no bullet names `g` as [How calls and errors are matched to bullets](#how-calls-and-errors-are-matched-to-bullets) resolves it. `g` is `Self::h` for a call of the fn's own type through `self.`. | Add the bullet, spelled as the file names `g` or with `g`'s full path. |
+| `` `f` forwards errors from `g`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::g`]'s errors.", with the method's type or trait in place of `<type>` `` | The same for a method call on a receiver other than `self`, whose type the rule can't name. Every finding that suggests a bullet for such a call says so, before the hint of an `[..]` placeholder. | Add the bullet, qualified by the method's type or trait. |
 | `` `f` maps errors from `g` into [`E::V`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`E::V`]." `` | The body maps `g`'s error into `E::V`, such as with `.map_err(..)`. | Add the bullet with its `as` clause. |
 | `` `f` converts errors from `g` into [`E`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`E`]." `` | The body converts `g`'s error explicitly. | Add the bullet with its `as` clause. |
 | `` `f` wraps errors from `g` in an [`anyhow::Error`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`anyhow::Error`]." `` | `.context(..)` on `g`'s error outside an `anyhow` fn. | Add the bullet with its `as` clause. |
@@ -2859,6 +3067,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, or document the call that returns it under `Forwarded from calls` `` | See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Document the call that returns it, or remove the bullet. |
 | `` [`E::V`] is documented under `Returned directly`, but `f` never returns it directly; remove the bullet, document the call that returns it under `Forwarded from calls`, or, if a value that `f` forwards carries it, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if the error leaves the fn through the site. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards `` | See [Stale `Forwarded from calls` bullets](#stale-forwarded-from-calls-bullets). The body never calls `g`, or calls it without forwarding its error. | Name the function that is forwarded, or remove the bullet. |
+| `` "[`g`]'s errors" names a function whose errors `f` never forwards; if it documents a call that `f` spells differently, write [`h`] `` | The same, and the body forwards `h`, of the same last segment, which no bullet documents, such as `Storage::load` for ``[`load`]``. Several spellings are joined with `or`, and a method call on another receiver is ``[`<type>::h`]``. The hint also follows the advice beside an opaque site. | Write the bullet as the file spells the call, or remove it. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards from a call; remove the bullet, or, if a value that `f` forwards carries them, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if `g`'s errors reach the fn in a value, such as a task handle or a `select!` arm's binding. |
 | `` "[`g`]'s errors" repeats an earlier bullet with the same `as` clause; remove it `` | Two bullets for the same call and mapping. | Remove one. |
 | `` "[`g`]'s errors" documents a forwarded call; move it to `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
@@ -3075,6 +3284,27 @@ A section may also get new findings from the reading of [closure values](#closur
   `ConnectionPool::connect(endpoint, XClient::new)`, in place of an `allow(errors-doc)`. Keep the
   call's bullet if it can fail.
 
+A section may also get new findings from the matching of call bullets by the full paths that the
+file's `use` items and declared items resolve, as [How calls and errors are matched to
+bullets](#how-calls-and-errors-are-matched-to-bullets) describes:
+
+* Qualify the bullet of a method call on a receiver other than `self`, such as
+  ``[`Store::load`]'s errors.`` for `self.store.load(id)`, and of the last method of a chain.
+* Write ``[`Self::f`]``, or the path of the type or the implemented trait, for `Self::f(..)`, for a
+  path through the type or the trait, and for `self.f()` of a method that the file defines for the
+  fn's own type. Any qualified bullet documents `self.f()` of a method that the file doesn't define.
+* Spell the bullet of a path call as the file names the call, or with the full path that its
+  imports resolve to: ``[`JobState::try_from`]`` or ``[`spider_core::JobState::try_from`]`` under
+  `use spider_core::JobState;`, and ``[`Storage::load`]`` or ``[`crate::storage::Storage::load`]``
+  under `use crate::storage::Storage;`. A bullet that spells another path to a re-exported item is
+  stale, and the finding suggests the file's spelling.
+* Keep a one-segment bullet only for a free fn of the module or one that a `use` item imports, a
+  callable parameter or a local binding, and an unresolved one-segment call. A qualified call needs
+  a qualified bullet even when nothing resolves it, such as ``[`String::from_utf8`]`` or
+  ``[`fs::read`]``.
+* Replace a qualified bullet for a same-file free fn, such as ``[`Cache::load`]`` for `load(id)`,
+  with ``[`load`]`` or a rooted path such as ``[`crate::cache::load`]``.
+
 A section may also get new findings from the error sources that the rule now traces:
 
 * For a traced task handle run by a timeout, as in `timeout(d, handle).await???`, add the join
@@ -3214,8 +3444,24 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * A `From` conversion in another file isn't seen, so an implicit `?` takes no `as`, and an explicit
   conversion is checked only against the fn's error type or `X`, not against the variant it builds.
 * The `anyhow` result type is recognized only as [`anyhow` fns](#anyhow-fns) describes.
-* Different functions with the same last segment, such as two `send` methods, satisfy each other's
-  unqualified bullets.
+* Call bullets are matched by the paths that the file resolves, not by types:
+  * The qualifier of a bullet for a method call on a receiver other than `self` isn't checked, so
+    ``[`Cache::load`]`` documents `self.store.load(id)`.
+  * Any qualified bullet documents `self.f()` of a method that the file doesn't define for the fn's
+    own type.
+  * A path through a glob import other than `use super::*;`, the prelude, a type parameter, an
+    associated type or a macro, and a name bound twice, such as by two `use` items or by a `use`
+    item and an item of the same name in another namespace, is unresolved and matched by its last
+    two segments only. So `std::fs::read(p)` is documented by ``[`fs::read`]`` under
+    `use tokio::fs;`.
+  * A rooted bullet, such as ``[`crate::other::check`]``, documents a same-file `check` whenever
+    the segments before `check` are module names, since the file's own module path isn't known.
+  * A call written with `super::`, such as `super::load(id)`, is compared as written, as `load`.
+  * Inline modules of the same name in one file share their names, `#[cfg]` attributes aren't
+    read, and a nested fn doesn't see the `use` items of the fn around it.
+  * A trait name, or a name that a `use` item imports and the file never names again, links any
+    two qualifiers in the second pass, so ``[`Cache::load`]`` documents `Storage::load(id)` under
+    `use config::Cache;`.
 * A qualified head whose last segment is the name of the fn's own error type, such as
   ``[`sqlx::Error`]`` or ``[`io::Error`]`` in a `Result<T, Error>` fn, is taken as the own type, so
   it is never stale, even beside an opaque site or in a fn that returns no error.

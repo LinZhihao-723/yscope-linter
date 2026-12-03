@@ -256,7 +256,7 @@ fn run(&self, job: Job) -> Result<(), Error> {
 ```console
 $ yscope-linter example.rs
 example.rs:11:9: LNT003 unused-suppression: this suppression of errors-doc covers no finding on line 12; remove it
-example.rs:13:15: DOC002 errors-doc: `run` forwards errors from `record`, but `Forwarded from calls` has no bullet for it; add "* [`record`]'s errors."
+example.rs:13:15: DOC002 errors-doc: `run` forwards errors from `record`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::record`]'s errors.", with the method's type or trait in place of `<type>`
 ```
 
 The statements inside a macro's body, such as the body of `select!` or `stream!`, aren't found,

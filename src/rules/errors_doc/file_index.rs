@@ -47,6 +47,9 @@ pub struct FileIndex<'ast> {
     /// The `(original, alias)` pairs of `use .. as ..` renames and `type .. = ..` aliases.
     aliases: Vec<(String, String)>,
 
+    /// The `(original, alias)` pairs of `type .. = ..` aliases.
+    type_aliases: Vec<(String, String)>,
+
     /// The names of every `type .. = ..` alias and the names that `use .. as ..` renames import.
     alias_names: HashSet<String>,
 
@@ -73,6 +76,13 @@ pub struct FileIndex<'ast> {
 
     /// The impl self types and traits around the item the walk is in.
     owner_stack: Vec<Owner<'ast>>,
+
+    /// The names that each module's `use` items and declared items bind, outside fn bodies, by the
+    /// names of the inline modules around the module, outermost first.
+    scopes: HashMap<Vec<String>, ModuleScope>,
+
+    /// How many fn bodies the walk is in.
+    fn_depth: usize,
 }
 
 impl<'ast> FileIndex<'ast> {
@@ -93,6 +103,15 @@ impl<'ast> FileIndex<'ast> {
     /// The fns named `name` anywhere in the file.
     pub fn helper_fns(&self, name: &str) -> &[HelperFn<'ast>] {
         self.helper_fns.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// # Returns
+    ///
+    /// The names that the `use` items and the declared items of the inline module at `module_path`
+    /// bind outside fn bodies, if it has any. Inline modules of the same name at the same path
+    /// share one scope.
+    pub fn module_scope(&self, module_path: &[String]) -> Option<&ModuleScope> {
+        self.scopes.get(module_path)
     }
 
     /// Finds the free fns named `name` that an unqualified call in the inline module at
@@ -202,6 +221,23 @@ impl<'ast> FileIndex<'ast> {
         QualifierLinks::new(
             self.trait_names.iter().chain(imported_only).cloned(),
             self.aliases.iter().cloned(),
+        )
+    }
+
+    /// Builds the qualifier links of the file for calls, as [`Self::qualifier_links`] does, without
+    /// the `use .. as ..` renames, which the resolution of a call's path follows already.
+    ///
+    /// # Returns
+    ///
+    /// The file's qualifier links for calls.
+    pub fn call_qualifier_links(&self) -> QualifierLinks {
+        let imported_only = self
+            .imported_names
+            .iter()
+            .filter(|name| self.identifier_counts.get(*name).copied() == Some(1));
+        QualifierLinks::new(
+            self.trait_names.iter().chain(imported_only).cloned(),
+            self.type_aliases.iter().cloned(),
         )
     }
 
@@ -434,9 +470,29 @@ impl<'ast> FileIndex<'ast> {
         visit(self);
         self.owner_stack.pop();
     }
+
+    /// Runs `visit` inside a fn body, as [`Self::fn_depth`] counts it, with no owner.
+    fn in_fn_body(&mut self, visit: impl FnOnce(&mut Self)) {
+        self.fn_depth += 1;
+        self.with_owner(Owner::FREE, visit);
+        self.fn_depth -= 1;
+    }
 }
 
 impl<'ast> Visit<'ast> for FileIndex<'ast> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if self.fn_depth == 0 {
+            let module_index = self.module_stack.last().copied().unwrap_or_default();
+            let module_path = self
+                .module_paths
+                .get(module_index)
+                .cloned()
+                .unwrap_or_default();
+            self.scopes.entry(module_path).or_default().add_item(item);
+        }
+        syn::visit::visit_item(self, item);
+    }
+
     fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
         let enclosing = self.module_stack.last().copied().unwrap_or_default();
         let mut module_path = self
@@ -494,14 +550,14 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
 
     fn visit_item_fn(&mut self, item_fn: &'ast syn::ItemFn) {
         self.add_helper_fn(&item_fn.sig, &item_fn.block);
-        self.with_owner(Owner::FREE, |file_index| {
+        self.in_fn_body(|file_index| {
             syn::visit::visit_item_fn(file_index, item_fn);
         });
     }
 
     fn visit_impl_item_fn(&mut self, impl_item_fn: &'ast syn::ImplItemFn) {
         self.add_helper_fn(&impl_item_fn.sig, &impl_item_fn.block);
-        self.with_owner(Owner::FREE, |file_index| {
+        self.in_fn_body(|file_index| {
             syn::visit::visit_impl_item_fn(file_index, impl_item_fn);
         });
     }
@@ -510,7 +566,7 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         if let Some(block) = &trait_item_fn.default {
             self.add_helper_fn(&trait_item_fn.sig, block);
         }
-        self.with_owner(Owner::FREE, |file_index| {
+        self.in_fn_body(|file_index| {
             syn::visit::visit_trait_item_fn(file_index, trait_item_fn);
         });
     }
@@ -535,8 +591,9 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         if let syn::Type::Path(type_path) = &*item_type.ty
             && let Some(original) = type_path.path.segments.last()
         {
-            self.aliases
-                .push((original.ident.to_string(), item_type.ident.to_string()));
+            let alias = (original.ident.to_string(), item_type.ident.to_string());
+            self.aliases.push(alias.clone());
+            self.type_aliases.push(alias);
         }
         syn::visit::visit_item_type(self, item_type);
     }
@@ -617,6 +674,170 @@ pub enum HelperKind {
 
     /// A trait's default method.
     Trait,
+}
+
+/// The names that the `use` items and the declared items of one module, or of one fn body, bind.
+#[derive(Debug, Default)]
+pub struct ModuleScope {
+    bindings: HashMap<String, Binding>,
+
+    /// Whether a `use super::*;` item makes the names of the enclosing module visible.
+    inherits_parent: bool,
+}
+
+impl ModuleScope {
+    /// # Returns
+    ///
+    /// The binding of `name`, if the scope binds it.
+    pub fn binding(&self, name: &str) -> Option<&Binding> {
+        self.bindings.get(name)
+    }
+
+    /// # Returns
+    ///
+    /// Whether a `use super::*;` item makes the names of the enclosing module visible.
+    pub const fn inherits_parent(&self) -> bool {
+        self.inherits_parent
+    }
+
+    /// Records the names that `item` binds:
+    ///
+    /// * A `use` item binds the names it imports, as [`Self::add_use_tree`] records them.
+    /// * A fn, struct, enum, union, trait, type alias, const, static or module is declared under
+    ///   its name.
+    /// * Any other item binds nothing.
+    pub fn add_item(&mut self, item: &syn::Item) {
+        let declared = match item {
+            syn::Item::Use(item_use) => {
+                self.add_use_tree(
+                    &item_use.tree,
+                    &mut Vec::new(),
+                    item_use.leading_colon.is_some(),
+                );
+                return;
+            }
+            syn::Item::Fn(item_fn) => &item_fn.sig.ident,
+            syn::Item::Struct(item_struct) => &item_struct.ident,
+            syn::Item::Enum(item_enum) => &item_enum.ident,
+            syn::Item::Union(item_union) => &item_union.ident,
+            syn::Item::Trait(item_trait) => &item_trait.ident,
+            syn::Item::Type(item_type) => &item_type.ident,
+            syn::Item::Const(item_const) => &item_const.ident,
+            syn::Item::Static(item_static) => &item_static.ident,
+            syn::Item::Mod(item_mod) => &item_mod.ident,
+            _ => return,
+        };
+        self.bind(declared.to_string(), Binding::Declared);
+    }
+
+    /// Records the names that `tree`, under the path segments `prefix`, imports:
+    ///
+    /// * `use a::b::c;` binds `c` to `a::b::c`, and `use a::b::{self, d as e};` binds `b` to `a::b`
+    ///   and `e` to `a::b::d`.
+    /// * `use super::*;` makes the names of the enclosing module visible. Any other glob, and a
+    ///   rename to `_`, binds nothing.
+    /// * The import is rooted if the tree starts with `::` (`has_leading_colon` is set), or with
+    ///   `crate`, and relative to the module if it starts with `self` or `super`.
+    fn add_use_tree(
+        &mut self,
+        tree: &syn::UseTree,
+        prefix: &mut Vec<String>,
+        has_leading_colon: bool,
+    ) {
+        let (name, imported) = match tree {
+            syn::UseTree::Path(use_path) => {
+                prefix.push(use_path.ident.to_string());
+                self.add_use_tree(&use_path.tree, prefix, has_leading_colon);
+                prefix.pop();
+                return;
+            }
+            syn::UseTree::Group(use_group) => {
+                for item in &use_group.items {
+                    self.add_use_tree(item, prefix, has_leading_colon);
+                }
+                return;
+            }
+            syn::UseTree::Glob(_) => {
+                if prefix.as_slice() == ["super"] {
+                    self.inherits_parent = true;
+                }
+                return;
+            }
+            syn::UseTree::Name(use_name) => (&use_name.ident, &use_name.ident),
+            syn::UseTree::Rename(use_rename) => (&use_rename.rename, &use_rename.ident),
+        };
+        let mut segments = prefix.clone();
+        let name = if imported == "self" {
+            let Some(last) = prefix.last() else {
+                return;
+            };
+            if name == "self" {
+                last.clone()
+            } else {
+                name.to_string()
+            }
+        } else {
+            segments.push(imported.to_string());
+            name.to_string()
+        };
+        if name == "_" {
+            return;
+        }
+        let first = segments.first().map(String::as_str);
+        let anchor = if has_leading_colon || first == Some("crate") {
+            PathAnchor::Rooted
+        } else if matches!(first, Some("self" | "super")) {
+            PathAnchor::Relative
+        } else {
+            PathAnchor::Unanchored
+        };
+        if let Some(path) = SymbolPath::parse(&segments.join("::")) {
+            self.bind(name, Binding::Import { path, anchor });
+        }
+    }
+
+    /// Binds `name` to `binding`. A name bound to two different bindings is ambiguous.
+    fn bind(&mut self, name: String, binding: Binding) {
+        match self.bindings.get_mut(&name) {
+            Some(existing) if *existing != binding => *existing = Binding::Ambiguous,
+            Some(_) => {}
+            None => {
+                self.bindings.insert(name, binding);
+            }
+        }
+    }
+}
+
+/// What a name of a [`ModuleScope`] is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Binding {
+    /// A `use` item imports `path` under the name.
+    Import {
+        path: SymbolPath,
+
+        /// Where the `use` item starts: [`PathAnchor::Rooted`] with `::` or `crate`, and
+        /// [`PathAnchor::Relative`] with `self` or `super`.
+        anchor: PathAnchor,
+    },
+
+    /// The module declares an item of the name.
+    Declared,
+
+    /// The name is bound twice, differently, so it is left unresolved.
+    Ambiguous,
+}
+
+/// Where a path starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAnchor {
+    /// The path starts at the crate's root or above the module.
+    Rooted,
+
+    /// The path starts at the module, whose own path the linter doesn't know.
+    Relative,
+
+    /// The path starts at what its first segment names, such as an external crate.
+    Unanchored,
 }
 
 /// Collects the expressions through which an error may leave a fn body or a closure: the values of
@@ -904,6 +1125,29 @@ mod tests {
     }
 
     #[test]
+    fn call_qualifier_links_hold_traits_imported_only_names_and_type_aliases() {
+        let syntax_tree = syn::parse_file(
+            "use config::YamlConfig;\nuse crate::Error as CacheError;\ntype Db = \
+             sqlx::Pool;\ntrait Local {}\nimpl Display for S {}\nfn f() -> Result<(), CacheError> \
+             { Ok(()) }",
+        )
+        .expect("valid file");
+        let call_qualifier_links = FileIndex::build(&syntax_tree).call_qualifier_links();
+        for (left, right) in [
+            ("ServerConfig", "YamlConfig"),
+            ("S", "Local"),
+            ("S", "Display"),
+            ("Db", "Pool"),
+        ] {
+            assert!(
+                call_qualifier_links.are_linked(left, right),
+                "`{left}` and `{right}`"
+            );
+        }
+        assert!(!call_qualifier_links.are_linked("Error", "CacheError"));
+    }
+
+    #[test]
     fn conversions_come_from_from_impls_and_from_fields() {
         let syntax_tree = syn::parse_file(concat!(
             "enum DecodeError { Incomplete, Invalid(ProtocolError) }\n",
@@ -1078,5 +1322,149 @@ mod tests {
         ] {
             assert_eq!(file_index.is_alias_name(name), expected, "`{name}`");
         }
+    }
+
+    /// # Returns
+    ///
+    /// The binding of `name` in the module scope at `module_path` of `file_index`, as
+    /// `import <path>` followed by ` rooted` or ` relative` if the import is, `declared` or
+    /// `ambiguous`, or `none` if the scope doesn't bind it.
+    fn bound(file_index: &FileIndex<'_>, module_path: &[&str], name: &str) -> String {
+        let module_path: Vec<String> = module_path
+            .iter()
+            .map(|segment| (*segment).to_owned())
+            .collect();
+        match file_index
+            .module_scope(&module_path)
+            .and_then(|scope| scope.binding(name))
+        {
+            Some(Binding::Import { path, anchor }) => {
+                let anchor = match anchor {
+                    PathAnchor::Rooted => " rooted",
+                    PathAnchor::Relative => " relative",
+                    PathAnchor::Unanchored => "",
+                };
+                format!("import {path}{anchor}")
+            }
+            Some(Binding::Declared) => "declared".to_owned(),
+            Some(Binding::Ambiguous) => "ambiguous".to_owned(),
+            None => "none".to_owned(),
+        }
+    }
+
+    #[test]
+    fn use_trees_bind_the_names_they_import() {
+        let syntax_tree = syn::parse_file(concat!(
+            "use spider_core::JobState;\n",
+            "use crate::storage::{self, Storage as Store, load as _};\n",
+            "use super::db::Pool;\n",
+            "use self::local::Cache;\n",
+            "use ::serde::Deserialize;\n",
+            "use crate::glob::*;\n",
+            "use std::io::{self as stdio};\n",
+        ))
+        .expect("valid file");
+        let file_index = FileIndex::build(&syntax_tree);
+        for (name, expected) in [
+            ("JobState", "import spider_core::JobState"),
+            ("storage", "import storage rooted"),
+            ("Store", "import storage::Storage rooted"),
+            ("Storage", "none"),
+            ("load", "none"),
+            ("_", "none"),
+            ("Pool", "import db::Pool relative"),
+            ("Cache", "import local::Cache relative"),
+            ("Deserialize", "import serde::Deserialize rooted"),
+            ("glob", "none"),
+            ("stdio", "import std::io"),
+        ] {
+            assert_eq!(bound(&file_index, &[], name), expected, "`{name}`");
+        }
+        let root = file_index.module_scope(&[]).expect("a root scope");
+        assert!(!root.inherits_parent());
+    }
+
+    #[test]
+    fn declared_items_bind_their_names_and_twice_bound_names_are_ambiguous() {
+        let syntax_tree = syn::parse_file(concat!(
+            "fn load() {}\n",
+            "struct Store;\n",
+            "enum Kind {}\n",
+            "union Bits { a: u8 }\n",
+            "trait Loader {}\n",
+            "type Alias = u8;\n",
+            "const LIMIT: u8 = 1;\n",
+            "static NAME: &str = \"\";\n",
+            "mod storage;\n",
+            "impl Store { fn method() {} }\n",
+            "macro_rules! made { () => {} }\n",
+            "use a::Twice;\n",
+            "use b::Twice;\n",
+            "use a::Same;\n",
+            "use a::Same;\n",
+            "use a::Clash;\n",
+            "fn Clash() {}\n",
+        ))
+        .expect("valid file");
+        let file_index = FileIndex::build(&syntax_tree);
+        for name in [
+            "load", "Store", "Kind", "Bits", "Loader", "Alias", "LIMIT", "NAME", "storage",
+        ] {
+            assert_eq!(bound(&file_index, &[], name), "declared", "`{name}`");
+        }
+        for (name, expected) in [
+            ("method", "none"),
+            ("made", "none"),
+            ("Twice", "ambiguous"),
+            ("Same", "import a::Same"),
+            ("Clash", "ambiguous"),
+        ] {
+            assert_eq!(bound(&file_index, &[], name), expected, "`{name}`");
+        }
+    }
+
+    #[test]
+    fn scopes_are_per_module_and_exclude_fn_bodies() {
+        let syntax_tree = syn::parse_file(concat!(
+            "use crate::a::load;\n",
+            "fn run() {\n",
+            "    use crate::c::Inner;\n",
+            "    fn nested() {}\n",
+            "}\n",
+            "impl S { fn method() { use crate::d::Method; } }\n",
+            "mod inner {\n",
+            "    use crate::b::load;\n",
+            "    mod deeper { fn deep() {} }\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "    use crate::fixtures::Fixture;\n",
+            "}\n",
+        ))
+        .expect("valid file");
+        let file_index = FileIndex::build(&syntax_tree);
+        assert_eq!(bound(&file_index, &[], "load"), "import a::load rooted");
+        assert_eq!(
+            bound(&file_index, &["inner"], "load"),
+            "import b::load rooted"
+        );
+        assert_eq!(bound(&file_index, &["inner"], "deeper"), "declared");
+        assert_eq!(bound(&file_index, &["inner", "deeper"], "deep"), "declared");
+        for name in ["Inner", "nested", "Method", "Fixture", "deep"] {
+            assert_eq!(bound(&file_index, &[], name), "none", "`{name}`");
+        }
+        assert_eq!(
+            bound(&file_index, &["tests"], "Fixture"),
+            "import fixtures::Fixture rooted"
+        );
+        let scope = |path: &[&str]| {
+            let path: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
+            file_index
+                .module_scope(&path)
+                .is_some_and(ModuleScope::inherits_parent)
+        };
+        assert!(scope(&["tests"]));
+        assert!(!scope(&["inner"]));
     }
 }
