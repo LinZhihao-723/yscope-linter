@@ -2068,3 +2068,82 @@ fn bullets_naming_data_of_an_error_the_fn_builds_are_reported() {
         ]
     );
 }
+
+#[test]
+fn a_callee_takes_one_bullet_and_anyhow_fns_take_no_as_clause() {
+    let directory = test_directory("a_callee_takes_one_bullet_and_anyhow_fns_take_no_as_clause");
+    let source_text = concat!(
+        "/// Loads twice.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`load`]'s errors, as [`Error::Io`] or [`Error::Db`].\n",
+        "pub fn two_maps() -> Result<(), Error> {\n",
+        "    load().map_err(Error::Io)?;\n",
+        "    load().map_err(Error::Db)\n",
+        "}\n",
+        "\n",
+        "/// Encodes twice.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`encode`]'s errors.\n",
+        "/// * [`encode`]'s errors, as [`anyhow::Error`].\n",
+        "pub fn encode_twice(x: u8) -> anyhow::Result<Vec<u8>> {\n",
+        "    let _first = encode(x)?;\n",
+        "    encode(x).map_err(Into::into)\n",
+        "}\n",
+        "\n",
+        "/// Loads.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Forwarded from calls\n",
+        "///\n",
+        "/// * [`load`]'s errors, as [`Error::Io`].\n",
+        "pub fn any() -> anyhow::Result<()> {\n",
+        "    load().map_err(Error::Io)?;\n",
+        "    Ok(())\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:7:1: DOC002 errors-doc: `two_maps` forwards errors from `load` in more than one \
+             way (mapped into [`Error::Io`] and mapped into [`Error::Db`]), which takes no `as` \
+             clause, but its bullet says \", as [`Error::Io`] or [`Error::Db`]\"; write \"* \
+             [`load`]'s errors.\"",
+            "a.rs:20:1: DOC002 errors-doc: \"[`encode`]'s errors, as [`anyhow::Error`]\" is \
+             another bullet for [`encode`], which takes one bullet; remove it, and document its \
+             errors with \"* [`encode`]'s errors.\"",
+            "a.rs:32:1: DOC002 errors-doc: `any` is an `anyhow` fn, whose bullets take no `as` \
+             clause, but \"[`load`]'s errors, as [`Error::Io`]\" has one; write \"* [`load`]'s \
+             errors.\"",
+        ]
+    );
+
+    write_file(
+        &directory,
+        "a.rs",
+        &source_text
+            .replace(
+                "* [`load`]'s errors, as [`Error::Io`] or [`Error::Db`].",
+                "* [`load`]'s errors.",
+            )
+            .replace("/// * [`encode`]'s errors, as [`anyhow::Error`].\n", "")
+            .replace(
+                "* [`load`]'s errors, as [`Error::Io`].",
+                "* [`load`]'s errors.",
+            ),
+    );
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+}

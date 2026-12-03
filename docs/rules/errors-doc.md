@@ -164,10 +164,72 @@ A rename, `use anyhow::Result as R;`, a glob, `use anyhow::*;`, an alias such as
 recognized: such a fn is checked as a non-`anyhow` fn. In an `anyhow` fn:
 
 * every error is an `anyhow::Error`, so a head ``[`anyhow::Error`]`` is never stale;
-* `.context(..)` and `.with_context(..)` forward their receiver's call without `as`, as [Contexts
-  and `anyhow` fns](#contexts-and-anyhow-fns) describes;
+* no bullet takes an `as` clause, under `Returned directly` or `Forwarded from calls`, whatever the
+  conversion: `?`, `.into()`, `Into::into`, `From::from`, `anyhow::Error::from`, `anyhow!(..)`,
+  `.context(..)`, `.with_context(..)`, or a mapping into another type first, such as
+  `.map_err(Error::Io)?`, since the caller sees every error as an `anyhow::Error`. A bullet with an
+  `as` clause still documents what it names, and is reported with the bullet without the clause;
+* `.context(..)` and `.with_context(..)` on a call may also be documented by an
+  ``[`anyhow::Error`]`` head, as [Contexts and `anyhow` fns](#contexts-and-anyhow-fns) describes;
 * `From` conversions of the file are never applied: `?` and `.into()` turn every error into
   `anyhow::Error`.
+
+```rust
+use anyhow::Context;
+
+/// Runs the job.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Error::Locked`], as [`anyhow::Error`], if the store is locked.
+///
+/// ## Forwarded from calls
+///
+/// * [`encode`]'s errors, as [`anyhow::Error`].
+/// * [`store`]'s errors, as [`Error::Io`].
+fn run(job: &Job) -> anyhow::Result<()> {
+    if job.is_locked() {
+        return Err(Error::Locked.into());
+    }
+    let bytes = encode(job).map_err(anyhow::Error::from)?;
+    store(&bytes).map_err(Error::Io).context("failed to store")
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:9:1: DOC002 errors-doc: `run` is an `anyhow` fn, whose bullets take no `as` clause, but "[`Error::Locked`], as [`anyhow::Error`]" has one; write "* [`Error::Locked`] if ..."
+example.rs:13:1: DOC002 errors-doc: `run` is an `anyhow` fn, whose bullets take no `as` clause, but "[`encode`]'s errors, as [`anyhow::Error`]" has one; write "* [`encode`]'s errors."
+example.rs:14:1: DOC002 errors-doc: `run` is an `anyhow` fn, whose bullets take no `as` clause, but "[`store`]'s errors, as [`Error::Io`]" has one; write "* [`store`]'s errors."
+```
+
+The bullets without their `as` clauses document the fn:
+
+```rust
+use anyhow::Context;
+
+/// Runs the job.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Error::Locked`] if the store is locked.
+///
+/// ## Forwarded from calls
+///
+/// * [`encode`]'s errors.
+/// * [`store`]'s errors.
+fn run(job: &Job) -> anyhow::Result<()> {
+    if job.is_locked() {
+        return Err(Error::Locked.into());
+    }
+    let bytes = encode(job).map_err(anyhow::Error::from)?;
+    store(&bytes).map_err(Error::Io).context("failed to store")
+}
+```
 
 ### Trait method declarations
 
@@ -391,7 +453,8 @@ reported as missing.
 * A bullet starts with a link to the error it documents, its head. One error per bullet: two
   variants with the same condition get two bullets.
 * An `as` clause, `, as ` followed by links joined by ` or `, names what the error is explicitly
-  converted into. See [Conversions](#conversions).
+  converted into. See [Conversions](#conversions). An [`anyhow` fn](#anyhow-fns)'s bullets take
+  none.
 * What follows the head or the `as` clause is free text, which isn't read: ` if ..`, ` when ..`,
   ` for any other error.`, or `:` with condition sub-bullets. The links in it document nothing.
 
@@ -451,13 +514,14 @@ fn open(session: &Session) -> Result<(), Error> {
   call, such as ``[`Store::insert`]`` for `self.store.insert(..)`, as [How calls and errors are
   matched to bullets](#how-calls-and-errors-are-matched-to-bullets) describes.
 * An `as` clause, `, as ` followed by links joined by ` or `, names what the function's errors are
-  mapped into. It is required for an explicit mapping, and rejected otherwise. See [The `as`
-  clause](#the-as-clause).
+  mapped into. It is required when every forward of the function is mapped explicitly the same
+  way, and rejected otherwise: for an unmapped forward, for a function whose errors leave the fn in
+  more than one way, and in an [`anyhow` fn](#anyhow-fns). See [The `as` clause](#the-as-clause).
 * Then the bullet ends, with or without a `.`, or continues with free text after a comma, which
   isn't read, such as `, except ..`, `, when ..` or `, if:` with sub-bullets.
 * Bullets without `as` come first, then bullets with `as`.
-* A function forwarded with two different mappings gets two bullets, and the same bullet twice is
-  reported.
+* One bullet per function: a second bullet for a function, spelled the same or another way that
+  the file's `use` items resolve to the same path, is reported whatever its `as` clause.
 
 ```rust
 /// Submits a job.
@@ -813,6 +877,7 @@ An error converted on its way out is documented in the converted form, ``[`X::V`
   error it is converted from documents it too, also without `as`, and a bullet with an `as` clause
   is told to name the converted variant. In an [`anyhow` fn](#anyhow-fns), the file's conversions
   are never applied.
+* In an [`anyhow` fn](#anyhow-fns), no conversion takes an `as` clause.
 
 ```rust
 /// Loads the state.
@@ -1228,7 +1293,19 @@ example.rs:10:29: DOC002 errors-doc: `load_in_time` forwards errors from `load`,
 ### The `as` clause
 
 The `as` clause describes an explicit, syntactically visible mapping of the callee's error, and the
-rule checks its targets against the mapping:
+rule checks its targets against the mapping. A callee has one bullet, whose `as` clause depends on
+all the ways that its errors leave the fn:
+
+* Every forward is unmapped: no `as`.
+* Every forward is mapped the same way, by the same row of the table below with the same targets:
+  that row's `as` clause. A mapper that builds several variants keeps ``as [`E::A`] or [`E::B`]``,
+  and so does the same mapper used twice.
+* The errors leave in more than one way, some mapped and some not, or mapped differently: no `as`.
+  Free text after the bullet may describe the mappings, and isn't checked, as in
+  ``* [`load`]'s errors, mapped into [`Error::Db`] when the DB fails.``
+* In an [`anyhow` fn](#anyhow-fns): no `as`, whatever the mapping.
+
+Each row of the table is one way:
 
 | Code | `as` |
 | --- | --- |
@@ -1240,7 +1317,8 @@ rule checks its targets against the mapping:
 | `.map_err(X::from)`, `\|e\| X::from(e)`, `Err(e) => Err(X::from(e))` | ``as [`X`]``, or variants of it |
 | `.map_err(\|e\| e)` | none |
 | `.context(..)`, `.with_context(..)`, `Err(e.context(..))`, `Err(e).context(..)`, `Err(anyhow!(e))`, `bail!(e)` in a non-`anyhow` fn | ``as [`anyhow::Error`]`` |
-| the same in an [`anyhow` fn](#anyhow-fns) | none |
+| anything in an [`anyhow` fn](#anyhow-fns) | none |
+| a callee whose errors leave in more than one way, such as `load()?` beside `load().map_err(E::V)?`, or `.map_err(E::A)` beside `.map_err(E::B)` | none |
 | a mapper the rule can't resolve, such as a fn in another file, a fn qualified by a module or a name that no fn in scope has, `.map_err(other::to_status)` | ``as [..]`` with at least one link, whose targets aren't checked |
 
 An implicit conversion through `?` gets no `as`, because the rule can't check it: it would need the
@@ -1307,11 +1385,11 @@ $ yscope-linter example.rs
 example.rs:7:1: DOC002 errors-doc: `run` converts errors from `store` into [`Error`], but its bullet has no `as` clause; write "* [`store`]'s errors, as [`Error`]."
 example.rs:10:50: DOC002 errors-doc: `run` maps errors from `serialize` into [`Error::Serialization`], but `Forwarded from calls` has no bullet for it; add "* [`serialize`]'s errors, as [`Error::Serialization`]."
 example.rs:12:34: DOC002 errors-doc: `run` maps errors from `send` with `to_status`, which `errors-doc` can't resolve, but `Forwarded from calls` has no bullet for it; add "* [`send`]'s errors, as [..].", naming what the errors become in place of `[..]`
-example.rs:14:15: DOC002 errors-doc: `run` forwards errors from `load`, but `Forwarded from calls` has no bullet for it; add "* [`load`]'s errors."
-example.rs:15:36: DOC002 errors-doc: `run` maps errors from `load` into [`Error::Load`], but `Forwarded from calls` has no bullet for it; add "* [`load`]'s errors, as [`Error::Load`]."
+example.rs:14:15: DOC002 errors-doc: `run` forwards errors from `load` in more than one way (unmapped and mapped into [`Error::Load`]), but `Forwarded from calls` has no bullet for it; add "* [`load`]'s errors."
 ```
 
-This section documents each of them:
+`load`'s errors leave both unmapped and mapped, so its one bullet takes no `as` clause. This section
+documents each of them:
 
 ```rust
 /// Runs the job.
@@ -1320,12 +1398,11 @@ This section documents each of them:
 ///
 /// ## Forwarded from calls
 ///
-/// * [`load`]'s errors.
+/// * [`load`]'s errors, the second time mapped into [`Error::Load`].
 /// * [`serialize`]'s errors, as [`Error::Serialization`].
 /// * [`compress`]'s errors, as [`Error::Compression`].
 /// * [`send`]'s errors, as [`Status`], which `to_status` maps them into.
 /// * [`store`]'s errors, as [`Error`].
-/// * [`load`]'s errors, as [`Error::Load`].
 fn run(&self, job: Job) -> Result<(), Error> {
     serialize(&job).map_err(Error::Serialization)?;
     compress(&job).map_err(|error| Error::Compression(error.to_string()))?;
@@ -1337,13 +1414,51 @@ fn run(&self, job: Job) -> Result<(), Error> {
 }
 ```
 
+A callee mapped into different errors takes no `as` clause either, and the finding lists the ways:
+
+```rust
+/// Loads twice.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`load`]'s errors, as [`Error::Io`] or [`Error::Db`].
+fn two_maps() -> Result<(), Error> {
+    load().map_err(Error::Io)?;
+    load().map_err(Error::Db)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:7:1: DOC002 errors-doc: `two_maps` forwards errors from `load` in more than one way (mapped into [`Error::Io`] and mapped into [`Error::Db`]), which takes no `as` clause, but its bullet says ", as [`Error::Io`] or [`Error::Db`]"; write "* [`load`]'s errors."
+```
+
+The bullet may describe the mappings in its free text:
+
+```rust
+/// Loads twice.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`load`]'s errors, mapped into [`Error::Io`] the first time and [`Error::Db`] the second.
+fn two_maps() -> Result<(), Error> {
+    load().map_err(Error::Io)?;
+    load().map_err(Error::Db)
+}
+```
+
 ### Contexts and `anyhow` fns
 
-In an [`anyhow` fn](#anyhow-fns), `.context(..)` and `.with_context(..)` forward their receiver's
-call without `as`, since every error is an `anyhow::Error` already. On an `Option`, they turn a
-`None` into an error that the fn builds, but syntax can't tell an `Option` receiver from a `Result`
-one. So when the receiver is a call, either a bullet for the call under `Forwarded from calls` or an
-``[`anyhow::Error`] if ..`` bullet under `Returned directly` documents it:
+In an [`anyhow` fn](#anyhow-fns), whose bullets take no `as` clause, `.context(..)` and
+`.with_context(..)` forward their receiver's call like any other adaptor. On an `Option`, they turn
+a `None` into an error that the fn builds, but syntax can't tell an `Option` receiver from a
+`Result` one. So when the receiver is a call, either a bullet for the call under
+`Forwarded from calls` or an ``[`anyhow::Error`] if ..`` bullet under `Returned directly` documents
+it:
 
 ```rust
 use anyhow::Context;
@@ -2779,17 +2894,12 @@ Types are matched strictly. An error counts as already of a conversion's target 
 target counts as naming that type or one of its variants, and an `as` target counts as naming
 `anyhow::Error`, only when both paths name the same type: after a one-segment name that the file
 doesn't declare is resolved through the file's `use` items, both are unqualified or both have the
-same qualifier. So a local `Error` converted into `anyhow::Error`, or `db::Error::Corrupted`
-converted into a local `Error`, needs its `as` clause, and ``, as [`Error`]`` doesn't document a
-conversion into `anyhow::Error`.
+same qualifier. So `db::Error::Corrupted` converted into a local `Error` needs its `as` clause,
+``, as [`db::Error`]`` doesn't document that conversion, and ``, as [`Error`]`` doesn't document a
+mapping into `anyhow::Error` outside an [`anyhow` fn](#anyhow-fns).
 
 ```rust
-/// The errors of a run.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("not found")]
-    NotFound,
-}
+use anyhow::Context;
 
 /// Runs the job.
 ///
@@ -2797,15 +2907,23 @@ pub enum Error {
 ///
 /// ## Returned directly
 ///
-/// * [`Error::NotFound`] if the job doesn't exist.
-pub fn run() -> anyhow::Result<()> {
-    Err(Error::NotFound.into())
+/// * [`db::Error::Corrupted`], as [`db::Error`], if the DB is corrupted.
+///
+/// ## Forwarded from calls
+///
+/// * [`load`]'s errors, as [`Error`].
+pub fn run(db: &Db) -> Result<(), Error> {
+    if db.is_corrupted() {
+        return Err(db::Error::Corrupted.into());
+    }
+    load().context("failed to load")
 }
 ```
 
 ```console
 $ yscope-linter example.rs
-example.rs:14:1: DOC002 errors-doc: `run` returns [`Error::NotFound`] directly, converted into [`anyhow::Error`], but its bullet has no `as` clause; write "* [`Error::NotFound`], as [`anyhow::Error`], if ..."
+example.rs:9:1: DOC002 errors-doc: `run` returns [`db::Error::Corrupted`] directly, converted into [`Error`], but its bullet says ", as [`db::Error`]"; write "* [`db::Error::Corrupted`], as [`Error`], if ..."
+example.rs:13:1: DOC002 errors-doc: `run` wraps errors from `load` in an [`anyhow::Error`], but its bullet says ", as [`Error`]"; write "* [`load`]'s errors, as [`anyhow::Error`]."
 ```
 
 ## The reverse checks
@@ -2913,9 +3031,10 @@ error. Next to the call's bullet it is reported for removal; without it, it is i
 
 ### Bullets that document nothing
 
-A bullet paired with an error or a call of the body still documents nothing when its `as` clause
-fits none of the ways the body maps it. Each mapping of a call needs its own bullet, so a second
-bullet for an unmapped call, or one for an unconverted error, is reported for removal:
+A callee takes one bullet, so a second bullet for it, spelled the same or another way that the
+file resolves to the same path, is reported for removal whatever its `as` clause, and the finding
+names the one bullet that documents the callee. A second bullet for a stale callee is reported only
+as a second bullet:
 
 ```rust
 /// Loads the job.
@@ -2934,11 +3053,17 @@ fn run(&self, job: Job) -> Result<(), Error> {
 
 ```console
 $ yscope-linter example.rs
-example.rs:8:1: DOC002 errors-doc: "[`load`]'s errors, as [`Error::Load`]" documents nothing: `run` forwards errors from `load` without mapping them explicitly; remove the bullet
+example.rs:8:1: DOC002 errors-doc: "[`load`]'s errors, as [`Error::Load`]" is another bullet for [`load`], which takes one bullet; remove it, and document its errors with "* [`load`]'s errors."
 ```
 
-When no bullet of a call fits, the first one is reported for its `as` clause instead, as
-[The `as` clause](#the-as-clause) shows.
+When the callee's one bullet doesn't fit, it is reported for its `as` clause instead, as [The `as`
+clause](#the-as-clause) shows.
+
+A bullet paired with an error or a call of the body still documents nothing when its `as` clause
+fits none of the ways the body maps it, beside a bullet that does: a second `Returned directly`
+bullet for an error, such as ``[`Error::A`], as [`Other`]`` beside ``[`Error::A`]`` for an
+unconverted `Err(Error::A)`, and a bullet for a method call that another bullet with a different
+qualifier also documents, as [Known limits](#known-limits-and-when-to-suppress) describes.
 
 ### Stale `Forwarded from calls` bullets
 
@@ -3094,7 +3219,8 @@ documented.
 | `` `f` returns [`X`] directly, mapped into [`E::V`], but `Returned directly` has no bullet for it; add "* [`X`], as [`E::V`], if ..." `` | A traced task's join error, or an error that a closure passed to a call builds, is mapped explicitly, such as with `.map_err(E::V)`, or wrapped in an anyhow context outside an `anyhow` fn, as [`anyhow::Error`]. | Add the bullet with its `as` clause. |
 | `` `f` forwards errors from `g`, but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors." `` | The body forwards `g`'s errors, and no bullet names `g` as [How calls and errors are matched to bullets](#how-calls-and-errors-are-matched-to-bullets) resolves it. `g` is `Self::h` for a call of the fn's own type through `self.`. | Add the bullet, spelled as the file names `g` or with `g`'s full path. |
 | `` `f` forwards errors from `g`, but `Forwarded from calls` has no bullet for it; add "* [`<type>::g`]'s errors.", with the method's type or trait in place of `<type>` `` | The same for a method call on a receiver other than `self`, whose type the rule can't name. Every finding that suggests a bullet for such a call says so, before the hint of an `[..]` placeholder. | Add the bullet, qualified by the method's type or trait. |
-| `` `f` maps errors from `g` into [`E::V`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`E::V`]." `` | The body maps `g`'s error into `E::V`, such as with `.map_err(..)`. | Add the bullet with its `as` clause. |
+| `` `f` maps errors from `g` into [`E::V`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`E::V`]." `` | The body maps `g`'s error into `E::V`, such as with `.map_err(..)`. In an [`anyhow` fn](#anyhow-fns), this finding and the others for a call suggest the bullet without `as`. | Add the bullet with its `as` clause. |
+| `` `f` forwards errors from `g` in more than one way (unmapped and mapped into [`E::V`]), but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors." `` | The body forwards `g`'s errors in more than one way, such as unmapped and mapped, or mapped into different errors. The parentheses list each way once, in body order: `unmapped`, ``mapped into [`E::A`] or [`E::B`]``, ``converted into [`E`]``, ``converted into an error type that `errors-doc` can't name``, ``wrapped in an [`anyhow::Error`]`` and ``mapped with `m` ``. One finding is reported per callee, at its first site. | Add the bullet, without `as`. |
 | `` `f` converts errors from `g` into [`E`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`E`]." `` | The body converts `g`'s error explicitly. | Add the bullet with its `as` clause. |
 | `` `f` wraps errors from `g` in an [`anyhow::Error`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`anyhow::Error`]." `` | `.context(..)` on `g`'s error outside an `anyhow` fn. | Add the bullet with its `as` clause. |
 | `` `f` maps errors from `g` with `m`, which `errors-doc` can't resolve, but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [..].", naming what the errors become in place of `[..]` `` | The mapper `m` can't be resolved. | Add the bullet, with an `as` clause that links what `m` builds. |
@@ -3111,14 +3237,16 @@ documented.
 | `` `f` maps errors from `g` into [`E::V`], but its bullet has no `as` clause; write "* [`g`]'s errors, as [`E::V`]." `` | The call's errors are mapped explicitly, and its bullet has no `as`. | Add the `as` clause. |
 | `` `f` maps errors from `g` into [`E::V`], but its bullet says ", as [`E::W`]"; write "* [`g`]'s errors, as [`E::V`]." `` | The `as` targets don't match what the mapping builds. | Name the mapping's targets. |
 | `` `f` forwards errors from `g` without mapping them explicitly, but its bullet says ", as [`E`]"; write "* [`g`]'s errors." `` | The call's error leaves through `?` or unchanged, which takes no `as`. | Remove the `as` clause. |
+| `` `f` forwards errors from `g` in more than one way (mapped into [`E::A`] and mapped into [`E::B`]), which takes no `as` clause, but its bullet says ", as [`E::A`]"; write "* [`g`]'s errors." `` | `g`'s errors leave the fn in more than one way, listed as in the missing finding, and its bullet has an `as` clause. | Remove the `as` clause, and describe the mappings in the free text if it helps. |
+| `` `f` is an `anyhow` fn, whose bullets take no `as` clause, but "[`g`]'s errors, as [`anyhow::Error`]" has one; write "* [`g`]'s errors." `` | A `Forwarded from calls` bullet with an `as` clause in an [`anyhow` fn](#anyhow-fns), whatever the mapping, when the bullet has no other finding. | Remove the `as` clause. |
+| `` `f` is an `anyhow` fn, whose bullets take no `as` clause, but "[`E::A`], as [`anyhow::Error`]" has one; write "* [`E::A`] if ..." `` | The same for a `Returned directly` bullet, also in a trait method declaration's contract. | Remove the `as` clause. |
 | `` `f` returns [`X::V`] directly, converted into [`E`], but its bullet has no `as` clause; write "* [`X::V`], as [`E`], if ..." `` | An explicitly converted error without `as`. | Add the `as` clause. |
 | `` `f` returns [`X`] directly, mapped into [`E::V`], but its bullet has no `as` clause; write "* [`X`], as [`E::V`], if ..." `` | An explicitly mapped join error or closure error without `as`. | Add the `as` clause. |
 | `` `f` returns [`E::A`] directly without converting it, but its bullet says ", as [`E`]"; write "* [`E::A`] if ..." `` | An `as` clause on an error that isn't converted. | Remove the `as` clause. |
 | `` `f` returns [`E::A`] directly, converted from [`X::V`] by a `From` conversion of this file, which needs no `as`, but its bullet says ", as [`E::A`]"; write "* [`E::A`] if ..." `` | An `as` clause on an error that a same-file `From` respells. | Name the converted variant without `as`. |
 | `` `f` returns [`E::V`] directly without converting it, but its bullet names [`X`] and says ", as [`E::V`]"; name the error by its outermost constructor, as "* [`E::V`] if ..." `` | A bullet whose head pairs with no error names an error the fn builds only in its `as` clause, such as ``[`Inner::X`], as [`E::V`]`` for `Err(E::V(Inner::X))`. The error is named by its [outermost constructor](#what-builds-an-error), and the message describes its conversion as the other `as` findings do. One finding is reported per error the `as` clause names. | Name the error by its outermost constructor, with the `as` clause of its conversion, if any. Name the inner value in the free text if it helps. |
 
-A mapper that may build several errors needs all of them as targets, and a bullet whose `as` clause
-fits another mapping of the same call documents that one, and leaves this one missing:
+A mapper that may build several errors needs all of them as targets:
 
 ```rust
 fn classify(error: DbError) -> Error {
@@ -3155,7 +3283,8 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards `` | See [Stale `Forwarded from calls` bullets](#stale-forwarded-from-calls-bullets). The body never calls `g`, or calls it without forwarding its error. | Name the function that is forwarded, or remove the bullet. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards; if it documents a call that `f` spells differently, write [`h`] `` | The same, and the body forwards `h`, of the same last segment, which no bullet documents, such as `Storage::load` for ``[`load`]``. Several spellings are joined with `or`, and a method call on another receiver is ``[`<type>::h`]``. The hint also follows the advice beside an opaque site. | Write the bullet as the file spells the call, or remove it. |
 | `` "[`g`]'s errors" names a function whose errors `f` never forwards from a call; remove the bullet, or, if a value that `f` forwards carries them, move the bullet under `Forwarded from values` `` | The same, in a fn with an opaque site at its own depth. | The same, or move the bullet under `Forwarded from values` if `g`'s errors reach the fn in a value, such as a task handle or a `select!` arm's binding. |
-| `` "[`g`]'s errors" repeats an earlier bullet with the same `as` clause; remove it `` | Two bullets for the same call and mapping. | Remove one. |
+| `` "[`g`]'s errors, as [`E::V`]" is another bullet for [`g`], which takes one bullet; remove it, and document its errors with "* [`g`]'s errors." `` | A second bullet for a callee, whatever its `as` clause, spelled as the first or another way that the file resolves to the same path. See [Bullets that document nothing](#bullets-that-document-nothing). The suggestion is the bullet that the callee's forwards need. | Remove the bullet, and fix the first one as suggested. |
+| `` "[`g`]'s errors, as [`E::V`]" is another bullet for [`g`], which takes one bullet; remove it `` | The same, when the first bullet is stale. | Remove the bullet. |
 | `` "[`g`]'s errors" documents a forwarded call; move it to `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
 | `` [`E::V`] documents an error rather than a forwarded call; move it to `Returned directly` `` | See [Wrong placement](#wrong-placement). | Move the bullet. |
 | `` [`E::V`] is what `f` maps `g`'s errors into; replace the bullet with "* [`g`]'s errors, as [`E::V`]." under `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Replace the bullet. |
@@ -3163,7 +3292,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` maps errors from `insert` into 
 | `` [`g`] names a function whose errors `f` forwards rather than an error; replace the bullet with "* [`g`]'s errors." under `Forwarded from calls` `` | See [Wrong placement](#wrong-placement). | Replace the bullet. |
 | `` [`E::V`] is what `f` maps `g`'s errors into, which "* [`g`]'s errors, as [`E::V`]." documents under `Forwarded from calls`; remove the bullet `` | A head for a mapped error beside the call's bullet. See [Stale `Returned directly` bullets](#stale-returned-directly-bullets). | Remove the bullet. |
 | `` [`g`] names a function rather than an error, and `Forwarded from calls` documents the errors that `f` forwards from it; remove the bullet `` | A head that names a forwarded function beside the call's bullet. | Remove the bullet. |
-| `` "[`g`]'s errors, as [`E::V`]" documents nothing: `f` forwards errors from `g` without mapping them explicitly; remove the bullet `` | See [Bullets that document nothing](#bullets-that-document-nothing). The message describes each way the body maps `g`'s errors. | Remove the bullet. |
+| `` "[`S::g`]'s errors, as [`E::V`]" documents nothing: `f` forwards errors from `S::g` without mapping them explicitly; remove the bullet `` | A bullet for a method call that another bullet with a different qualifier also documents, whose `as` clause fits none of the calls. See [Bullets that document nothing](#bullets-that-document-nothing). The message describes each way the body maps the calls' errors. | Remove the bullet. |
 | `` "[`E::A`], as [`X`]" documents nothing: `f` returns [`E::A`] directly without converting it; remove the bullet `` | The same for a direct bullet. | Remove the bullet. |
 | `` "`attempt`'s errors" names a closure, which is never a callee; document the calls whose errors `attempt` returns, which `f` forwards `` | A call bullet that names a closure the body binds with `let`, linked or in a code span. | Document the closure's calls. |
 
@@ -3439,6 +3568,23 @@ constructor](#what-builds-an-error):
   ``[`Inner::A`]`` beside `load(n).map_err(|_| Outer::V(Inner::A))`, now reported as data of the
   target, ``[`Outer::V`]``, in place of the finding that named the call's bullet.
 
+A section may also get new findings from documenting each callee with [one
+bullet](#the-as-clause), and from taking no `as` clause in [`anyhow` fns](#anyhow-fns):
+
+* Merge the bullets of a callee into one: the second and later ones are reported for removal,
+  whatever their `as` clauses, such as ``[`load`]'s errors, as [`Error::Db`].`` beside
+  ``[`load`]'s errors.``, or ``[`store::load`]'s errors.`` beside ``[`load`]'s errors.`` under
+  `use store::load;`. When the callee's errors leave the fn in more than one way, unmapped and
+  mapped, or mapped into different errors, its bullet takes no `as` clause, and free text after it
+  may describe the mappings, as in ``* [`load`]'s errors, mapped into [`Error::Db`] when ..``. A
+  callee mapped one way keeps its `as` clause, and so does a mapper that builds several variants,
+  ``as [`E::A`] or [`E::B`]``.
+* In an `anyhow` fn, drop every `as` clause, under `Returned directly` and `Forwarded from calls`:
+  ``[`encode`]'s errors, as [`anyhow::Error`].`` becomes ``[`encode`]'s errors.``, merged with the
+  callee's plain bullet if it has one, and ``[`tokio::task::JoinError`], as [`Error::Join`], if ..``
+  becomes ``[`tokio::task::JoinError`] if ..``. A trait method declaration that returns an
+  `anyhow::Result` drops them from its contract too.
+
 ## Known limits and when to suppress
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
@@ -3554,7 +3700,26 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
 * Helpers and mappers in another file, or more than one level deep, can't be resolved.
 * A `From` conversion in another file isn't seen, so an implicit `?` takes no `as`, and an explicit
   conversion is checked only against the fn's error type or `X`, not against the variant it builds.
-* The `anyhow` result type is recognized only as [`anyhow` fns](#anyhow-fns) describes.
+* The `anyhow` result type is recognized only as [`anyhow` fns](#anyhow-fns) describes. A fn that
+  spells it another way, such as through `type Result<T> = anyhow::Result<T>;` or
+  `use anyhow::Error;`, keeps the `as` rules of a non-`anyhow` fn.
+* Once a callee's errors leave the fn in more than one way, its bullet takes no `as` clause, and
+  the free text after it, which may describe the mappings, isn't checked.
+* Two ways are the same only when they map by the same kind of mapping into the same targets as
+  written: `.map_err(Into::into)` beside `.map_err(E::V)` is two ways, and so are two mappers that
+  spell one variant by different paths, such as `E::Io` and `crate::E::Io`.
+* Same-named method calls on receivers other than `self`, such as `store.insert(..)` and
+  `cache.insert(..)`, are one callee to the rule, whose one finding suggests one
+  ``[`<type>::insert`]`` bullet. Bullets with different qualifiers for them, such as
+  ``[`Store::insert`]`` and ``[`Cache::insert`]``, aren't second bullets of each other, and each may
+  carry the `as` clause of any one of those calls.
+* Two bullets are the same callee's only when the file resolves them to the same path, so two
+  spellings that it can't equate, such as a re-exported path or one through a glob import, aren't
+  reported as second bullets.
+* A head for a mapper's target, beside a forward of the same callee that no bullet documents, gets
+  its own finding beside the missing one, and both name the same bullet.
+* Outside an `anyhow` fn, `Returned directly` takes one bullet per conversion: an error returned
+  both unconverted and converted needs two bullets.
 * Call bullets are matched by the paths that the file resolves, not by types:
   * The qualifier of a bullet for a method call on a receiver other than `self` isn't checked, so
     ``[`Cache::load`]`` documents `self.store.load(id)`.
