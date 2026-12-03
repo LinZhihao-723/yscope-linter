@@ -672,17 +672,6 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
 
 /// # Returns
 ///
-/// ``"mapped into [`X`]"`` for each target that a mapper maps errors into, as [`mapped_primaries`]
-/// names them.
-pub(super) fn mapped_ways(errors: &[Spellings]) -> Vec<String> {
-    mapped_primaries(errors)
-        .into_iter()
-        .map(|primary| format!("mapped into [`{primary}`]"))
-        .collect()
-}
-
-/// # Returns
-///
 /// The spellings of each target that a mapper maps errors into, as [`Spellings::paths`] gives them,
 /// once each.
 pub(super) fn mapped_targets(errors: &[Spellings]) -> Vec<Vec<SymbolPath>> {
@@ -7649,6 +7638,17 @@ impl<'node> Visit<'node> for BindingExitFinder<'_> {
         }
         syn::visit::visit_expr_return(self, expr_return);
     }
+}
+
+/// # Returns
+///
+/// ``"mapped into [`X`]"`` for each target that a mapper maps errors into, as [`mapped_primaries`]
+/// names them.
+fn mapped_ways(errors: &[Spellings]) -> Vec<String> {
+    mapped_primaries(errors)
+        .into_iter()
+        .map(|primary| format!("mapped into [`{primary}`]"))
+        .collect()
 }
 
 /// # Returns
