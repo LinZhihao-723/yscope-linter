@@ -26,13 +26,14 @@ use crate::line_ranges::LineSpan;
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Returned directly
 ///
-/// * [`Error::InvalidDiff`] if:
-///   * A `+++` path is quoted.
-///   * A `+++` path has neither the `b/` prefix nor the `/dev/null` form.
-///   * A hunk header is malformed, or appears before any `+++` line.
-///   * A hunk header's line number or count overflows.
+/// * [`Error::InvalidDiff`] if a hunk header appears before any `+++` line.
+///
+/// ## Forwarded from calls
+///
+/// * [`NewFile::parse`]'s errors, as [`Error::InvalidDiff`].
+/// * [`HunkHeader::parse`]'s errors, as [`Error::InvalidDiff`].
 pub fn parse(diff_text: &str) -> Result<BTreeMap<PathBuf, LineRanges>, Error> {
     let mut changed_lines: BTreeMap<PathBuf, LineRanges> = BTreeMap::new();
     let mut current_file: Option<NewFile> = None;
@@ -135,7 +136,7 @@ impl NewFile {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`InvalidDiffReason::QuotedPath`] if the path is quoted.
     /// * [`InvalidDiffReason::MissingPathPrefix`] if the path has neither the `b/` prefix nor the
@@ -173,13 +174,16 @@ impl HunkHeader {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`InvalidDiffReason::MalformedHunkHeader`] if:
     ///   * `line` doesn't have the `@@ -a[,b] +c[,d] @@` form.
     ///   * The new side has lines but starts at line 0.
     /// * [`InvalidDiffReason::LineNumberOverflow`] if the new side's last line overflows `usize`.
-    /// * Forwards [`HunkRange::parse`]'s return values on failure.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`HunkRange::parse`]'s errors.
     fn parse(line: &str) -> Result<Self, InvalidDiffReason> {
         let malformed = InvalidDiffReason::MalformedHunkHeader;
         let mut fields = line.strip_prefix("@@ ").ok_or(malformed)?.split(' ');
@@ -226,9 +230,9 @@ impl HunkRange {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * Forwards [`parse_number`]'s return values on failure.
+    /// * [`parse_number`]'s errors.
     fn parse(text: &str) -> Result<Self, InvalidDiffReason> {
         let (start, count) = match text.split_once(',') {
             Some((start, count)) => (parse_number(start)?, parse_number(count)?),
@@ -246,11 +250,15 @@ impl HunkRange {
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Returned directly
 ///
 /// * [`InvalidDiffReason::MalformedHunkHeader`] if `text` is empty or has a character other than an
 ///   ASCII digit.
-/// * [`InvalidDiffReason::LineNumberOverflow`] if the number overflows `usize`.
+///
+/// ## Forwarded from calls
+///
+/// * [`str::parse`]'s errors, as [`InvalidDiffReason::LineNumberOverflow`], when the number
+///   overflows `usize`.
 fn parse_number(text: &str) -> Result<usize, InvalidDiffReason> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(InvalidDiffReason::MalformedHunkHeader);

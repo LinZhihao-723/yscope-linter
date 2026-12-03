@@ -166,12 +166,12 @@ impl Lexer {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * Forwards [`Self::lex_block_comment`]'s return values on failure.
-    /// * Forwards [`Self::lex_string`]'s return values on failure.
-    /// * Forwards [`Self::lex_quote`]'s return values on failure.
-    /// * Forwards [`Self::lex_identifier_or_prefixed_literal`]'s return values on failure.
+    /// * [`Self::lex_block_comment`]'s errors.
+    /// * [`Self::lex_string`]'s errors.
+    /// * [`Self::lex_quote`]'s errors.
+    /// * [`Self::lex_identifier_or_prefixed_literal`]'s errors.
     fn lex_code(&mut self) -> Result<(), LexError> {
         while let Some(current) = self.peek(0) {
             self.track_header(current);
@@ -296,7 +296,7 @@ impl Lexer {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`LexError`] if the block comment is never closed.
     fn lex_block_comment(&mut self) -> Result<(), LexError> {
@@ -324,7 +324,7 @@ impl Lexer {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`LexError`] of `kind` if the literal is never closed.
     fn lex_string(&mut self, prefix_length: usize, kind: LexErrorKind) -> Result<(), LexError> {
@@ -348,7 +348,7 @@ impl Lexer {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`LexError`] if the literal is never closed.
     fn lex_raw_string(&mut self, prefix_length: usize, num_hashes: usize) -> Result<(), LexError> {
@@ -370,9 +370,9 @@ impl Lexer {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * Forwards [`Self::lex_char`]'s return values on failure.
+    /// * [`Self::lex_char`]'s errors.
     fn lex_quote(&mut self) -> Result<(), LexError> {
         if self.peek(1) == Some('\\') || self.peek(2) == Some('\'') {
             return self.lex_char(1);
@@ -385,7 +385,7 @@ impl Lexer {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`LexError`] if the literal is never closed.
     fn lex_char(&mut self, prefix_length: usize) -> Result<(), LexError> {
@@ -409,11 +409,11 @@ impl Lexer {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * Forwards [`Self::lex_string`]'s return values on failure.
-    /// * Forwards [`Self::lex_raw_string`]'s return values on failure.
-    /// * Forwards [`Self::lex_char`]'s return values on failure.
+    /// * [`Self::lex_string`]'s errors.
+    /// * [`Self::lex_raw_string`]'s errors.
+    /// * [`Self::lex_char`]'s errors.
     fn lex_identifier_or_prefixed_literal(&mut self) -> Result<(), LexError> {
         let (prefix_length, may_be_raw) = match (self.peek(0), self.peek(1)) {
             (Some('b' | 'c'), Some('r')) => (2, true),

@@ -20,7 +20,7 @@ src/cache.rs:12:1: DOC003 type-params-doc: struct `Cache` has generic parameters
 | Code | Name | Set | What it checks |
 | ---- | ---- | --- | -------------- |
 | `DOC001` | [`comment-greedy-wrap`](comment-greedy-wrap.md) | `DOC` | Every `//`, `///` and `//!` comment paragraph is filled greedily to the width (100 columns by default). |
-| `DOC002` | [`errors-doc`](errors-doc.md) | `DOC` | The `# Errors` section of a fn's docstring documents every error the fn returns directly and every function whose errors it forwards, and nothing it doesn't. |
+| `DOC002` | [`errors-doc`](errors-doc.md) | `DOC` | The `# Errors` section of a fn's docstring documents every error the fn returns directly under `## Returned directly`, every function whose errors it forwards under `## Forwarded from calls`, with an `as` clause for an explicit mapping, and nothing it doesn't; `## Forwarded from values` holds the errors it can't attribute. |
 | `DOC003` | [`type-params-doc`](type-params-doc.md) | `DOC` | A documented item with generic parameters has a `# Type Parameters` section with one bullet per type, lifetime and const parameter, and nothing else. |
 | `DOC004` | [`trait-params-doc`](trait-params-doc.md) | `DOC` | A documented trait method declaration has a `# Parameters` section with one bullet per parameter, and no other item has a `# Parameters` section. |
 | `DOC005` | [`errors-doc-opaque`](errors-doc-opaque.md) | `DOC` | Every error site of a documented fn whose source `errors-doc` can't name, such as `res?` on a variable, is confirmed by a statement-level `allow` with a reason. |

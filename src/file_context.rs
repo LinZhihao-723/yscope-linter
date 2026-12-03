@@ -404,9 +404,9 @@ impl<'source> FileContext<'source> {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
-    /// * A description of the failure, if the file failed to lex or `syn` fails to parse it.
+    /// * [`String`] if the file failed to lex or `syn` fails to parse it, describing the failure.
     fn item_lines(&self) -> Result<Vec<ItemLines>, String> {
         match self.parse() {
             Some(Ok(syntax_tree)) => Ok(item_lines::collect(syntax_tree)),

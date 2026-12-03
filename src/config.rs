@@ -164,10 +164,11 @@ impl DiffInput {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * [`Error::ReadStdin`] if the standard input can't be read.
-    /// * [`Error::Io`] if the diff file can't be read.
+    /// * [`std::io::Read::read_to_end`]'s errors, as [`Error::ReadStdin`], when the standard input
+    ///   can't be read.
+    /// * [`fs::read`]'s errors, as [`Error::Io`], when the diff file can't be read.
     pub fn read(&self) -> Result<String, Error> {
         let diff_bytes = match self {
             Self::Stdin => {

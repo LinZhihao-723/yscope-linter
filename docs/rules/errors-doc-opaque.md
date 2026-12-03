@@ -14,9 +14,9 @@ a suppression that covers its statement confirms it, with a reason.
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`Store::open`]'s return values on failure.
+/// * [`Store::open`]'s errors.
 fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
     let cursor = store.open()?;
     let pending = store.pending;
@@ -35,18 +35,21 @@ example.rs:13:22: DOC005 errors-doc-opaque: `res?` forwards an item of `cursor`,
 ```
 
 The `pending?` site sends its error to the fn's caller, so the reviewer checks that `# Errors`
-documents it, here with a bullet for the fn's own error type, and confirms the site. The `res?` site
-sends its error to an item of the returned iterator, so its confirmation says where that error goes:
+documents it, here under `## Forwarded from values`, and confirms the site. The `res?` site sends
+its error to an item of the returned iterator, so its confirmation says where that error goes:
 
 ```rust
 /// Streams the messages.
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * [`Error`] if the store has a pending error.
-/// * Forwards [`Store::open`]'s return values on failure.
+/// * [`Store::open`]'s errors.
+///
+/// ## Forwarded from values
+///
+/// * The store's pending error, as [`Error::Pending`].
 fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
     let cursor = store.open()?;
     let pending = store.pending;
@@ -100,8 +103,8 @@ A site is reported at its `?`, or at the start of the expression whose value is 
 | The outer `?` of `x??`, except for `timeout(..)` | `handle.await??` |
 | A returned `x?`, whose value is the `Result` inside `x`, except for `timeout(..)` and `Err(..)?` | `handle.await.map_err(Error::Join)?` at the fn's tail |
 | A call whose callee can't be named | `(self.callback)(..)?` |
-| `?` on a macro, other than `select!` and `try_join!` | `write!(f, "..")?` |
-| A `try_join!` future that isn't a call or an async block | `fut` in `tokio::try_join!(fut, load())?` |
+| A `try_join!` future that isn't a call, a macro or an async block | `fut` in `tokio::try_join!(fut, load())?` |
+| `?` on a `select!` or a `try_join!` whose arguments the rule can't parse | `tokio::select! { .. }?` |
 | A `?` in a macro whose arguments the rule can't parse | `sqlx::query!(.. load()?)` |
 | `Err(..)` of a value, or of a converted value | `Err(e)`, `Err(e.into())` |
 | An adaptor on a value that the rule can't resolve | `x.map_err(to_status)?`, `value.context("..")?`, `x.ok_or(e)?` |
@@ -136,9 +139,10 @@ a nested scope that returns an `Option` is no error site, so these report nothin
 
 A site whose source `errors-doc` names is never reported, even inside a closure:
 
-* `?` on a call, or on a variable bound to a call: `load()?`, `let r = load(); r?`, also through
-  `.clone()`, a type annotation or an alias: `r.clone()?`, `let r: Result<..> = load(); r?`,
-  `let s = r; s?`. A type annotation or an alias of a sink call, such as
+* `?` on a call or a macro, or on a variable bound to one: `load()?`, `write!(f, "..")?`,
+  `let r = load(); r?`, also through `.clone()`, a type annotation or an alias: `r.clone()?`,
+  `let r: Result<..> = load(); r?`, `let s = r; s?`. A returned call or macro is none either, such
+  as a tail `writeln!(f, "..")`. A type annotation or an alias of a sink call, such as
   `let v: Result<Vec<_>, _> = items.collect(); v`, isn't a binding of the call, so `v` is a site.
 * A variable bound to a `match` that passes a call's `Result` on and diverges otherwise:
   `let r = match load() { Err(e @ Error::A) => return Err(e), r => r }; r?`.
@@ -270,7 +274,7 @@ The rule is new and runs by default. To migrate a workspace:
 
 1. Run the linter, and for each opaque site, decide where its errors go.
 2. Where the source can be named, rewrite the site so that `errors-doc` checks it, such as
-   `res.map_err(Error::Mongo)?`, and document it in the `Returns an error if:` list.
+   `store.next().map_err(Error::Mongo)?`, and document it under `## Forwarded from calls`.
 3. Otherwise check that the errors are documented where they go, in `# Errors` for a site at the
    fn's own depth, and confirm the site with `// yscope-linter: allow(errors-doc-opaque): <reason>`
    above its statement, or at the end of the line of the site.
@@ -279,11 +283,12 @@ The rule is new and runs by default. To migrate a workspace:
    and a fn-header `allow(DOC)`, name the set's other rules, such as
    `allow-file(DOC001, DOC002, DOC003, DOC004, DOC006)`.
 
-A confirmed site's errors are still documented in the `Returns an error if:` list, and `errors-doc`
-still relaxes its stale checks beside opaque sites, as [Spawned tasks and other opaque
-sources](errors-doc.md#spawned-tasks-and-other-opaque-sources) describes. Documenting the errors of
-confirmed sites in a subsection of `# Errors`, and removing those relaxations, come with
-[y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
+A confirmed site's errors are documented under `## Forwarded from values`, whose content
+`errors-doc` doesn't read; see [`Forwarded from values`](errors-doc.md#forwarded-from-values).
+`errors-doc` still relaxes its stale checks beside opaque sites, as [Spawned tasks and other opaque
+sources](errors-doc.md#spawned-tasks-and-other-opaque-sources) describes. Requiring the subsection
+when a fn has a confirmed site at its own depth, and removing those relaxations, come with phase B
+of [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
 
 ## Known limits and when to suppress
 
@@ -307,7 +312,6 @@ confirmed sites in a subsection of `# Errors`, and removing those relaxations, c
   is `Some(..)` or `None`, or the method it is passed to needs an `Option`, as `.filter_map(..)`
   does. So `.map(|x| { let p = x.parent?; p.checked_add(1) })` reports `x.parent?`. Confirm the
   site, or write the closure's return type.
-* `write!(..)?` and `writeln!(..)?` are opaque sites. Confirm them.
 * Name bindings are flat per fn, not scoped to blocks or closures: a `let` inside a nested block or
   a closure replaces the outer binding of the same name for the rest of the fn. So in
   `let r = load(); items.iter().map(|x| { let r = x.res.clone(); r }); r?`, the last `r?` is an

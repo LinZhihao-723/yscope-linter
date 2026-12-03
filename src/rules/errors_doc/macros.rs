@@ -29,7 +29,11 @@ pub enum MacroKind {
     /// `matches!` and the `assert_matches!` family, whose pattern is not scanned.
     PatternTaking,
 
-    /// Any other macro, scanned on a best-effort basis.
+    /// `panic!`, `unreachable!`, `todo!` and `unimplemented!`, which never produce a value.
+    Diverging,
+
+    /// Any other macro, scanned on a best-effort basis. A `Result` that it evaluates to forwards
+    /// the macro, as a call's forwards its callee.
     Other,
 }
 
@@ -65,6 +69,7 @@ pub fn kind(mac: &syn::Macro) -> MacroKind {
         "try_join" => MacroKind::TryJoin,
         "stream" | "try_stream" => MacroKind::Generator,
         "matches" | "assert_matches" | "debug_assert_matches" => MacroKind::PatternTaking,
+        "panic" | "unreachable" | "todo" | "unimplemented" => MacroKind::Diverging,
         _ => MacroKind::Other,
     }
 }
@@ -104,7 +109,11 @@ pub fn parse_body(mac: &syn::Macro, macro_kind: MacroKind) -> Option<MacroBody> 
                     ..MacroBody::default()
                 })
         }
-        MacroKind::Anyhow | MacroKind::TryJoin | MacroKind::Generator | MacroKind::Other => {
+        MacroKind::Anyhow
+        | MacroKind::TryJoin
+        | MacroKind::Generator
+        | MacroKind::Diverging
+        | MacroKind::Other => {
             if let Ok(exprs) =
                 Punctuated::<syn::Expr, Token![,]>::parse_terminated.parse2(tokens.clone())
             {
@@ -202,10 +211,10 @@ pub fn try_operator_positions(tokens: &TokenStream) -> Vec<Position> {
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`syn::Pat::parse_multi_with_leading_vert`]'s return values on failure.
-/// * Forwards [`syn::parse::ParseBuffer::parse`]'s return values on failure.
+/// * [`syn::Pat::parse_multi_with_leading_vert`]'s errors.
+/// * [`syn::parse::ParseBuffer::parse`]'s errors.
 fn parse_select(input: ParseStream<'_>) -> syn::Result<(Vec<syn::Expr>, Vec<syn::Expr>)> {
     let mut exprs = Vec::new();
     let mut arm_bodies = Vec::new();
@@ -296,10 +305,10 @@ fn collect_try_operator_positions(tokens: &TokenStream, positions: &mut Vec<Posi
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`syn::Pat::parse_multi_with_leading_vert`]'s return values on failure.
-/// * Forwards [`syn::parse::ParseBuffer::parse`]'s return values on failure.
+/// * [`syn::Pat::parse_multi_with_leading_vert`]'s errors.
+/// * [`syn::parse::ParseBuffer::parse`]'s errors.
 fn parse_pattern_taking(input: ParseStream<'_>) -> syn::Result<Vec<syn::Expr>> {
     let mut exprs = vec![input.parse()?];
     let _: Token![,] = input.parse()?;
@@ -339,6 +348,7 @@ mod tests {
             ("tokio::select! {}", MacroKind::Select),
             ("matches!(x, Y)", MacroKind::PatternTaking),
             ("debug_assert_ne!(a, b)", MacroKind::Other),
+            ("std::unreachable!()", MacroKind::Diverging),
             ("tokio::try_join!(a(), b())", MacroKind::TryJoin),
             (
                 "async_stream::try_stream! { yield x?; }",

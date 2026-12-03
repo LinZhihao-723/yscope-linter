@@ -48,15 +48,16 @@ impl Plan {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * [`Error::Io`] if the current directory can't be read.
-    /// * Forwards [`Workspace::load`]'s return values on failure.
-    /// * Forwards [`Workspace::select`]'s return values on failure.
-    /// * Forwards [`crate::config::DiffInput::read`]'s return values on failure.
-    /// * Forwards [`diff::parse`]'s return values on failure.
-    /// * Forwards [`Settings::from_table`]'s return values on failure.
-    /// * Forwards [`source::walk_directory`]'s return values on failure.
+    /// * [`Workspace::load`]'s errors.
+    /// * [`Workspace::select`]'s errors.
+    /// * [`crate::config::DiffInput::read`]'s errors.
+    /// * [`diff::parse`]'s errors.
+    /// * [`Settings::from_table`]'s errors.
+    /// * [`source::walk_directory`]'s errors.
+    /// * [`std::env::current_dir`]'s errors, as [`Error::Io`], when the current directory can't be
+    ///   read.
     pub fn new(config: &CargoConfig) -> Result<Self, Error> {
         let current_directory = std::env::current_dir().map_err(|source| Error::Io {
             path: PathBuf::from("."),

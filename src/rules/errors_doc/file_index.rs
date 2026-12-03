@@ -1,6 +1,7 @@
 //! A per-file index of fn bodies by name, of the fns of inherent impls by self type, of every
 //! identifier in the file, of the names under which two different qualifiers may name the same
-//! symbol, and of the `From` conversions between error types.
+//! symbol, of the types the file declares or imports, and of the `From` conversions between error
+//! types.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -11,6 +12,7 @@ use proc_macro2::TokenTree;
 use syn::visit::Visit;
 
 use crate::rules::errors_doc::symbol::QualifierLinks;
+use crate::rules::errors_doc::symbol::SymbolScope;
 use crate::syntax::symbol_path::SymbolPath;
 use crate::syntax::symbol_path::is_upper_camel_case;
 use crate::syntax::types::type_last_segment;
@@ -32,7 +34,8 @@ pub struct FileIndex<'ast> {
 
     /// The last path segments and method names of the calls anywhere in the file, including the
     /// calls inside macro invocations, such as `run` for `tokio::spawn(run(..))` or `send` for
-    /// `client.send(..)`.
+    /// `client.send(..)`, and the last path segments of the macros it invokes, with `!`, such as
+    /// `write!`.
     called_names: HashSet<String>,
 
     /// The traits the file declares or implements.
@@ -44,11 +47,14 @@ pub struct FileIndex<'ast> {
     /// The `(original, alias)` pairs of `use .. as ..` renames and `type .. = ..` aliases.
     aliases: Vec<(String, String)>,
 
+    /// The paths that `use` items import, keyed by the name they import them under.
+    imported_paths: HashMap<String, SymbolPath>,
+
+    /// The names of the structs and enums the file declares.
+    declared_types: HashSet<String>,
+
     /// The conversions of the file's `impl From<S> for T` items and `#[from]` variant fields.
     conversions: Vec<Conversion>,
-
-    /// The enums the file declares.
-    enum_names: HashSet<String>,
 
     /// The names of the fns of the file's inherent impls, by the last segment of the impl's self
     /// type.
@@ -87,7 +93,8 @@ impl<'ast> FileIndex<'ast> {
 
     /// # Returns
     ///
-    /// Whether some call anywhere in the file calls a fn or method named `name`.
+    /// Whether some call anywhere in the file calls a fn or method named `name`, or invokes a macro
+    /// named `name` if it ends with `!`.
     pub fn is_called(&self, name: &str) -> bool {
         self.called_names.contains(name)
     }
@@ -136,28 +143,27 @@ impl<'ast> FileIndex<'ast> {
         (!variants.is_empty()).then_some(variants)
     }
 
+    /// Two type paths name the same type when their last segments are equal and, after a
+    /// one-segment path that names no type the file declares is resolved through the file's `use`
+    /// items, both are unqualified or both are qualified with the same qualifier. Two names of
+    /// `Self` in `scope` also name the same type. So a declared `Error` never names `anyhow::Error`
+    /// or `db::Error`, while `Error` imported from `anyhow` names `anyhow::Error`.
+    ///
     /// # Returns
     ///
-    /// The variants that some `From` conversion into the type named `target` produces, or [`None`]
-    /// if the file doesn't declare `target` as an enum or a conversion into it has variants the
-    /// index can't name.
-    pub fn conversion_variants_into(&self, target: &str) -> Option<Vec<SymbolPath>> {
-        if !self.enum_names.contains(target) {
-            return None;
+    /// Whether `left` and `right` name the same type.
+    pub fn names_same_type(
+        &self,
+        scope: &SymbolScope,
+        left: &SymbolPath,
+        right: &SymbolPath,
+    ) -> bool {
+        let is_self_name = |path: &SymbolPath| path.len() == 1 && scope.is_self_name(path.last());
+        if is_self_name(left) && is_self_name(right) {
+            return true;
         }
-        let mut variants: Vec<SymbolPath> = Vec::new();
-        for conversion in self
-            .conversions
-            .iter()
-            .filter(|conversion| conversion.target == target)
-        {
-            for variant in conversion.variants.as_ref()? {
-                if !variants.contains(variant) {
-                    variants.push(variant.clone());
-                }
-            }
-        }
-        Some(variants)
+        let (left, right) = (self.resolve_type(left), self.resolve_type(right));
+        left.last() == right.last() && left.qualifier() == right.qualifier()
     }
 
     /// Records the conversion of an `impl From<S> for T` item, unless `S` is a type parameter of
@@ -210,6 +216,54 @@ impl<'ast> FileIndex<'ast> {
         });
     }
 
+    /// # Type Parameters
+    ///
+    /// * `'path` - The lifetime of the index and of `path`, which the returned path borrows from.
+    ///
+    /// # Returns
+    ///
+    /// The path that a `use` item of the file imports under the name of the one-segment `path`,
+    /// unless the file declares a type of that name, or `path` itself otherwise.
+    fn resolve_type<'path>(&'path self, path: &'path SymbolPath) -> &'path SymbolPath {
+        if path.len() != 1 || self.declared_types.contains(path.last()) {
+            return path;
+        }
+        self.imported_paths.get(path.last()).unwrap_or(path)
+    }
+
+    /// Records the paths that `tree`, under the path segments `prefix`, imports, by the name it
+    /// imports them under. A glob or a `self` import names no type and isn't recorded.
+    fn add_imported_paths(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
+        let (name, imported) = match tree {
+            syn::UseTree::Path(use_path) => {
+                prefix.push(use_path.ident.to_string());
+                self.add_imported_paths(&use_path.tree, prefix);
+                prefix.pop();
+                return;
+            }
+            syn::UseTree::Group(use_group) => {
+                for item in &use_group.items {
+                    self.add_imported_paths(item, prefix);
+                }
+                return;
+            }
+            syn::UseTree::Glob(_) => return,
+            syn::UseTree::Name(use_name) => (&use_name.ident, &use_name.ident),
+            syn::UseTree::Rename(use_rename) => (&use_rename.rename, &use_rename.ident),
+        };
+        if imported == "self" {
+            return;
+        }
+        let segments: Vec<String> = prefix
+            .iter()
+            .cloned()
+            .chain(std::iter::once(imported.to_string()))
+            .collect();
+        if let Some(path) = SymbolPath::parse(&segments.join("::")) {
+            self.imported_paths.insert(name.to_string(), path);
+        }
+    }
+
     /// Records the fns of `item_impl` if it is an inherent impl whose self type is a path.
     fn add_inherent_fns(&mut self, item_impl: &syn::ItemImpl) {
         if item_impl.trait_.is_some() {
@@ -229,6 +283,7 @@ impl<'ast> FileIndex<'ast> {
     /// Records the enum's name, and a conversion for every variant with a `#[from]` field.
     fn add_enum(&mut self, item_enum: &syn::ItemEnum) {
         let target = item_enum.ident.to_string();
+        self.declared_types.insert(target.clone());
         for variant in &item_enum.variants {
             let from_field = variant
                 .fields
@@ -252,7 +307,6 @@ impl<'ast> FileIndex<'ast> {
                 variants: Some(vec![variant_path]),
             });
         }
-        self.enum_names.insert(target);
     }
 
     /// Records a fn body under its name, owned by the innermost impl or trait.
@@ -357,6 +411,16 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
         syn::visit::visit_item_enum(self, item_enum);
     }
 
+    fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
+        self.declared_types.insert(item_struct.ident.to_string());
+        syn::visit::visit_item_struct(self, item_struct);
+    }
+
+    fn visit_item_use(&mut self, item_use: &'ast syn::ItemUse) {
+        self.add_imported_paths(&item_use.tree, &mut Vec::new());
+        syn::visit::visit_item_use(self, item_use);
+    }
+
     fn visit_item_type(&mut self, item_type: &'ast syn::ItemType) {
         if let syn::Type::Path(type_path) = &*item_type.ty
             && let Some(original) = type_path.path.segments.last()
@@ -397,6 +461,9 @@ impl<'ast> Visit<'ast> for FileIndex<'ast> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if let Some(segment) = mac.path.segments.last() {
+            self.called_names.insert(format!("{}!", segment.ident));
+        }
         self.add_token_identifiers(&mac.tokens);
         syn::visit::visit_macro(self, mac);
     }
@@ -589,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn called_names_come_from_calls_method_calls_and_macro_tokens() {
+    fn called_names_come_from_calls_method_calls_macros_and_macro_tokens() {
         let syntax_tree = syn::parse_file(
             "fn run() {}\nfn f(client: Client) {\n    spawn(move || run_indexer(1));\n    \
              client.poll_ready();\n    assert!(check(2), \"{}\", label);\n}",
@@ -603,11 +670,13 @@ mod tests {
             "check",
             "run",
             "label",
+            "assert!",
+            "assert",
         ]
         .iter()
         .map(|name| file_index.is_called(name))
         .collect();
-        assert_eq!(called, [true, true, true, true, false, false]);
+        assert_eq!(called, [true, true, true, true, false, false, true, false]);
     }
 
     #[test]
@@ -680,12 +749,34 @@ mod tests {
             Some(vec!["InternalError::Creation".to_owned()])
         );
         assert_eq!(converted("fmt::Error", "InternalError"), None);
-        assert_eq!(file_index.conversion_variants_into("DecodeError"), None);
-        assert_eq!(
-            file_index.conversion_variants_into("InternalError"),
-            Some(vec![path("InternalError::Creation")])
-        );
-        assert_eq!(file_index.conversion_variants_into("Undeclared"), None);
+    }
+
+    #[test]
+    fn same_type_needs_equal_qualifiers_after_imports_resolve() {
+        let syntax_tree = syn::parse_file(concat!(
+            "use std::io::Error as IoError;\n",
+            "use anyhow::{Context, Error as AnyError};\n",
+            "use crate::db::Store;\n",
+            "enum Error { A }\n",
+            "struct Config;\n",
+        ))
+        .expect("valid file");
+        let file_index = FileIndex::build(&syntax_tree);
+        let scope = SymbolScope::new(["Config".to_owned()], []);
+        let path = |text: &str| SymbolPath::parse(text).expect("valid path");
+        let same =
+            |left: &str, right: &str| file_index.names_same_type(&scope, &path(left), &path(right));
+        assert!(same("Error", "Error"));
+        assert!(same("io::Error", "std::io::Error"));
+        assert!(same("IoError", "io::Error"));
+        assert!(same("AnyError", "anyhow::Error"));
+        assert!(same("Store", "db::Store"));
+        assert!(same("Self", "Config"));
+        assert!(!same("Error", "anyhow::Error"));
+        assert!(!same("db::Error", "Error"));
+        assert!(!same("Unknown", "db::Unknown"));
+        assert!(!same("fmt::Error", "io::Error"));
+        assert!(!same("IoError", "Error"));
     }
 
     #[test]

@@ -32,7 +32,7 @@ impl FromStr for TargetSpec {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`Error::InvalidLineRange`] if the ranges have the right form, but one starts at 0 or ends
     ///   before it starts.
@@ -115,12 +115,15 @@ pub struct SourceFile {
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Returned directly
 ///
-/// * [`Error::TargetNotFound`] if a target doesn't exist.
 /// * [`Error::RangesOnDirectory`] if a directory target has line ranges.
-/// * [`Error::Io`] if a target's metadata can't be read.
-/// * Forwards [`walk_directory`]'s return values on failure.
+///
+/// ## Forwarded from calls
+///
+/// * [`walk_directory`]'s errors.
+/// * [`fs::metadata`]'s errors, as [`Error::TargetNotFound`] or [`Error::Io`], when a target
+///   doesn't exist or its metadata can't be read.
 pub fn discover(
     targets: Vec<TargetSpec>,
     diff_ranges: BTreeMap<PathBuf, LineRanges>,
@@ -202,9 +205,12 @@ pub fn is_generated(source_text: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * [`Error::Io`] if the directory's entries, or an entry's file type, can't be read.
+/// * [`fs::read_dir`]'s errors, as [`Error::Io`].
+/// * [`Iterator::collect`]'s errors, as [`Error::Io`], when an entry of the directory can't be
+///   read.
+/// * [`fs::DirEntry::file_type`]'s errors, as [`Error::Io`].
 pub fn walk_directory(
     directory: &Path,
     is_skipped: &impl Fn(&Path) -> bool,

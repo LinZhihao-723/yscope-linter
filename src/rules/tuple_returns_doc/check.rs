@@ -603,7 +603,7 @@ mod tests {
                 vec!["5:1: `f` returns a tuple; start `# Returns` with \"A tuple containing:\""],
             ),
             (
-                documented_fn("(A, B)", &["# Errors", "", "Returns an error if:"]),
+                documented_fn("(A, B)", &["# Errors", "", "## Returned directly"]),
                 vec!["3:1: `f` returns a tuple; start `# Returns` with \"A tuple containing:\""],
             ),
         ];

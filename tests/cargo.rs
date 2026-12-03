@@ -266,7 +266,7 @@ fn command_line_overrides_the_skip_tests_setting_either_way() {
     };
     write_file(&directory, "src/lib.rs", TEST_FN_WITH_A_STALE_FORWARD);
     let expected_lines = [
-        "src/lib.rs:7:1: DOC002 errors-doc: \"Forwards [`load`]\" names a function whose errors \
+        "src/lib.rs:7:1: DOC002 errors-doc: \"[`load`]'s errors\" names a function whose errors \
          `checks` never forwards",
     ];
     write_settings("");
@@ -369,9 +369,9 @@ fn rules_and_skip_tests_settings_select_errors_doc_opaque() {
     };
     let documented_fn = |attribute: &str, name: &str| {
         format!(
-            "/// Checks.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n/// * Forwards \
-             [`gone`]'s return values on failure.\n{attribute}pub fn {name}(value: Result<(), E>) \
-             -> Result<(), E> {{\n    value?;\n    Ok(())\n}}\n"
+            "/// Checks.\n///\n/// # Errors\n///\n/// ## Forwarded from calls\n///\n/// * \
+             [`gone`]'s errors.\n{attribute}pub fn {name}(value: Result<(), E>) -> Result<(), E> \
+             {{\n    value?;\n    Ok(())\n}}\n"
         )
     };
     write_file(

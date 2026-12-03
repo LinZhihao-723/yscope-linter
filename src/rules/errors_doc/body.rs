@@ -53,25 +53,30 @@ pub struct BodyFacts {
     /// Every path, method name and macro identifier the body mentions, including inside closures.
     pub mentions: HashSet<SymbolPath>,
 
-    /// The types `X` that an `X::from` path converts into, including inside closures.
-    pub conversion_targets: HashSet<String>,
-
     /// The callees whose errors leave a closure or an async block of the body, which would be
     /// obligations if they left the fn, and the callees of possibly recursive calls, which a trait
     /// impl method may forward.
     pub nested_callees: HashSet<SymbolPath>,
+
+    /// The names that the body binds closures to with `let`, which are never callees.
+    pub closure_names: HashSet<String>,
 }
 
 impl BodyFacts {
     /// # Returns
     ///
     /// Whether the body has no error source: no obligation, no opaque source or error that relaxes
-    /// the reverse checks, and no literal error.
-    pub const fn is_infallible(&self) -> bool {
+    /// the reverse checks, no literal error, and no opaque site at the fn's own depth, such as a
+    /// returned dereference, which relaxes nothing.
+    pub fn is_infallible(&self) -> bool {
         self.obligations.is_empty()
             && !self.has_opaque_source
             && !self.has_opaque_error
             && !self.has_literal_error
+            && self
+                .opaque_sites
+                .iter()
+                .all(|opaque_site| opaque_site.nested_scope.is_some())
     }
 }
 
@@ -126,11 +131,12 @@ pub struct Obligation {
 /// The kinds of [`Obligation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObligationKind {
-    /// The body constructs `error` and returns it.
-    Direct { error: Spellings },
+    /// The body constructs `error` and returns it, converted as `mapping` tells. A `mapping` is
+    /// never [`Mapping::Context`].
+    Direct { error: Spellings, mapping: Mapping },
 
-    /// The body propagates `callee`'s error unchanged, up to `From`.
-    Forward { callee: Spellings },
+    /// The body propagates `callee`'s error, mapped as `mapping` tells.
+    Forward { callee: Spellings, mapping: Mapping },
 
     /// The body maps `callee`'s error into `errors`, so either may be documented.
     Either {
@@ -142,11 +148,13 @@ pub enum ObligationKind {
     /// describes for messages.
     EitherUnknown { callee: Spellings, mapper: String },
 
-    /// The body passes closures to `callee`, whose result leaves the fn, and the closures build and
-    /// return `closure_errors`. Either the callee or the errors may be documented.
+    /// The body passes closures to `callee`, whose result leaves the fn mapped as `mapping` tells,
+    /// and the closures build and return `closure_errors`. Either the callee or the errors may be
+    /// documented.
     HigherOrder {
         callee: Spellings,
         closure_errors: Vec<Spellings>,
+        mapping: Mapping,
     },
 
     /// The body returns an error that `helper` builds, which the scan can't resolve. The helper
@@ -165,7 +173,7 @@ impl ObligationKind {
     /// closures' ones), and none otherwise.
     pub fn errors(&self) -> &[Spellings] {
         match self {
-            Self::Direct { error } => std::slice::from_ref(error),
+            Self::Direct { error, .. } => std::slice::from_ref(error),
             Self::Either { errors, .. }
             | Self::HigherOrder {
                 closure_errors: errors,
@@ -181,7 +189,7 @@ impl ObligationKind {
     /// helpers can't fail.
     pub const fn callee(&self) -> Option<&Spellings> {
         match self {
-            Self::Forward { callee }
+            Self::Forward { callee, .. }
             | Self::Either { callee, .. }
             | Self::EitherUnknown { callee, .. }
             | Self::HigherOrder { callee, .. } => Some(callee),
@@ -190,10 +198,26 @@ impl ObligationKind {
     }
 }
 
+/// How an error is changed on its way out of the fn, which the `as` clause of the bullet that
+/// documents it names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Mapping {
+    /// The error leaves as it is, up to an implicit `From` conversion of a `?`.
+    Unchanged,
+
+    /// The error is converted explicitly, such as with `.into()` or `.map_err(X::from)`, into
+    /// `target`, or into a type that the scan can't name if `target` is [`None`].
+    Converted { target: Option<SymbolPath> },
+
+    /// The error is wrapped in an `anyhow::Error` with `.context(..)`, `.with_context(..)` or
+    /// `anyhow!(..)`.
+    Context,
+}
+
 /// The paths that may document one error or callee.
 ///
 /// * A variant wrapped in another one, such as `CacheError::Internal(InternalError::X)`, is spelled
-///   as the inner variant first and the wrapping one second.
+///   as the inner variant first and the wrapping one second, which is also its wrapper.
 /// * A constructor call `T::new_thing(..)` is spelled `T` and `T::NewThing`.
 /// * A method at the end of a builder chain, such as `find(..).with_options(..)`, is spelled as the
 ///   last method first and the earlier calls of the chain after it.
@@ -204,6 +228,15 @@ pub struct Spellings {
     /// The type of the error value, such as `ProtocolError` for
     /// `ProtocolError::MalformedFrame(..)`, if the expression that built it names it.
     error_type: Option<SymbolPath>,
+
+    /// The outermost variant that the error is wrapped in, such as `CacheError::Internal` for
+    /// `CacheError::Internal(InternalError::X)`, if any.
+    wrapper: Option<SymbolPath>,
+
+    /// The primary spelling from before a `From` conversion of the file respelled the error, such
+    /// as `DbError::Corrupted` for `DbError::Corrupted.into()` respelled as `Error::Db`, if one
+    /// did.
+    converted_from: Option<SymbolPath>,
 }
 
 impl Spellings {
@@ -221,6 +254,21 @@ impl Spellings {
         &self.paths
     }
 
+    /// # Returns
+    ///
+    /// The outermost variant that the error is wrapped in, if any.
+    pub const fn wrapper(&self) -> Option<&SymbolPath> {
+        self.wrapper.as_ref()
+    }
+
+    /// # Returns
+    ///
+    /// The primary spelling of the error before a `From` conversion of the file respelled it, if
+    /// one did.
+    pub const fn converted_from(&self) -> Option<&SymbolPath> {
+        self.converted_from.as_ref()
+    }
+
     /// Factory function.
     ///
     /// # Returns
@@ -230,6 +278,8 @@ impl Spellings {
         Self {
             paths: vec![primary],
             error_type: None,
+            wrapper: None,
+            converted_from: None,
         }
     }
 
@@ -242,6 +292,8 @@ impl Spellings {
         Self {
             paths: vec![primary],
             error_type,
+            wrapper: None,
+            converted_from: None,
         }
     }
 
@@ -282,8 +334,9 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         value_origins: HashMap::new(),
         closure_contexts: HashMap::new(),
         forwarded_sites: HashSet::new(),
-        err_binding_callees: HashMap::new(),
+        err_binding_calls: HashMap::new(),
         in_place_return_site: None,
+        binding_mapping: Mapping::Unchanged,
         opaque_sites: BTreeMap::new(),
         try_operand_texts: HashMap::new(),
         in_place_try_exit_origins: HashMap::new(),
@@ -423,6 +476,10 @@ struct Callee {
     /// The errors that the closures passed to the call build and return. They leave the fn through
     /// the call.
     closure_error_set: ErrorSet,
+
+    /// The error adaptor of the value of the closure or async block passed to the call that gives
+    /// the first spelling, such as the `.context(..)` of `retry(|| read().context(..))`.
+    value_adaptor: BoundAdaptor,
 }
 
 /// How certainly a call calls the scanned fn.
@@ -464,13 +521,13 @@ struct BoundName {
 struct NameBindings {
     closure: Option<ClosureBinding>,
     error: Option<ErrorSet>,
-    call: Option<Callee>,
+    call: Option<CallBinding>,
     is_spawned: bool,
     is_sink: bool,
     is_in_place: bool,
     builder: Option<&'static str>,
     value_origin: Option<String>,
-    err_binding_callee: Option<Callee>,
+    err_binding_call: Option<CallBinding>,
 }
 
 /// What the call that a closure is passed to tells about the closure.
@@ -483,9 +540,9 @@ struct ClosureContext {
     /// Whether the call needs the closure to return an `Option`, as `.filter_map(..)` does.
     returns_option: bool,
 
-    /// The bindings of the closure's parameter, each with the callee whose error the method passes
-    /// to the closure, as [`BodyScanner::err_param_bindings`] finds them.
-    err_param_bindings: Vec<(String, Callee)>,
+    /// Each binding of the closure's parameter, with the call whose error the method passes to the
+    /// closure, as [`BodyScanner::err_param_bindings`] finds them.
+    err_param_bindings: Vec<(String, CallBinding)>,
 }
 
 /// A nested scope around the node being visited.
@@ -505,15 +562,43 @@ struct RecordedSite {
 }
 
 /// How a `map_err` argument transforms an error.
+#[derive(Debug, Clone)]
 enum Mapper {
-    /// `Into::into`, `From::from`, `X::from`, or a closure returning its parameter converted.
-    Conversion,
+    /// A closure returning its parameter, `|e| e`.
+    Identity,
+
+    /// `Into::into`, `From::from`, `X::from`, `Box::new`, or a closure returning its parameter
+    /// converted, which converts into `target`, as [`BodyScanner::explicit_conversion`] finds it.
+    Conversion { target: Option<SymbolPath> },
 
     /// A constructor or a resolved helper that builds `errors`.
     Errors { errors: Vec<Spellings> },
 
     /// A mapper the scan can't resolve, with a `description` for messages.
     Unknown { description: String },
+}
+
+/// A call whose `Result` or error a name is bound to.
+#[derive(Debug, Clone)]
+struct CallBinding {
+    callee: Callee,
+
+    /// The error adaptor that maps the call's error before the name gets it, such as the
+    /// `.map_err(..)` of `let r = load().map_err(Error::Io);`.
+    adaptor: BoundAdaptor,
+}
+
+/// The error adaptor of a bound call, the outermost one after peeling the pass-through adaptors.
+#[derive(Debug, Clone)]
+enum BoundAdaptor {
+    /// No `.map_err(..)`, `.context(..)` or `.with_context(..)`: the error is bound unchanged.
+    None,
+
+    /// `.map_err(f)`, where `mapper` tells how `f` transforms the error.
+    MapErr { mapper: Mapper },
+
+    /// `.context(..)` or `.with_context(..)`, which wraps the error in an `anyhow::Error`.
+    Context,
 }
 
 /// Where a fallible expression leaves the fn.
@@ -543,6 +628,32 @@ impl Site {
     const fn is_try(self) -> bool {
         matches!(self, Self::Try { .. })
     }
+}
+
+/// The places that pass the binding of an `Err(binding)` pattern on, as [`forwarded_binding_sites`]
+/// finds them.
+///
+/// # Type Parameters
+///
+/// * `'expr` - The lifetime of the expression that passes the binding on.
+struct ForwardedBinding<'expr> {
+    /// The positions of the `Err` calls and anyhow macros that pass the binding on.
+    sites: Vec<Position>,
+
+    passed: PassedBinding<'expr>,
+}
+
+/// How an `Err(..)` passes a binding on.
+///
+/// # Type Parameters
+///
+/// * `'expr` - The lifetime of the expression that passes the binding on.
+enum PassedBinding<'expr> {
+    /// As the argument `arg` of `Err(arg)`, such as `binding.into()`.
+    Argument { arg: &'expr syn::Expr },
+
+    /// In an anyhow context, as `Err(binding).context(..)` and `bail!(binding)` do.
+    Context,
 }
 
 /// The `syn` visitor behind [`scan`].
@@ -575,8 +686,8 @@ struct BodyScanner<'context, 'ast> {
     /// The errors bound with `let name = <error constructor>;`, by name.
     error_bindings: HashMap<String, ErrorSet>,
 
-    /// The callees of the calls bound with `let name = <call>;`, by name.
-    call_bindings: HashMap<String, Callee>,
+    /// The calls bound with `let name = <call>;`, by name.
+    call_bindings: HashMap<String, CallBinding>,
 
     /// The names bound with `let name = spawn(..);`. `?` converts their join errors into some
     /// unknown variant of the fn's error type.
@@ -617,14 +728,18 @@ struct BodyScanner<'context, 'ast> {
     /// is already recorded.
     forwarded_sites: HashSet<Position>,
 
-    /// The callees whose error the `Err(binding)` pattern of the enclosing `match` arms and
-    /// `if let` branches binds, by binding name, such as `foo` for `e` in `Err(e) => ..` of
+    /// The calls whose error the `Err(binding)` pattern of the enclosing `match` arms and `if let`
+    /// branches binds, by binding name, such as `foo()` for the `e` of an `Err(e) => ..` arm of
     /// `match foo()`.
-    err_binding_callees: HashMap<String, Callee>,
+    err_binding_calls: HashMap<String, CallBinding>,
 
     /// The site where the value of the in-place closure or the awaited async block being visited
     /// leaves the fn, if any. `return`s in its body leave the fn there too.
     in_place_return_site: Option<Site>,
+
+    /// How the `Err(binding)` that [`Self::forward_binding`] forwards maps the binding, which the
+    /// calls of the scrutinee it classifies take unless they map their error themselves.
+    binding_mapping: Mapping,
 
     /// The opaque sites, by position. A position visited at several depths, such as one in an
     /// in-place closure, keeps the record of the shallowest depth.
@@ -654,13 +769,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
-    /// Records the obligation of a call to `callee` whose error leaves the fn at `site`:
+    /// Records the obligation of a call to `callee` whose error leaves the fn at `site`, mapped as
+    /// `mapping` tells, or as [`Self::binding_mapping`] tells if `mapping` is
+    /// [`Mapping::Unchanged`]:
     ///
     /// * A recursive call records nothing.
     /// * A possibly recursive call records only its callee, as a nested callee.
     /// * A call that passes closures building errors is a `HigherOrder` obligation.
+    /// * A call whose error is left unchanged and that has a value adaptor is recorded as mapped by
+    ///   the adaptor, as [`Self::record_bound_forward`] records it.
     /// * Any other call is a `Forward` obligation.
-    fn record_forward(&mut self, callee: Callee, site: Site) {
+    fn record_forward(&mut self, mut callee: Callee, site: Site, mapping: Mapping) {
         match callee.recursion {
             Recursion::No => {}
             Recursion::Certain => return,
@@ -672,26 +791,44 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
         }
         let position = site.position_or(callee.position);
+        let value_adaptor = std::mem::replace(&mut callee.value_adaptor, BoundAdaptor::None);
         let ErrorSet {
             errors,
             has_unknown,
             has_value,
             ..
-        } = callee.closure_error_set;
+        } = std::mem::take(&mut callee.closure_error_set);
         if has_unknown {
             self.record_opaque_error();
         }
         if has_value {
             self.record_opaque_source();
         }
+        let mapping = match mapping {
+            Mapping::Unchanged => self.binding_mapping.clone(),
+            mapping => mapping,
+        };
+        if errors.is_empty()
+            && mapping == Mapping::Unchanged
+            && !matches!(value_adaptor, BoundAdaptor::None)
+        {
+            let call_binding = CallBinding {
+                callee,
+                adaptor: value_adaptor,
+            };
+            self.record_bound_forward(call_binding, site);
+            return;
+        }
         let kind = if errors.is_empty() {
             ObligationKind::Forward {
                 callee: callee.spellings,
+                mapping,
             }
         } else {
             ObligationKind::HigherOrder {
                 callee: callee.spellings,
                 closure_errors: self.convert(errors, site.is_try()),
+                mapping,
             }
         };
         self.record(kind, position);
@@ -829,7 +966,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Records the errors that leave the fn at `position`:
     ///
     /// * Each error of `error_set` is a `Direct` obligation. If `converts` is set, it is converted
-    ///   into the fn's own error type first, as [`Self::convert`] describes.
+    ///   into the fn's own error type first, as [`Self::convert`] describes. If `explicit` is an
+    ///   explicit conversion, an error that no `From` conversion of the file respells and that
+    ///   isn't of the conversion's target type already is mapped by it.
     /// * An unknown branch is an opaque error.
     /// * A value branch, such as a variable, is an opaque source.
     /// * A literal branch is a literal error.
@@ -843,6 +982,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         error_set: ErrorSet,
         position: Position,
         converts: bool,
+        explicit: &Mapping,
     ) -> bool {
         if error_set.has_unknown {
             self.record_opaque_error();
@@ -853,8 +993,23 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if error_set.has_literal && self.relaxation_nesting == 0 {
             self.facts.has_literal_error = true;
         }
-        for error in self.convert(error_set.errors, converts) {
-            self.record(ObligationKind::Direct { error }, position);
+        for error in error_set.errors {
+            let is_of_target = match explicit {
+                Mapping::Converted {
+                    target: Some(target),
+                } => error.error_type.as_ref().is_some_and(|error_type| {
+                    self.file_index
+                        .names_same_type(&self.fn_item.scope, error_type, target)
+                }),
+                _ => false,
+            };
+            let (error, is_respelled) = self.convert_error(error, converts, false);
+            let mapping = if is_respelled || is_of_target {
+                Mapping::Unchanged
+            } else {
+                explicit.clone()
+            };
+            self.record(ObligationKind::Direct { error, mapping }, position);
         }
         error_set.has_unknown || error_set.has_value
     }
@@ -935,39 +1090,166 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
-    /// Converts errors into the fn's own error type, as `?` and `.into()` do, if `converts` is set.
-    ///
-    /// An error whose type has a `From` conversion into the own error type in the file, through an
-    /// `impl From` item or a `#[from]` field, is spelled as the variants that the conversion builds
-    /// first, and as before after them. Other errors are left as they are.
+    /// Converts errors into the fn's own error type, as `?` and `.into()` do, if `converts` is set,
+    /// as [`Self::convert_error`] describes.
     ///
     /// # Returns
     ///
     /// The converted errors.
     fn convert(&self, errors: Vec<Spellings>, converts: bool) -> Vec<Spellings> {
-        let Some(own_error_type) = self.fn_item.own_error_type.as_ref().filter(|_| converts) else {
-            return errors;
-        };
         errors
             .into_iter()
-            .map(|error| {
-                let Some(variants) = error.error_type.as_ref().and_then(|error_type| {
-                    self.file_index.convert(error_type, own_error_type.last())
-                }) else {
-                    return error;
-                };
-                let mut paths = variants;
-                for path in error.paths {
-                    if !paths.contains(&path) {
-                        paths.push(path);
-                    }
-                }
-                Spellings {
-                    paths,
-                    error_type: Some(own_error_type.clone()),
-                }
-            })
+            .map(|error| self.convert_error(error, converts, false).0)
             .collect()
+    }
+
+    /// Converts the errors that a mapper builds into the fn's own error type, as [`Self::convert`]
+    /// does, but keeps the spelling of the mapper as the primary one.
+    ///
+    /// # Returns
+    ///
+    /// The converted errors.
+    fn convert_mapped(&self, errors: Vec<Spellings>, converts: bool) -> Vec<Spellings> {
+        errors
+            .into_iter()
+            .map(|error| self.convert_error(error, converts, true).0)
+            .collect()
+    }
+
+    /// Converts `error` into the fn's own error type, as `?` and `.into()` do, if `converts` is set
+    /// and the fn isn't an `anyhow` fn.
+    ///
+    /// An error whose type has a `From` conversion into the own error type in the file, through an
+    /// `impl From` item or a `#[from]` field, is respelled: the variants that the conversion builds
+    /// come first, and the spellings from before after them, or the other way round if
+    /// `keeps_primary` is set. Other errors are left as they are.
+    ///
+    /// # Returns
+    ///
+    /// A tuple containing:
+    ///
+    /// * The converted error.
+    /// * Whether a `From` conversion of the file respelled it.
+    fn convert_error(
+        &self,
+        error: Spellings,
+        converts: bool,
+        keeps_primary: bool,
+    ) -> (Spellings, bool) {
+        let Some(own_error_type) = self
+            .fn_item
+            .own_error_type
+            .as_ref()
+            .filter(|_| converts && !self.fn_item.is_anyhow)
+        else {
+            return (error, false);
+        };
+        let Some(variants) = error
+            .error_type
+            .as_ref()
+            .and_then(|error_type| self.file_index.convert(error_type, own_error_type.last()))
+        else {
+            return (error, false);
+        };
+        let converted_from = Some(error.primary().clone());
+        let (mut paths, later) = if keeps_primary {
+            (error.paths, variants)
+        } else {
+            (variants, error.paths)
+        };
+        for path in later {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        let respelled = Spellings {
+            paths,
+            error_type: Some(own_error_type.clone()),
+            wrapper: error.wrapper,
+            converted_from,
+        };
+        (respelled, true)
+    }
+
+    /// Finds the type that `expr` converts into, if it is an explicit conversion:
+    ///
+    /// * `x.into()`, `Into::into(x)`, `From::from(x)` and `Box::new(x)` convert into the fn's own
+    ///   error type.
+    /// * `X::from(x)` converts into `X`.
+    ///
+    /// # Returns
+    ///
+    /// The conversion as a [`Mapping::Converted`], or [`None`] if `expr` isn't a conversion.
+    fn explicit_conversion(&self, expr: &syn::Expr) -> Option<Mapping> {
+        let own_error_type = || Mapping::Converted {
+            target: self.fn_item.own_error_type.clone(),
+        };
+        match peel_parens(expr) {
+            syn::Expr::MethodCall(method_call)
+                if method_call.method == "into" && method_call.args.is_empty() =>
+            {
+                Some(own_error_type())
+            }
+            syn::Expr::Call(call) if is_conversion_fn(&call.func) => {
+                let syn::Expr::Path(expr_path) = peel_parens(&call.func) else {
+                    return None;
+                };
+                self.conversion_fn_target(&self.symbol(&expr_path.path)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The conversion that the conversion fn `path` makes, as [`Self::explicit_conversion`]
+    /// describes, or [`None`] if `path` is no conversion fn.
+    fn conversion_fn_target(&self, path: &SymbolPath) -> Option<Mapping> {
+        match (path.qualifier(), path.last()) {
+            (Some("Into"), "into") | (Some("From"), "from") | (Some("Box"), "new") => {
+                Some(Mapping::Converted {
+                    target: self.fn_item.own_error_type.clone(),
+                })
+            }
+            (Some(_), "from") => Some(Mapping::Converted {
+                target: path.parent(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Finds how `passed`, the argument of an `Err(..)` that passes on a binding, maps the binding:
+    /// an explicit conversion, as [`Self::explicit_conversion`] finds it, maps it into the type it
+    /// converts into, and `.context(..)`, `.with_context(..)` and `anyhow!(..)` wrap it in an
+    /// anyhow context, looking through `.clone()`.
+    ///
+    /// # Returns
+    ///
+    /// The mapping.
+    fn passed_binding_mapping(&self, passed: &syn::Expr) -> Mapping {
+        let mut expr = passed;
+        loop {
+            let peeled = peel_await_and_parens(expr);
+            if let Some(mapping) = self.explicit_conversion(peeled) {
+                return mapping;
+            }
+            match peeled {
+                syn::Expr::MethodCall(method_call)
+                    if method_call.method == "clone" && method_call.args.is_empty() =>
+                {
+                    expr = &method_call.receiver;
+                }
+                syn::Expr::MethodCall(method_call) if is_context_method(&method_call.method) => {
+                    return Mapping::Context;
+                }
+                syn::Expr::Macro(expr_macro)
+                    if macros::kind(&expr_macro.mac) == MacroKind::Anyhow =>
+                {
+                    return Mapping::Context;
+                }
+                _ => return Mapping::Unchanged,
+            }
+        }
     }
 
     /// # Returns
@@ -1076,14 +1358,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             syn::Expr::Path(expr_path)
                 if let Some(ident) = expr_path.path.get_ident()
-                    && let Some(callee) = self.call_bindings.get(&ident.to_string()) =>
+                    && let Some(call_binding) = self.call_bindings.get(&ident.to_string()) =>
             {
-                self.record_forward(callee.clone(), site);
+                self.record_bound_forward(call_binding.clone(), site);
             }
             syn::Expr::Path(expr_path)
                 if let Some(callee) = self.callable_param_callee(&expr_path.path) =>
             {
-                self.record_forward(callee, site);
+                self.record_forward(callee, site, Mapping::Unchanged);
             }
             syn::Expr::Path(_) | syn::Expr::Field(_) => {
                 self.record_opaque_source();
@@ -1112,21 +1394,21 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// the binding of a catch-all arm such as `r => r` is bound to the call, unless an earlier arm
     /// catches every error, as [`catches_every_error`] decides.
     fn classify_match_value(&mut self, expr_match: &syn::ExprMatch, site: Site) {
-        let scrutinee_callee = self.scrutinee_callee(&expr_match.expr);
+        let scrutinee_binding = self.scrutinee_binding(&expr_match.expr);
         for (arm_index, arm) in expr_match.arms.iter().enumerate() {
             let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
             let err_bindings = self
-                .err_binding_callee(&arm.pat, &expr_match.expr)
+                .err_binding_call(&arm.pat, &expr_match.expr)
                 .into_iter()
                 .collect();
             let is_reached_by_errors =
                 !expr_match.arms[..arm_index].iter().any(catches_every_error);
             let kept_binding = catch_all_binding(&arm.pat)
                 .filter(|_| is_reached_by_errors)
-                .zip(scrutinee_callee.clone());
+                .zip(scrutinee_binding.clone());
             self.with_bound_names(bound_names, |body_scanner| {
-                if let Some((binding, callee)) = kept_binding {
-                    body_scanner.call_bindings.insert(binding, callee);
+                if let Some((binding, call_binding)) = kept_binding {
+                    body_scanner.call_bindings.insert(binding, call_binding);
                 }
                 body_scanner.with_err_bindings(err_bindings, |body_scanner| {
                     body_scanner.classify_fallible(&arm.body, site);
@@ -1162,11 +1444,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 self.record_opaque_value(expr, site, false);
             }
         } else if let Some(callee) = self.callee_of(peel_await_and_parens(expr)) {
-            self.record_forward(callee, site);
+            self.record_forward(callee, site, Mapping::Unchanged);
         } else if let Some(errors) = self.closure_value_errors(call) {
             let position = site.position_or(span::start_position(call.span()));
             for error in self.convert(errors, site.is_try()) {
-                self.record(ObligationKind::Direct { error }, position);
+                self.record(
+                    ObligationKind::Direct {
+                        error,
+                        mapping: Mapping::Unchanged,
+                    },
+                    position,
+                );
             }
         } else {
             self.record_opaque_source();
@@ -1223,6 +1511,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(ident.span()),
             recursion: Recursion::No,
             closure_error_set: ErrorSet::default(),
+            value_adaptor: BoundAdaptor::None,
         })
     }
 
@@ -1358,17 +1647,20 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * The futures of a `try_join!` are classified as the calls whose errors leave the fn. The
     ///   macro awaits an async block among them in place, as [`Self::classify_in_place_async`]
     ///   describes.
-    /// * An anyhow macro gives nothing here, since [`Visit::visit_macro`] records it.
-    /// * Any other macro is an opaque site and an opaque source at a `?` site, and nothing at a
-    ///   tail site.
+    /// * A `select!` or a `try_join!` whose tokens don't parse is an opaque site and an opaque
+    ///   source at a `?` site, and nothing at a tail site.
+    /// * A macro that [`Self::macro_callee`] names forwards the macro.
+    /// * An anyhow macro gives nothing here, since [`Visit::visit_macro`] records it, and neither
+    ///   does any other macro.
     fn classify_macro_value(&mut self, mac: &syn::Macro, site: Site) {
         let macro_kind = macros::kind(mac);
-        let macro_body = match macro_kind {
-            MacroKind::Anyhow => return,
-            MacroKind::Select | MacroKind::TryJoin => macros::parse_body(mac, macro_kind),
-            MacroKind::Generator | MacroKind::PatternTaking | MacroKind::Other => None,
-        };
-        let Some(macro_body) = macro_body else {
+        if !matches!(macro_kind, MacroKind::Select | MacroKind::TryJoin) {
+            if let Some(callee) = self.macro_callee(mac) {
+                self.record_forward(callee, site, Mapping::Unchanged);
+            }
+            return;
+        }
+        let Some(macro_body) = macros::parse_body(mac, macro_kind) else {
             if let Site::Try { question_position } = site {
                 self.record_opaque_source();
                 let name = expr_text::path_text(&mac.path);
@@ -1404,8 +1696,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   [`Self::record_helper_error`] describes.
     /// * `.map_err(f)` is classified by [`Self::classify_map_err`].
     /// * `.context(..)` and `.with_context(..)` map the receiver's error into `anyhow::Error`. On a
-    ///   receiver without a callee, they are an opaque site and an opaque source. On an `Err(..)`
-    ///   that passes on a binding whose forwarding is already recorded, they record nothing.
+    ///   receiver's callees, as [`Self::adapted_callees`] finds them. On a receiver without one,
+    ///   they are an opaque site and an opaque source. On an `Err(..)` that passes on a binding
+    ///   whose forwarding is already recorded, they record nothing.
     /// * `.and_then(f)` is classified through its receiver and through `f`.
     /// * `.or_else(f)` replaces the receiver's error, so it is classified through `f` only, whose
     ///   parameter binds the receiver's error, as [`Self::err_param_bindings`] describes.
@@ -1439,17 +1732,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
             "map_err" => self.classify_map_err(method_call, operand, site),
             "context" | "with_context" if self.is_forwarded_err_call(&method_call.receiver) => {}
             "context" | "with_context" => {
-                if let Some(callee) = self.callee_of(&method_call.receiver) {
-                    self.record(
-                        ObligationKind::Either {
-                            callee: callee.spellings,
-                            errors: vec![anyhow_error_spellings()],
-                        },
-                        site.position_or(callee.position),
-                    );
-                } else {
+                let callees = self.adapted_callees(&method_call.receiver);
+                if callees.is_empty() {
                     self.record_opaque_source();
                     self.record_opaque_value(operand, site, true);
+                }
+                for callee in callees {
+                    self.record_context_forward(callee, site);
                 }
             }
             "and_then" => {
@@ -1476,7 +1765,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 }
                 match self.callee_of(operand) {
                     Some(callee) if is_awaited && method == "collect" => {
-                        self.record_forward(callee, site);
+                        self.record_forward(callee, site, Mapping::Unchanged);
                     }
                     _ => {
                         self.record_opaque_source();
@@ -1505,7 +1794,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             }
             _ => {
                 if let Some(callee) = self.callee_of(operand) {
-                    self.record_forward(callee, site);
+                    self.record_forward(callee, site, Mapping::Unchanged);
                 }
             }
         }
@@ -1528,7 +1817,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let is_attributed = method_call.args.first().is_some_and(|arg| {
                 self.record_helper_error(arg, &error_set, site.is_try(), method_position)
             });
-            if self.record_error_set(error_set, method_position, site.is_try()) && !is_attributed {
+            if self.record_error_set(
+                error_set,
+                method_position,
+                site.is_try(),
+                &Mapping::Unchanged,
+            ) && !is_attributed
+            {
                 let origin = method_call
                     .args
                     .first()
@@ -1567,7 +1862,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 ),
             _ => false,
         };
-        if self.record_error_set(error_set, method_position, site.is_try()) && !is_attributed {
+        if self.record_error_set(
+            error_set,
+            method_position,
+            site.is_try(),
+            &Mapping::Unchanged,
+        ) && !is_attributed
+        {
             let builder = match method_call.args.first().map(peel_parens) {
                 Some(syn::Expr::Closure(_)) => "its closure".to_owned(),
                 Some(arg) => expr_text::render(arg)
@@ -1604,7 +1905,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             _ => None,
         };
         if let Some(callee) = callee {
-            self.record_forward(callee, site);
+            self.record_forward(callee, site, Mapping::Unchanged);
         } else {
             self.record_opaque_source();
             self.record_opaque_value(operand, site, false);
@@ -1620,8 +1921,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///   is untraced and binds no error.
     /// * `Ok` and `Some` wrap a value and build no error, so they are no opaque site. They are an
     ///   opaque source, as a value is.
-    /// * `Err`, given the receiver's error as `.or_else(Err)` is, forwards the callee that
-    ///   [`Self::scrutinee_callee`] finds for the receiver, as `|e| Err(e)` does. Without a callee,
+    /// * `Err`, given the receiver's error as `.or_else(Err)` is, forwards the call that
+    ///   [`Self::scrutinee_binding`] finds for the receiver, as `|e| Err(e)` does. Without a call,
     ///   it is an opaque site of the receiver's error, and an opaque source.
     ///
     /// # Returns
@@ -1667,8 +1968,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if !is_constructor_path(arg, "Err") || !passes_receiver_error(method_call, arg_index) {
             return false;
         }
-        if let Some(callee) = self.scrutinee_callee(&method_call.receiver) {
-            self.record_forward(callee, site);
+        if let Some(call_binding) = self.scrutinee_binding(&method_call.receiver) {
+            self.record_bound_forward(call_binding, site);
             return true;
         }
         self.record_opaque_source();
@@ -1716,54 +2017,53 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// Classifies `receiver.map_err(f)` by the receiver's callee and by what `f` does:
     ///
-    /// * A conversion forwards the callee.
-    /// * A constructor maps the callee's error into the errors it builds.
-    /// * An unknown mapper maps it into something unknown, an `EitherUnknown`, as
-    ///   [`Self::record_either_unknown`] records it.
-    /// * Without a callee (the receiver is a variable), constructed errors are returned directly,
-    ///   and a conversion or an unknown mapper is an opaque site of the method call `operand`. A
-    ///   conversion is also an opaque source, and an unknown mapper an opaque error. A conversion
-    ///   of an `Err(..)` value, as in `Err(e).map_err(Into::into)?`, returns the errors of the
-    ///   `Err(..)` as [`Self::classify_fallible`] finds them.
+    /// * The receiver's callee is forwarded as [`Self::record_mapped_forward`] describes. A
+    ///   receiver that is a variable bound to a call gives the call's callee, and an identity then
+    ///   forwards the call mapped as the binding maps it. An `.and_then(f)` chain forwards the
+    ///   callees of both of its sides, as [`Self::and_then_callees`] finds them.
+    /// * Without a callee (the receiver is any other variable), constructed errors are returned
+    ///   directly, and a conversion or an unknown mapper is an opaque site of the method call
+    ///   `operand`. A conversion is also an opaque source, and an unknown mapper an opaque error. A
+    ///   conversion of an `Err(..)` value, as in `Err(e).map_err(Into::into)?`, returns the errors
+    ///   of the `Err(..)` as [`Self::classify_fallible`] finds them.
     fn classify_map_err(
         &mut self,
         method_call: &syn::ExprMethodCall,
         operand: &syn::Expr,
         site: Site,
     ) {
-        let callee = self.callee_of(&method_call.receiver);
-        let mapper = method_call.args.first().map_or_else(
-            || Mapper::Unknown {
-                description: "an unparsable mapper".to_owned(),
-            },
-            |arg| self.classify_mapper(arg),
-        );
-        let method_position = span::start_position(method_call.method.span());
-        match (callee, mapper) {
-            (Some(callee), Mapper::Conversion) => self.record_forward(callee, site),
-            (Some(callee), Mapper::Errors { errors }) => self.record(
-                ObligationKind::Either {
-                    callee: callee.spellings,
-                    errors: self.convert(errors, site.is_try()),
-                },
-                site.position_or(callee.position),
-            ),
-            (
-                Some(callee),
-                Mapper::Unknown {
-                    description: mapper,
-                },
-            ) => {
-                self.record_either_unknown(
-                    callee.spellings,
-                    mapper,
-                    site.position_or(callee.position),
-                );
+        let mapper = self.map_err_mapper(method_call);
+        let and_then_callees = self.and_then_callees(&method_call.receiver);
+        if let Some(callees) = &and_then_callees
+            && !callees.is_empty()
+        {
+            for callee in callees.iter().cloned() {
+                self.record_mapped_forward(callee, mapper.clone(), site);
             }
-            (None, Mapper::Conversion) if is_err_value(&method_call.receiver) => {
+            return;
+        }
+        let callee = match and_then_callees {
+            Some(_) => None,
+            None => self.callee_of(&method_call.receiver),
+        };
+        let method_position = span::start_position(method_call.method.span());
+        if callee.is_none()
+            && let Some(call_binding) = self.bound_call(&method_call.receiver)
+        {
+            match mapper {
+                Mapper::Identity => self.record_bound_forward(call_binding, site),
+                mapper => self.record_mapped_forward(call_binding.callee, mapper, site),
+            }
+            return;
+        }
+        match (callee, mapper) {
+            (Some(callee), mapper) => self.record_mapped_forward(callee, mapper, site),
+            (None, Mapper::Identity | Mapper::Conversion { .. })
+                if is_err_value(&method_call.receiver) =>
+            {
                 self.classify_fallible(&method_call.receiver, site);
             }
-            (None, Mapper::Conversion) => {
+            (None, Mapper::Identity | Mapper::Conversion { .. }) => {
                 self.record_opaque_source();
                 self.record_opaque_value(operand, site, true);
             }
@@ -1774,12 +2074,172 @@ impl<'ast> BodyScanner<'_, 'ast> {
             (None, Mapper::Errors { errors }) => {
                 for error in self.convert(errors, site.is_try()) {
                     self.record(
-                        ObligationKind::Direct { error },
+                        ObligationKind::Direct {
+                            error,
+                            mapping: Mapping::Unchanged,
+                        },
                         site.position_or(method_position),
                     );
                 }
             }
         }
+    }
+
+    /// Records the obligation of a call to `callee` whose error leaves the fn at `site` through
+    /// `.map_err(f)`, where `mapper` tells what `f` does:
+    ///
+    /// * An identity forwards the callee, and a conversion forwards it converted into the type it
+    ///   converts into.
+    /// * A constructor maps the callee's error into the errors it builds, an `Either`.
+    /// * An unknown mapper maps it into something unknown, an `EitherUnknown`, as
+    ///   [`Self::record_either_unknown`] records it.
+    fn record_mapped_forward(&mut self, callee: Callee, mapper: Mapper, site: Site) {
+        match mapper {
+            Mapper::Identity => self.record_forward(callee, site, Mapping::Unchanged),
+            Mapper::Conversion { target } => {
+                self.record_forward(callee, site, Mapping::Converted { target });
+            }
+            Mapper::Errors { errors } => self.record(
+                ObligationKind::Either {
+                    callee: callee.spellings,
+                    errors: self.convert_mapped(errors, site.is_try()),
+                },
+                site.position_or(callee.position),
+            ),
+            Mapper::Unknown { description } => self.record_either_unknown(
+                callee.spellings,
+                description,
+                site.position_or(callee.position),
+            ),
+        }
+    }
+
+    /// Records the obligation of a call to `callee` whose error leaves the fn at `site` wrapped in
+    /// an anyhow context, also for a possibly recursive call.
+    fn record_context_forward(&mut self, callee: Callee, site: Site) {
+        let position = site.position_or(callee.position);
+        self.record(
+            ObligationKind::Forward {
+                callee: callee.spellings,
+                mapping: Mapping::Context,
+            },
+            position,
+        );
+    }
+
+    /// Records the obligation of the bound call `call_binding` whose error leaves the fn at `site`,
+    /// mapped by the binding's adaptor.
+    fn record_bound_forward(&mut self, call_binding: CallBinding, site: Site) {
+        let CallBinding { callee, adaptor } = call_binding;
+        match adaptor {
+            BoundAdaptor::None => self.record_forward(callee, site, Mapping::Unchanged),
+            BoundAdaptor::MapErr { mapper } => self.record_mapped_forward(callee, mapper, site),
+            BoundAdaptor::Context => self.record_context_forward(callee, site),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// How the argument of `method_call`, a `.map_err(..)`, transforms an error.
+    fn map_err_mapper(&self, method_call: &syn::ExprMethodCall) -> Mapper {
+        method_call.args.first().map_or_else(
+            || Mapper::Unknown {
+                description: "an unparsable mapper".to_owned(),
+            },
+            |arg| self.classify_mapper(arg),
+        )
+    }
+
+    /// # Returns
+    ///
+    /// The binding of the call `expr`, with its callee as [`Self::callee_of`] finds it and its
+    /// error adaptor as [`Self::bound_adaptor`] finds it, or [`None`] if the scan can't name its
+    /// callee.
+    fn call_binding_of(&self, expr: &syn::Expr) -> Option<CallBinding> {
+        let callee = self.callee_of(expr)?;
+        Some(CallBinding {
+            callee,
+            adaptor: self.bound_adaptor(expr),
+        })
+    }
+
+    /// # Returns
+    ///
+    /// The error adaptor of the call `expr`: its outermost `.map_err(..)`, `.context(..)` or
+    /// `.with_context(..)`, after peeling `.await`, parentheses and the pass-through adaptors such
+    /// as `.map(..)`.
+    fn bound_adaptor(&self, mut expr: &syn::Expr) -> BoundAdaptor {
+        loop {
+            let syn::Expr::MethodCall(method_call) = peel_await_and_parens(expr) else {
+                return BoundAdaptor::None;
+            };
+            if method_call.method == "map_err" {
+                return BoundAdaptor::MapErr {
+                    mapper: self.map_err_mapper(method_call),
+                };
+            }
+            if is_context_method(&method_call.method) {
+                return BoundAdaptor::Context;
+            }
+            if !known_apis::PASS_THROUGH_METHODS.contains(&method_call.method.to_string().as_str())
+            {
+                return BoundAdaptor::None;
+            }
+            expr = &method_call.receiver;
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The callees whose errors an error adaptor on `receiver` maps: those of both sides of an
+    /// `.and_then(f)` chain, as [`Self::and_then_callees`] finds them, or else the callee of
+    /// `receiver` or of the call that `receiver` is a variable bound to.
+    fn adapted_callees(&self, receiver: &syn::Expr) -> Vec<Callee> {
+        if let Some(callees) = self.and_then_callees(receiver) {
+            return callees;
+        }
+        self.callee_of(receiver)
+            .or_else(|| {
+                self.bound_call(receiver)
+                    .map(|call_binding| call_binding.callee)
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The callees of both sides of `expr` if it is an `.and_then(f)` chain, after peeling the
+    /// error adaptors that [`peel_error_adaptors`] peels: the receiver's, as
+    /// [`Self::adapted_callees`] finds them, and the callee of `f`'s value or of the fn path `f`.
+    /// It is [`None`] if `expr` isn't such a chain.
+    fn and_then_callees(&self, expr: &syn::Expr) -> Option<Vec<Callee>> {
+        let syn::Expr::MethodCall(method_call) = peel_error_adaptors(expr) else {
+            return None;
+        };
+        if method_call.method != "and_then" {
+            return None;
+        }
+        let mut callees = self.adapted_callees(&method_call.receiver);
+        let chained = match method_call.args.first().map(peel_references) {
+            Some(syn::Expr::Closure(closure)) => self.callee_of(closure_result(closure)),
+            Some(syn::Expr::Path(expr_path)) => self.path_callee(&expr_path.path),
+            _ => None,
+        };
+        callees.extend(chained);
+        Some(callees)
+    }
+
+    /// # Returns
+    ///
+    /// The binding of `expr` if it is a variable bound to a call, after peeling the error adaptors
+    /// that [`peel_error_adaptors`] peels, or [`None`] otherwise.
+    fn bound_call(&self, expr: &syn::Expr) -> Option<CallBinding> {
+        let syn::Expr::Path(expr_path) = peel_error_adaptors(expr) else {
+            return None;
+        };
+        let ident = expr_path.path.get_ident()?;
+        self.call_bindings.get(&ident.to_string()).cloned()
     }
 
     /// Classifies the value of `inner?`, the expression `expr` whose value leaves the fn at `site`:
@@ -1804,7 +2264,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             return;
         }
         if let Some(callee) = timed_out_call.and_then(|future| self.callee_of(future)) {
-            self.record_forward(callee, site);
+            self.record_forward(callee, site, Mapping::Unchanged);
             return;
         }
         if site.is_try() {
@@ -1835,8 +2295,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.record_opaque(position, site, false, self.describe(expr, site, &origin));
     }
 
-    /// Finds the callee of a call or method call, after peeling `.await`, parentheses and the
-    /// adaptors that [`peel_error_adaptors`] peels.
+    /// Finds the callee of a call, a method call or a macro, after peeling `.await`, parentheses
+    /// and the adaptors that [`peel_error_adaptors`] peels.
     ///
     /// * The receiver of an adaptor gives the callee, so `load(key).context(..)` and
     ///   `load(key).map_err(Error::Wrap)` give the callee of `load`.
@@ -1855,12 +2315,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// * A call that runs a closure in place, as [`in_place_closure`] finds it, gives the callee of
     ///   the closure's value, so `std::thread::scope(|_| load())` gives the callee of `load`.
     /// * A call that passes callables is completed by [`Self::with_callable_args`].
+    /// * A macro gives the callee of [`Self::macro_callee`].
     ///
     /// # Returns
     ///
     /// The callee, or [`None`] if `expr` isn't a call, calls something other than a path (such as a
-    /// field), calls a value method such as `.expect(..)`, or runs a closure in place whose value
-    /// has no callee.
+    /// field), calls a value method such as `.expect(..)`, runs a closure in place whose value has
+    /// no callee, or is a macro that [`Self::macro_callee`] doesn't name.
     fn callee_of(&self, expr: &syn::Expr) -> Option<Callee> {
         match peel_error_adaptors(expr) {
             syn::Expr::Call(call) => {
@@ -1885,6 +2346,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 let callee = self.path_callee(&expr_path.path)?;
                 Some(self.with_callable_args(callee, &call.args))
             }
+            syn::Expr::Macro(expr_macro) => self.macro_callee(&expr_macro.mac),
             syn::Expr::MethodCall(method_call) => {
                 let method = method_call.method.to_string();
                 if method == "block_on" && method_call.args.len() == 1 {
@@ -1917,11 +2379,32 @@ impl<'ast> BodyScanner<'_, 'ast> {
                     position: span::start_position(method_call.method.span()),
                     recursion,
                     closure_error_set: ErrorSet::default(),
+                    value_adaptor: BoundAdaptor::None,
                 };
                 Some(self.with_callable_args(callee, &method_call.args))
             }
             _ => None,
         }
+    }
+
+    /// # Returns
+    ///
+    /// The callee of the macro `mac`, spelled as its path with `!`, such as `write!`, or [`None`]
+    /// if `mac` is a macro that the scan handles in its own way: an anyhow macro, `select!`,
+    /// `try_join!`, a generator macro, a pattern-taking macro or a diverging macro.
+    fn macro_callee(&self, mac: &syn::Macro) -> Option<Callee> {
+        if macros::kind(mac) != MacroKind::Other {
+            return None;
+        }
+        let symbol_path = SymbolPath::from_macro_path(&mac.path)?;
+        let last_segment = mac.path.segments.last()?;
+        Some(Callee {
+            spellings: Spellings::new(self.fn_item.scope.normalize(symbol_path)),
+            position: span::start_position(last_segment.ident.span()),
+            recursion: Recursion::No,
+            closure_error_set: ErrorSet::default(),
+            value_adaptor: BoundAdaptor::None,
+        })
     }
 
     /// # Returns
@@ -1946,7 +2429,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// * The callees of the closures' and async blocks' values and the callable paths become the
     ///   callee's first spellings, so `get_or_try_init(Self::init)` is spelled `Self::init` first
-    ///   and `get_or_try_init` second.
+    ///   and `get_or_try_init` second. The error adaptor of the value whose callee comes first is
+    ///   the callee's value adaptor. A value that is a macro, such as the `tokio::join!(..)` of
+    ///   `timeout(d, async { tokio::join!(..) })`, need not be a `Result`, so it gives no spelling.
     /// * The errors that the closures and async blocks build and return make up the callee's
     ///   closure error set.
     ///
@@ -1959,18 +2444,30 @@ impl<'ast> BodyScanner<'_, 'ast> {
         args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
     ) -> Callee {
         let mut leading_paths: Vec<SymbolPath> = Vec::new();
+        let mut value_adaptor = BoundAdaptor::None;
         for arg in args {
             if let syn::Expr::Closure(closure) = peel_references(arg) {
-                if let Some(value_callee) = self.callee_of(closure_result(closure)) {
+                let value = closure_result(closure);
+                if !is_macro(value)
+                    && let Some(value_callee) = self.callee_of(value)
+                {
+                    if leading_paths.is_empty() {
+                        value_adaptor = self.bound_adaptor(value);
+                    }
                     leading_paths.extend(value_callee.spellings.paths);
                 }
                 callee
                     .closure_error_set
                     .union(self.closure_error_set(&closure.body));
             } else if let syn::Expr::Async(expr_async) = peel_references(arg) {
-                if let Some(value_callee) = block_tail(&expr_async.block)
-                    .and_then(|tail| self.callee_of(peel_block_tail(tail)))
+                let value = block_tail(&expr_async.block).map(peel_block_tail);
+                if let Some(value) = value
+                    && !is_macro(value)
+                    && let Some(value_callee) = self.callee_of(value)
                 {
+                    if leading_paths.is_empty() {
+                        value_adaptor = self.bound_adaptor(value);
+                    }
                     leading_paths.extend(value_callee.spellings.paths);
                 }
                 callee
@@ -1986,6 +2483,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 spellings.push(path);
             }
             callee.spellings = spellings;
+            callee.value_adaptor = value_adaptor;
         }
         callee
     }
@@ -2081,7 +2579,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                             errors,
                             ..ErrorSet::default()
                         },
-                        Mapper::Conversion => ErrorSet::default(),
+                        Mapper::Identity | Mapper::Conversion { .. } => ErrorSet::default(),
                         Mapper::Unknown { .. } => ErrorSet::unknown(),
                     },
                     _ => ErrorSet::default(),
@@ -2182,7 +2680,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let Some(callee) = callee else {
             return false;
         };
-        self.record_forward(callee, site);
+        self.record_forward(callee, site, Mapping::Unchanged);
         true
     }
 
@@ -2272,6 +2770,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             position: span::start_position(last_segment.ident.span()),
             recursion,
             closure_error_set: ErrorSet::default(),
+            value_adaptor: BoundAdaptor::None,
         })
     }
 
@@ -2421,7 +2920,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Classifies a call to `path` with `args`, an error constructor or a helper:
     ///
     /// * An upper camel case last segment is that tuple variant. If its only argument is itself a
-    ///   variant, the inner variant is the primary spelling and the tuple variant an alternative.
+    ///   variant, the inner variant is the primary spelling and the tuple variant an alternative
+    ///   and its wrapper.
     /// * `T::ctor` with an upper camel case `T` other than a name of `Self` is the type `T`, with
     ///   `T::Ctor` in upper camel case and `T::ctor` itself as alternative spellings.
     /// * Anything else is resolved as a helper if `allow_helpers` is set, and is unknown otherwise.
@@ -2449,6 +2949,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             for mut error in inner_errors {
                 error.push(path.clone());
                 error.error_type.clone_from(&error_type);
+                error.wrapper = Some(path.clone());
                 error_set.union(ErrorSet::single(error));
             }
             return error_set;
@@ -2543,7 +3044,8 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
-    /// Classifies the argument of `.map_err(..)` or `.ok_or_else(..)`.
+    /// Classifies the argument of `.map_err(..)` or `.ok_or_else(..)`. A fn path qualified by a
+    /// module, such as `other::helper`, is a mapper the scan can't resolve.
     ///
     /// # Returns
     ///
@@ -2556,14 +3058,17 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         description: "an unknown mapper".to_owned(),
                     };
                 };
-                let is_conversion = matches!(
-                    (path.qualifier(), path.last()),
-                    (Some("Into"), "into") | (Some(_), "from") | (Some("Box"), "new")
-                );
-                if is_conversion {
-                    return Mapper::Conversion;
+                if let Some(Mapping::Converted { target }) = self.conversion_fn_target(&path) {
+                    return Mapper::Conversion { target };
                 }
                 let description = format!("`{path}`");
+                if path
+                    .qualifier()
+                    .is_some_and(|qualifier| !is_upper_camel_case(qualifier))
+                    && !is_upper_camel_case(path.last())
+                {
+                    return Mapper::Unknown { description };
+                }
                 self.classify_constructor(path, &syn::punctuated::Punctuated::new(), true)
                     .into_resolved_errors()
                     .map_or(Mapper::Unknown { description }, |errors| Mapper::Errors {
@@ -2575,7 +3080,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 if let Some(parameter) = closure_parameter(closure)
                     && is_conversion_of(body, &parameter)
                 {
-                    return Mapper::Conversion;
+                    return match self.explicit_conversion(body) {
+                        Some(Mapping::Converted { target }) => Mapper::Conversion { target },
+                        _ => Mapper::Identity,
+                    };
                 }
                 self.classify_error(body, true)
                     .into_resolved_errors()
@@ -2597,9 +3105,14 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// * The binding of an `Err(binding)` pattern of a call forwards the call, also under a
     ///   conversion or `.clone()`, such as the `e` of `Err(e)` in an arm of a `match` on `load()`
-    ///   or of `let Err(e) = load() else { .. };`. An anyhow context of it, such as
-    ///   `Err(e.context(..))`, maps the call's error into `anyhow::Error`, and any other method of
-    ///   it, such as `Err(e.in_archive(..))`, maps it into something unknown, an `EitherUnknown`.
+    ///   or of `let Err(e) = load() else { .. };`. A conversion of it maps the call's error as
+    ///   [`Self::passed_binding_mapping`] finds, and the binding passed on unchanged keeps the
+    ///   mapping of the call's error adaptor, as in `let Err(e) = load().map_err(Error::Io)`. An
+    ///   anyhow context of it, such as `Err(e.context(..))`, wraps the call's error in an anyhow
+    ///   context, and any other method of it, such as `Err(e.in_archive(..))`, maps it into
+    ///   something unknown, an `EitherUnknown`.
+    /// * A variant or struct built from such a binding, such as `Err(Error::Load(e))`, maps the
+    ///   call's error into the errors it builds, an `Either`, if they are known.
     /// * The errors its argument classifies to are returned directly. They are converted into the
     ///   fn's own error type when the argument is converted, or when `site` is a `?`.
     /// * The errors that a helper call such as `Err(self.classify(error))` or
@@ -2626,8 +3139,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
             self.record_opaque(position, site, true, "`Err()` returns no error".to_owned());
             return;
         };
-        if let Some(callee) = self.err_binding_callee_of(arg) {
-            self.record_forward(callee, site);
+        if let Some(call_binding) = self.err_binding_of(arg) {
+            match self.passed_binding_mapping(arg) {
+                Mapping::Unchanged => self.record_bound_forward(call_binding, site),
+                mapping => self.record_forward(call_binding.callee, site, mapping),
+            }
             return;
         }
         if let syn::Expr::MethodCall(method_call) = peel_conversions(arg)
@@ -2635,22 +3151,34 @@ impl<'ast> BodyScanner<'_, 'ast> {
         {
             let position = site.position_or(callee.position);
             if is_context_method(&method_call.method) {
-                self.record(
-                    ObligationKind::Either {
-                        callee: callee.spellings,
-                        errors: vec![anyhow_error_spellings()],
-                    },
-                    position,
-                );
+                self.record_context_forward(callee, site);
             } else {
                 let mapper = format!("`.{}(..)`", method_call.method);
                 self.record_either_unknown(callee.spellings, mapper, position);
             }
             return;
         }
+        if let Some(callee) = self.wrapped_err_binding_callee(arg) {
+            let errors = self
+                .classify_error(arg, true)
+                .into_resolved_errors()
+                .unwrap_or_default();
+            if !errors.is_empty() {
+                let errors = self.convert_mapped(errors, is_conversion(arg) || site.is_try());
+                self.record(
+                    ObligationKind::Either {
+                        callee: callee.spellings,
+                        errors,
+                    },
+                    site.position_or(callee.position),
+                );
+                return;
+            }
+        }
         let mut error_set = self.classify_error(arg, true);
         let passed_params = std::mem::take(&mut error_set.passed_params);
         self.record_passed_arguments(arg, &passed_params, position);
+        let explicit = self.explicit_conversion(arg).unwrap_or(Mapping::Unchanged);
         let converts = is_conversion(arg) || site.is_try();
         let is_converted_value = error_set.errors.is_empty()
             && !error_set.has_unknown
@@ -2664,7 +3192,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 self.record_opaque_source();
             }
             let is_attributed = self.record_helper_error(arg, &error_set, converts, position);
-            self.record_error_set(error_set, position, converts) && !is_attributed
+            self.record_error_set(error_set, position, converts, &explicit) && !is_attributed
         };
         if is_unattributed {
             let shown = expr_text::render(arg)
@@ -2723,7 +3251,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             let callee =
                 argument.and_then(|argument| self.err_binding_callee_of(peel_references(argument)));
             if let Some(callee) = callee {
-                self.record_forward(callee, self.return_site());
+                self.record_forward(callee, self.return_site(), Mapping::Unchanged);
             } else {
                 self.record_opaque_source();
                 let origin = argument
@@ -2754,35 +3282,65 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// # Returns
     ///
-    /// The callee whose error an enclosing `Err(binding)` pattern binds to `expr`, after peeling
-    /// conversions and `.clone()`, or [`None`] if `expr` isn't such a binding.
-    fn err_binding_callee_of(&self, expr: &syn::Expr) -> Option<Callee> {
-        let syn::Expr::Path(expr_path) = peel_clones(expr) else {
-            return None;
+    /// The callee whose error an enclosing `Err(binding)` pattern binds to an argument of the
+    /// variant or the struct that `wrapping` builds, after peeling conversions, such as `load` for
+    /// `Error::Load(e)` in an `Err(e)` arm of a `match` on `load()`, or [`None`] if `wrapping`
+    /// doesn't build one from such a binding.
+    fn wrapped_err_binding_callee(&self, wrapping: &syn::Expr) -> Option<Callee> {
+        let wrapped_args: Vec<&syn::Expr> = match peel_conversions(wrapping) {
+            syn::Expr::Call(built)
+                if call_path_last(built).is_some_and(|last| is_upper_camel_case(&last)) =>
+            {
+                built.args.iter().collect()
+            }
+            syn::Expr::Struct(built) => built.fields.iter().map(|field| &field.expr).collect(),
+            _ => return None,
         };
-        let ident = expr_path.path.get_ident()?;
-        self.err_binding_callees.get(&ident.to_string()).cloned()
+        wrapped_args
+            .into_iter()
+            .find_map(|arg| self.err_binding_callee_of(arg))
     }
 
     /// # Returns
     ///
-    /// The binding of an `Err(binding)` `pat` matched against `scrutinee`, with the callee whose
-    /// error it binds, or [`None`] if `pat` isn't such a pattern or [`Self::scrutinee_callee`]
-    /// finds no callee.
-    fn err_binding_callee(
+    /// The callee whose error an enclosing `Err(binding)` pattern binds to `expr`, as
+    /// [`Self::err_binding_of`] finds it, or [`None`] if `expr` isn't such a binding.
+    fn err_binding_callee_of(&self, expr: &syn::Expr) -> Option<Callee> {
+        self.err_binding_of(expr)
+            .map(|call_binding| call_binding.callee)
+    }
+
+    /// # Returns
+    ///
+    /// The call whose error an enclosing `Err(binding)` pattern binds to `expr`, after peeling
+    /// conversions and `.clone()`, or [`None`] if `expr` isn't such a binding.
+    fn err_binding_of(&self, expr: &syn::Expr) -> Option<CallBinding> {
+        let syn::Expr::Path(expr_path) = peel_clones(expr) else {
+            return None;
+        };
+        let ident = expr_path.path.get_ident()?;
+        self.err_binding_calls.get(&ident.to_string()).cloned()
+    }
+
+    /// # Returns
+    ///
+    /// The binding of an `Err(binding)` `pat` matched against `scrutinee`, with the call whose
+    /// error it binds, or [`None`] if `pat` isn't such a pattern or [`Self::scrutinee_binding`]
+    /// finds no call.
+    fn err_binding_call(
         &self,
         pat: &syn::Pat,
         scrutinee: &syn::Expr,
-    ) -> Option<(String, Callee)> {
+    ) -> Option<(String, CallBinding)> {
         let binding = err_binding(pat)?;
-        let callee = self.scrutinee_callee(scrutinee)?;
-        Some((binding, callee))
+        let call_binding = self.scrutinee_binding(scrutinee)?;
+        Some((binding, call_binding))
     }
 
-    /// Finds the callee of the scrutinee of `expr` if `expr` is a `match` whose value is a binding
-    /// of its scrutinee, unchanged: at least one arm returns the name that `kept_binding` finds in
-    /// its pattern, no arm before it catches every error, as [`catches_every_error`] decides, and
-    /// every other arm diverges. Examples:
+    /// Finds the scrutinee's call if `expr` is a `match` whose value is a binding of its scrutinee,
+    /// unchanged: at least one arm returns the name that `kept_binding` finds in its pattern, no
+    /// arm before it catches every error, as [`catches_every_error`] decides, and every other arm
+    /// diverges. Examples:
     ///
     /// * `match load() { Err(e @ Error::Fatal) => return Err(e), r => r }` keeps the `Result`, with
     ///   [`catch_all_binding`] as `kept_binding`.
@@ -2791,13 +3349,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// # Returns
     ///
-    /// The callee, or [`None`] if `expr` isn't such a `match` or [`Self::scrutinee_callee`] finds
-    /// no callee.
-    fn kept_binding_match_callee(
+    /// The call, or [`None`] if `expr` isn't such a `match` or [`Self::scrutinee_binding`] finds no
+    /// call.
+    fn kept_binding_match_call(
         &self,
         expr: &syn::Expr,
         kept_binding: fn(&syn::Pat) -> Option<String>,
-    ) -> Option<Callee> {
+    ) -> Option<CallBinding> {
         let syn::Expr::Match(expr_match) = peel_parens(expr) else {
             return None;
         };
@@ -2819,7 +3377,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         if !has_kept_arm {
             return None;
         }
-        self.scrutinee_callee(&expr_match.expr)
+        self.scrutinee_binding(&expr_match.expr)
     }
 
     /// Finds the expression whose `Result` the scrutinee `scrutinee` of a `match`, `if let` or
@@ -2850,27 +3408,36 @@ impl<'ast> BodyScanner<'_, 'ast> {
 
     /// # Returns
     ///
-    /// The callee of the expression that [`Self::forwarding_scrutinee`] finds for `scrutinee`, or
-    /// [`None`] if it finds none or the scan can't name its callee.
+    /// The callee of the call that [`Self::scrutinee_binding`] finds for `scrutinee`, or [`None`]
+    /// if it finds none.
     fn scrutinee_callee(&self, scrutinee: &syn::Expr) -> Option<Callee> {
+        self.scrutinee_binding(scrutinee)
+            .map(|call_binding| call_binding.callee)
+    }
+
+    /// # Returns
+    ///
+    /// The call of the expression that [`Self::forwarding_scrutinee`] finds for `scrutinee`, with
+    /// its error adaptor, or [`None`] if it finds none or the scan can't name its callee.
+    fn scrutinee_binding(&self, scrutinee: &syn::Expr) -> Option<CallBinding> {
         let forwarding = self.forwarding_scrutinee(scrutinee)?;
         match forwarding {
             syn::Expr::Path(expr_path) => {
                 let ident = expr_path.path.get_ident()?;
                 self.call_bindings.get(&ident.to_string()).cloned()
             }
-            _ => self.callee_of(forwarding),
+            _ => self.call_binding_of(forwarding),
         }
     }
 
     /// # Returns
     ///
-    /// The bindings of the `Err(binding)` patterns of `expr_if`'s `let` expressions, with the
-    /// callees whose errors they bind, as [`Self::err_binding_callee`] finds them.
-    fn if_let_err_bindings(&self, expr_if: &syn::ExprIf) -> Vec<(String, Callee)> {
+    /// The bindings of the `Err(binding)` patterns of `expr_if`'s `let` expressions, with the calls
+    /// whose errors they bind, as [`Self::err_binding_call`] finds them.
+    fn if_let_err_bindings(&self, expr_if: &syn::ExprIf) -> Vec<(String, CallBinding)> {
         let_chain(&expr_if.cond)
             .into_iter()
-            .filter_map(|expr_let| self.err_binding_callee(&expr_let.pat, &expr_let.expr))
+            .filter_map(|expr_let| self.err_binding_call(&expr_let.pat, &expr_let.expr))
             .collect()
     }
 
@@ -2884,13 +3451,13 @@ impl<'ast> BodyScanner<'_, 'ast> {
     ///
     /// The binding with the callee, or nothing if the method passes no error to that argument, as
     /// [`passes_receiver_error`] decides, the argument isn't a closure with one plain parameter, a
-    /// `let` of the closure's body binds the parameter's name again, or [`Self::scrutinee_callee`]
+    /// `let` of the closure's body binds the parameter's name again, or [`Self::scrutinee_binding`]
     /// finds no callee for the receiver.
     fn err_param_bindings(
         &self,
         method_call: &syn::ExprMethodCall,
         arg_index: usize,
-    ) -> Vec<(String, Callee)> {
+    ) -> Vec<(String, CallBinding)> {
         if !passes_receiver_error(method_call, arg_index) {
             return Vec::new();
         }
@@ -2901,30 +3468,30 @@ impl<'ast> BodyScanner<'_, 'ast> {
         };
         closure_parameter(closure)
             .filter(|binding| !let_bound_names(&closure.body).contains(binding))
-            .zip(self.scrutinee_callee(&method_call.receiver))
+            .zip(self.scrutinee_binding(&method_call.receiver))
             .into_iter()
             .collect()
     }
 
-    /// Runs `visit` with `err_bindings` as the callees of their `Err(binding)` patterns, and
-    /// restores the earlier callees of the same names afterwards.
+    /// Runs `visit` with `err_bindings` as the calls of their `Err(binding)` patterns, and restores
+    /// the earlier calls of the same names afterwards.
     fn with_err_bindings(
         &mut self,
-        err_bindings: Vec<(String, Callee)>,
+        err_bindings: Vec<(String, CallBinding)>,
         visit: impl FnOnce(&mut Self),
     ) {
-        let shadowed: Vec<(String, Option<Callee>)> = err_bindings
+        let shadowed: Vec<(String, Option<CallBinding>)> = err_bindings
             .into_iter()
-            .map(|(binding, callee)| {
-                let earlier = self.err_binding_callees.insert(binding.clone(), callee);
+            .map(|(binding, call_binding)| {
+                let earlier = self.err_binding_calls.insert(binding.clone(), call_binding);
                 (binding, earlier)
             })
             .collect();
         visit(self);
         for (binding, earlier) in shadowed.into_iter().rev() {
             match earlier {
-                Some(callee) => self.err_binding_callees.insert(binding, callee),
-                None => self.err_binding_callees.remove(&binding),
+                Some(call_binding) => self.err_binding_calls.insert(binding, call_binding),
+                None => self.err_binding_calls.remove(&binding),
             };
         }
     }
@@ -3023,7 +3590,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
             is_in_place: self.in_place_bindings.remove(name),
             builder: self.builder_bindings.remove(name),
             value_origin: self.value_origins.remove(name),
-            err_binding_callee: self.err_binding_callees.remove(name),
+            err_binding_call: self.err_binding_calls.remove(name),
         }
     }
 
@@ -3035,9 +3602,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
         restore_binding(&mut self.builder_bindings, &name, bindings.builder);
         restore_binding(&mut self.value_origins, &name, bindings.value_origin);
         restore_binding(
-            &mut self.err_binding_callees,
+            &mut self.err_binding_calls,
             &name,
-            bindings.err_binding_callee,
+            bindings.err_binding_call,
         );
         if bindings.is_spawned {
             self.spawned_bindings.insert(name.clone());
@@ -3207,22 +3774,34 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
     }
 
-    /// Forwards `scrutinee` like a tail value when `forwarded_sites` finds the places that pass
-    /// `binding` on unchanged, which then record nothing themselves. A scrutinee whose callee the
+    /// Forwards `scrutinee` like a tail value when `forwarded` finds the places that pass `binding`
+    /// on, which then record nothing themselves. The calls of the scrutinee are mapped as the place
+    /// maps the binding, as [`Self::passed_binding_mapping`] finds it. A scrutinee whose callee the
     /// scan can't name forwards nothing, so those places are opaque sites.
-    fn forward_binding(
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'expr` - The lifetime of the expression that passes the binding on.
+    fn forward_binding<'expr>(
         &mut self,
         scrutinee: &syn::Expr,
         binding: &str,
-        forwarded_sites: impl FnOnce(&str) -> Option<Vec<Position>>,
+        forwarded: impl FnOnce(&str) -> Option<ForwardedBinding<'expr>>,
     ) {
         if self.scrutinee_callee(scrutinee).is_none() {
             return;
         }
-        if let Some(sites) = forwarded_sites(binding) {
-            self.forwarded_sites.extend(sites);
-            self.classify_fallible(scrutinee, self.return_site());
-        }
+        let Some(forwarded_binding) = forwarded(binding) else {
+            return;
+        };
+        self.forwarded_sites.extend(forwarded_binding.sites);
+        let mapping = match forwarded_binding.passed {
+            PassedBinding::Argument { arg } => self.passed_binding_mapping(arg),
+            PassedBinding::Context => Mapping::Context,
+        };
+        let outer_mapping = std::mem::replace(&mut self.binding_mapping, mapping);
+        self.classify_fallible(scrutinee, self.return_site());
+        self.binding_mapping = outer_mapping;
     }
 
     /// Records that the `Err(wrapping)` at `position` wraps the error of `scrutinee`'s callee, such
@@ -3239,7 +3818,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         self.record(
             ObligationKind::Either {
                 callee: callee.spellings,
-                errors: self.convert(
+                errors: self.convert_mapped(
                     errors,
                     is_conversion(wrapping) || self.return_site().is_try(),
                 ),
@@ -3311,31 +3890,32 @@ impl<'ast> BodyScanner<'_, 'ast> {
     /// Records the binding of `name` with `let name = init;`, or with `let name: T = init;` if
     /// `is_typed` is set, to the call whose `Result` or error `init` passes on, if there is one:
     ///
-    /// * A call binds `name` to the call, unless it is a sink call, such as `.collect()`, and
+    /// * A call binds `name` to the call, with the error adaptor that maps the call's error, such
+    ///   as `.map_err(..)` or `.context(..)`, unless it is a sink call, such as `.collect()`, and
     ///   `is_typed` is set. A sink call is also recorded in [`Self::sink_bindings`].
     /// * A variable bound to a call other than a sink call, such as `r` in `let s = r;`, binds
     ///   `name` to the call too.
-    /// * A `match` that passes a call's `Result` or error on, as
-    ///   [`Self::kept_binding_match_callee`] finds it, binds `name` to the call or to its error.
+    /// * A `match` that passes a call's `Result` or error on, as [`Self::kept_binding_match_call`]
+    ///   finds it, binds `name` to the call or to its error.
     fn record_call_binding(&mut self, name: String, init: &syn::Expr, is_typed: bool) {
         if is_call(init)
             && !(is_typed && is_sink_call(init))
-            && let Some(callee) = self.callee_of(init)
+            && let Some(call_binding) = self.call_binding_of(init)
         {
             if is_sink_call(init) {
                 self.sink_bindings.insert(name.clone());
             }
-            self.call_bindings.insert(name, callee);
+            self.call_bindings.insert(name, call_binding);
         } else if let syn::Expr::Path(expr_path) = init
             && let Some(ident) = expr_path.path.get_ident()
             && !self.sink_bindings.contains(&ident.to_string())
-            && let Some(callee) = self.call_bindings.get(&ident.to_string()).cloned()
+            && let Some(call_binding) = self.call_bindings.get(&ident.to_string()).cloned()
         {
-            self.call_bindings.insert(name, callee);
-        } else if let Some(callee) = self.kept_binding_match_callee(init, catch_all_binding) {
-            self.call_bindings.insert(name, callee);
-        } else if let Some(callee) = self.kept_binding_match_callee(init, err_binding) {
-            self.err_binding_callees.insert(name, callee);
+            self.call_bindings.insert(name, call_binding);
+        } else if let Some(call_binding) = self.kept_binding_match_call(init, catch_all_binding) {
+            self.call_bindings.insert(name, call_binding);
+        } else if let Some(call_binding) = self.kept_binding_match_call(init, err_binding) {
+            self.err_binding_calls.insert(name, call_binding);
         }
     }
 
@@ -3375,6 +3955,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                         .then(|| value_error_set.into_resolved_errors())
                         .flatten(),
                 };
+                self.facts.closure_names.insert(name.clone());
                 self.closure_bindings.insert(name, closure_binding);
             } else if let Some(builder_type) = self.builder_type(init) {
                 self.builder_bindings.insert(name, builder_type);
@@ -3388,7 +3969,11 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 };
                 self.error_bindings.insert(name.clone(), error_set);
                 if let Some(callee) = self.constructor_call_callee(local_init) {
-                    self.call_bindings.insert(name, callee);
+                    let call_binding = CallBinding {
+                        callee,
+                        adaptor: BoundAdaptor::None,
+                    };
+                    self.call_bindings.insert(name, call_binding);
                 }
             } else if self.helper_callee(init).is_some()
                 && let Some(errors) = self.classify_error(init, true).into_resolved_errors()
@@ -3426,10 +4011,10 @@ impl<'ast> BodyScanner<'_, 'ast> {
             .collect();
         if let Some(local_init) = &local.init
             && local_init.diverge.is_some()
-            && let Some((binding, callee)) =
-                self.err_binding_callee(peel_pat_type(&local.pat), &local_init.expr)
+            && let Some((binding, call_binding)) =
+                self.err_binding_call(peel_pat_type(&local.pat), &local_init.expr)
         {
-            self.err_binding_callees.insert(binding, callee);
+            self.err_binding_calls.insert(binding, call_binding);
         }
         replaced
     }
@@ -3629,7 +4214,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         for arm in &expr_match.arms {
             let bound_names = self.pattern_bound_names(&arm.pat, &expr_match.expr);
             let err_bindings = self
-                .err_binding_callee(&arm.pat, &expr_match.expr)
+                .err_binding_call(&arm.pat, &expr_match.expr)
                 .into_iter()
                 .collect();
             self.with_bound_names(bound_names, |body_scanner| {
@@ -3660,16 +4245,9 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         }
     }
 
-    /// Records the path as a mention, and the type `X` of an `X::from` path as a conversion target.
+    /// Records the path as a mention.
     fn visit_expr_path(&mut self, expr_path: &'node syn::ExprPath) {
         if let Some(path) = self.symbol(&expr_path.path) {
-            if path.last() == "from"
-                && let Some(qualifier) = path.qualifier()
-                && is_upper_camel_case(qualifier)
-                && !self.fn_item.scope.is_self_name(qualifier)
-            {
-                self.facts.conversion_targets.insert(qualifier.to_owned());
-            }
             self.facts.mentions.insert(path);
         }
         syn::visit::visit_expr_path(self, expr_path);
@@ -3702,6 +4280,11 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
 
     fn visit_macro(&mut self, mac: &'node syn::Macro) {
         let macro_kind = macros::kind(mac);
+        if let Some(callee) = self.macro_callee(mac) {
+            self.facts
+                .mentions
+                .extend(callee.spellings.paths().iter().cloned());
+        }
         if macro_kind == MacroKind::Anyhow {
             self.facts.mentions.insert(SymbolPath::anyhow_error());
             let position = macro_position(mac);
@@ -3709,6 +4292,7 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
                 self.record(
                     ObligationKind::Direct {
                         error: anyhow_error_spellings(),
+                        mapping: Mapping::Unchanged,
                     },
                     position,
                 );
@@ -3957,12 +4541,12 @@ fn peel_block_tail(mut expr: &syn::Expr) -> &syn::Expr {
 /// `bail!` macro, or a block that ends with one.
 fn is_diverging(expr: &syn::Expr) -> bool {
     let is_diverging_macro = |mac: &syn::Macro| {
-        mac.path.segments.last().is_some_and(|segment| {
-            matches!(
-                segment.ident.to_string().as_str(),
-                "panic" | "unreachable" | "todo" | "unimplemented" | "bail"
-            )
-        })
+        macros::kind(mac) == MacroKind::Diverging
+            || mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "bail")
     };
     match peel_parens(expr) {
         syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => true,
@@ -4620,12 +5204,19 @@ fn upper_camel_case(snake_case: &str) -> String {
 
 /// # Returns
 ///
-/// Whether `expr` is a call or a method call, after peeling `.await` and parentheses.
+/// Whether `expr` is a call, a method call or a macro, after peeling `.await` and parentheses.
 fn is_call(expr: &syn::Expr) -> bool {
     matches!(
         peel_await_and_parens(expr),
-        syn::Expr::Call(_) | syn::Expr::MethodCall(_)
+        syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Macro(_)
     )
+}
+
+/// # Returns
+///
+/// Whether `expr` is a macro, after peeling the adaptors that [`peel_error_adaptors`] peels.
+fn is_macro(expr: &syn::Expr) -> bool {
+    matches!(peel_error_adaptors(expr), syn::Expr::Macro(_))
 }
 
 /// # Returns
@@ -4819,31 +5410,46 @@ fn let_chain(cond: &syn::Expr) -> Vec<&syn::ExprLet> {
     }
 }
 
-/// Decides whether `expr` passes `binding` on unchanged, up to a conversion or an anyhow context.
+/// Decides whether `expr` passes `binding` on, up to a conversion or an anyhow context.
 ///
 /// * `Err(binding)`, `Err(binding.into())`, `Err(X::from(binding))`, `Err(binding.clone())` and
-///   `Err(anyhow!(binding))` pass it on.
-/// * So do `Err(binding.context(..))`, `Err(binding.with_context(..))`, `Err(binding).context(..)`
-///   and `Err(binding).with_context(..)`.
-/// * So do `bail!(binding)`, `return` of any of these, and a block with such a statement.
+///   `Err(anyhow!(binding))` pass it on as their argument.
+/// * So do `Err(binding.context(..))` and `Err(binding.with_context(..))`.
+/// * `Err(binding).context(..)`, `Err(binding).with_context(..)` and `bail!(binding)` pass it on in
+///   an anyhow context.
+/// * So do `return` of any of these, and a block with such a statement.
+///
+/// # Type Parameters
+///
+/// * `'expr` - The lifetime of `expr`.
 ///
 /// # Returns
 ///
-/// The positions of the `Err` calls and anyhow macros that pass the binding on, or [`None`] if
-/// `expr` doesn't pass it on.
-fn forwarded_binding_sites(expr: &syn::Expr, binding: &str) -> Option<Vec<Position>> {
+/// The positions of the `Err` calls and anyhow macros that pass the binding on and how they pass
+/// it, or [`None`] if `expr` doesn't pass it on.
+fn forwarded_binding_sites<'expr>(
+    expr: &'expr syn::Expr,
+    binding: &str,
+) -> Option<ForwardedBinding<'expr>> {
     match peel_parens(expr) {
         syn::Expr::Call(call) if is_err_call(call) => {
-            let arg = peel_clones(call.args.first()?);
+            let passed = call.args.first()?;
+            let arg = peel_clones(passed);
             let mut sites = vec![err_position(call)?];
             if is_ident_path(arg, binding) || is_context_of(arg, binding) {
-                return Some(sites);
+                return Some(ForwardedBinding {
+                    sites,
+                    passed: PassedBinding::Argument { arg: passed },
+                });
             }
             if let syn::Expr::Macro(expr_macro) = arg
                 && is_anyhow_macro_of(&expr_macro.mac, "anyhow", binding)
             {
                 sites.push(macro_position(&expr_macro.mac));
-                return Some(sites);
+                return Some(ForwardedBinding {
+                    sites,
+                    passed: PassedBinding::Argument { arg: passed },
+                });
             }
             None
         }
@@ -4856,7 +5462,10 @@ fn forwarded_binding_sites(expr: &syn::Expr, binding: &str) -> Option<Vec<Positi
                             .first()
                             .is_some_and(|arg| is_ident_path(peel_conversions(arg), binding)) =>
                 {
-                    Some(vec![err_position(call)?])
+                    Some(ForwardedBinding {
+                        sites: vec![err_position(call)?],
+                        passed: PassedBinding::Context,
+                    })
                 }
                 _ => None,
             }
@@ -4889,11 +5498,18 @@ fn is_context_method(method: &syn::Ident) -> bool {
     method == "context" || method == "with_context"
 }
 
+/// # Type Parameters
+///
+/// * `'block` - The lifetime of `block`.
+///
 /// # Returns
 ///
 /// The sites of the first statement of `block` that passes `binding` on, as in
 /// [`forwarded_binding_sites`].
-fn block_forwarded_binding_sites(block: &syn::Block, binding: &str) -> Option<Vec<Position>> {
+fn block_forwarded_binding_sites<'block>(
+    block: &'block syn::Block,
+    binding: &str,
+) -> Option<ForwardedBinding<'block>> {
     block.stmts.iter().find_map(|stmt| match stmt {
         syn::Stmt::Expr(expr, _) => forwarded_binding_sites(expr, binding),
         syn::Stmt::Macro(stmt_macro) => macro_forwarded_binding_site(&stmt_macro.mac, binding),
@@ -4903,9 +5519,16 @@ fn block_forwarded_binding_sites(block: &syn::Block, binding: &str) -> Option<Ve
 
 /// # Returns
 ///
-/// The position of `mac` if it is `bail!(binding)`.
-fn macro_forwarded_binding_site(mac: &syn::Macro, binding: &str) -> Option<Vec<Position>> {
-    is_anyhow_macro_of(mac, "bail", binding).then(|| vec![macro_position(mac)])
+/// The position of `mac` if it is `bail!(binding)`, which passes the binding on in an anyhow
+/// context.
+fn macro_forwarded_binding_site(
+    mac: &syn::Macro,
+    binding: &str,
+) -> Option<ForwardedBinding<'static>> {
+    is_anyhow_macro_of(mac, "bail", binding).then(|| ForwardedBinding {
+        sites: vec![macro_position(mac)],
+        passed: PassedBinding::Context,
+    })
 }
 
 /// # Returns
@@ -4955,13 +5578,34 @@ mod tests {
             .join("|")
     }
 
+    /// # Returns
+    ///
+    /// `mapping` as a suffix of an obligation: nothing if the error is unchanged, ` as <target>`
+    /// for a conversion, with `?` for an unknown target, and ` in context` for an anyhow context.
+    fn mapped(mapping: &Mapping) -> String {
+        match mapping {
+            Mapping::Unchanged => String::new(),
+            Mapping::Converted { target } => format!(
+                " as {}",
+                target
+                    .as_ref()
+                    .map_or_else(|| "?".to_owned(), ToString::to_string)
+            ),
+            Mapping::Context => " in context".to_owned(),
+        }
+    }
+
     fn obligations_of(source_text: &str) -> Vec<String> {
         facts_of(source_text)
             .obligations
             .iter()
             .map(|obligation| match &obligation.kind {
-                ObligationKind::Direct { error } => format!("direct {}", spelled(error)),
-                ObligationKind::Forward { callee } => format!("forward {}", spelled(callee)),
+                ObligationKind::Direct { error, mapping } => {
+                    format!("direct {}{}", spelled(error), mapped(mapping))
+                }
+                ObligationKind::Forward { callee, mapping } => {
+                    format!("forward {}{}", spelled(callee), mapped(mapping))
+                }
                 ObligationKind::Either { callee, errors } => format!(
                     "either {} {}",
                     spelled(callee),
@@ -4980,14 +5624,16 @@ mod tests {
                 ObligationKind::HigherOrder {
                     callee,
                     closure_errors,
+                    mapping,
                 } => format!(
-                    "higher-order {} {}",
+                    "higher-order {} {}{}",
                     spelled(callee),
                     closure_errors
                         .iter()
                         .map(spelled)
                         .collect::<Vec<_>>()
-                        .join(",")
+                        .join(","),
+                    mapped(mapping)
                 ),
             })
             .collect()
@@ -5095,12 +5741,121 @@ mod tests {
         assert_eq!(
             obligations_of(&source_text),
             [
-                "forward a",
-                "forward b",
+                "forward a as Error",
+                "forward b as Error",
                 "either c Error::Wrap",
                 "either d Error::Wrap",
-                "forward e"
+                "forward e as Error"
             ]
+        );
+    }
+
+    #[test]
+    fn explicit_conversions_and_contexts_are_mappings_of_the_forward() {
+        let source_text = subject(
+            &[
+                "a().map_err(Into::into)?;",
+                "b().map_err(From::from)?;",
+                "c().map_err(Other::from)?;",
+                "d().map_err(|e| e)?;",
+                "e().map_err(|e| Other::from(e))?;",
+                "f().map_err(Box::new)?;",
+                "g().context(\"x\")?;",
+                "h().with_context(|| \"x\")?;",
+                "i()?;",
+                "Ok(())",
+            ]
+            .join("\n"),
+        );
+        assert_eq!(
+            obligations_of(&source_text),
+            [
+                "forward a as Error",
+                "forward b as Error",
+                "forward c as Other",
+                "forward d",
+                "forward e as Other",
+                "forward f as Error",
+                "forward g in context",
+                "forward h in context",
+                "forward i",
+            ]
+        );
+        let unknown_own_type =
+            "fn subject() -> DbResult<()> {\nload().map_err(Into::into)?;\nErr(X::V.into())\n}";
+        assert_eq!(
+            obligations_of(unknown_own_type),
+            ["forward load as ?", "direct X::V as ?"]
+        );
+    }
+
+    #[test]
+    fn errors_returned_directly_record_explicit_conversions_and_wrappers() {
+        let source_text = subject(
+            "if a { return Err(DbError::Corrupted.into()); }\nif b { return Err(Error::A.into()); \
+             }\nif c { return Err(Outer::V(Inner::X)); }\nif d { Err(Other::X)?; \
+             }\nx.ok_or(Other::Y)?;\nOk(())",
+        );
+        assert_eq!(
+            obligations_of(&source_text),
+            [
+                "direct DbError::Corrupted as Error",
+                "direct Error::A",
+                "direct Inner::X|Outer::V",
+                "direct Other::X",
+                "direct Other::Y",
+            ]
+        );
+        let wrappers: Vec<Option<String>> = facts_of(&source_text)
+            .obligations
+            .iter()
+            .map(|obligation| {
+                obligation
+                    .kind
+                    .errors()
+                    .first()
+                    .and_then(Spellings::wrapper)
+                    .map(ToString::to_string)
+            })
+            .collect();
+        assert_eq!(
+            wrappers,
+            [None, None, Some("Outer::V".to_owned()), None, None]
+        );
+    }
+
+    #[test]
+    fn anyhow_fns_apply_no_from_conversion_of_the_file() {
+        let source_text = concat!(
+            "enum Error { Db(DbError) }\n",
+            "impl From<DbError> for Error {\n",
+            "    fn from(error: DbError) -> Self { Self::Db(error) }\n",
+            "}\n",
+            "use anyhow::Result;\n",
+            "fn subject() -> Result<()> {\n",
+            "    Err(DbError::Corrupted)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(obligations_of(source_text), ["direct DbError::Corrupted"]);
+        assert_eq!(
+            obligations_of(&source_text.replace("Result<()>", "Result<(), Error>")),
+            ["direct Error::Db|DbError::Corrupted"]
+        );
+    }
+
+    #[test]
+    fn err_parameters_wrapped_in_a_variant_map_the_receivers_error() {
+        assert_eq!(
+            obligations_of(&subject("load().or_else(|e| Err(Error::W(e)))?;\nOk(())")),
+            ["either load Error::W"]
+        );
+        assert_eq!(
+            obligations_of(&subject(
+                "match load() {\nErr(e) => if c { Err(Error::W(e)) } else { Err(e) },\nOk(v) => \
+                 Ok(v),\n}"
+            )),
+            ["either load Error::W", "forward load"]
         );
     }
 
@@ -5139,7 +5894,7 @@ mod tests {
         assert_eq!(
             obligations_of(&source_text),
             [
-                "either a anyhow::Error",
+                "forward a in context",
                 "direct anyhow::Error",
                 "direct anyhow::Error"
             ]
@@ -5169,7 +5924,7 @@ mod tests {
         assert_eq!(
             obligations_of(&source_text),
             [
-                "either provide anyhow::Error",
+                "forward provide in context",
                 "forward f",
                 "either timeout Error::Timeout"
             ]
@@ -5184,7 +5939,6 @@ mod tests {
             "self.field?;\nOk(())",
             "handle.await??;\nOk(())",
             "(self.callback)(x)?;\nOk(())",
-            "some_macro!(x)?;\nOk(())",
             "r.into()",
             "items.collect::<Result<Vec<_>, _>>()?;\nOk(())",
             "futures::future::try_join_all(futures).await?;\nOk(())",
@@ -5251,8 +6005,8 @@ mod tests {
         assert_eq!(
             obligations_of(&source_text),
             [
-                "forward start",
-                "forward process",
+                "forward start as Error",
+                "forward process in context",
                 "either other Error::Wrap"
             ]
         );
@@ -5378,6 +6132,69 @@ mod tests {
     }
 
     #[test]
+    fn macros_whose_result_leaves_the_fn_forward_the_macro() {
+        let source_text = subject(
+            "write!(f, \"a\")?;\nwrite!(f, \
+             \"b\").map_err(Error::Fmt)?;\nformat::render!(x).await?;\nlet r = emit!(x);\nr?;\nif \
+             done { return writeln!(out); }\nwriteln!(out, \"x\")",
+        );
+        assert_eq!(
+            obligations_of(&source_text),
+            [
+                "forward write!",
+                "either write! Error::Fmt",
+                "forward format::render!",
+                "forward emit!",
+                "forward writeln!",
+                "forward writeln!",
+            ]
+        );
+        let facts = facts_of(&source_text);
+        assert!(!facts.has_opaque_source);
+        assert_eq!(sites(&facts), Vec::<String>::new());
+        let write_macro = SymbolPath::parse("write!").expect("valid path");
+        assert!(facts.mentions.contains(&write_macro));
+    }
+
+    #[test]
+    fn handled_macros_are_no_callees() {
+        let cases = [
+            ("bail!(\"failed\")", vec!["direct anyhow::Error"]),
+            ("Err(anyhow!(\"failed\"))", vec!["direct anyhow::Error"]),
+            (
+                "tokio::try_join!(a(), b())?;\nOk(())",
+                vec!["forward a", "forward b"],
+            ),
+            (
+                "tokio::select! {\n_ = token.cancelled() => self.stop().await,\n}",
+                vec!["forward stop"],
+            ),
+            ("retry(|| json!(x))?;\nOk(())", vec!["forward retry"]),
+            ("todo!()", vec![]),
+            ("if x { unreachable!() }\nOk(())", vec![]),
+            ("Err(format!(\"x\"))", vec![]),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(
+                obligations_of(&subject(body)),
+                expected,
+                "obligations of `{body}`"
+            );
+        }
+        let source_text = subject(
+            "tokio::time::timeout(d, async { tokio::join!(a(), b()) }).await.map_err(|_| \
+             Error::Timeout)?;\nOk(())",
+        );
+        assert_eq!(
+            obligations_of(&source_text),
+            ["either tokio::time::timeout Error::Timeout"]
+        );
+        let source_text = subject("let (a, b) = tokio::join!(x(), y());\na?;\nOk(())");
+        assert_eq!(obligations_of(&source_text), Vec::<String>::new());
+        assert_eq!(sites_of(&source_text), ["3:2"]);
+    }
+
+    #[test]
     fn select_arm_bodies_in_a_return_position_are_returned() {
         let source_text = subject(
             "tokio::select! {\n_ = token.cancelled() => Err(Error::Cancelled),\nr = self.run() => \
@@ -5420,9 +6237,9 @@ mod tests {
         assert_eq!(
             obligations_of(source_text),
             [
-                "either usize::try_from DecodeError::Invalid|ProtocolError::Malformed",
+                "either usize::try_from ProtocolError::Malformed|DecodeError::Invalid",
                 "direct DecodeError::Invalid|ProtocolError::Malformed",
-                "direct OtherError::Unrelated",
+                "direct OtherError::Unrelated as DecodeError",
                 "direct DecodeError::Incomplete",
             ]
         );
@@ -5668,14 +6485,6 @@ mod tests {
     }
 
     #[test]
-    fn from_paths_are_conversion_targets() {
-        let facts = facts_of(&subject(
-            "s.parse::<Token>().map_err(ProtocolError::from)?;\nOk(())",
-        ));
-        assert!(facts.conversion_targets.contains("ProtocolError"));
-    }
-
-    #[test]
     fn impl_future_fns_are_scanned_through_their_async_tail() {
         let source_text = concat!(
             "fn subject() -> impl Future<Output = Result<(), Error>> {\n",
@@ -5794,14 +6603,24 @@ mod tests {
         let source_text = subject("call_with_retry(cfg, || start(r).context(\"c\"))?;\nOk(())");
         assert_eq!(
             obligations_of(&source_text),
-            ["forward start|call_with_retry"]
+            ["forward start|call_with_retry in context"]
         );
+        let converted = subject("retry(|| read(p).map_err(Error::from))?;\nOk(())");
+        assert_eq!(obligations_of(&converted), ["forward read|retry as Error"]);
+        let async_context =
+            subject("retry(async { read(p).await.context(\"c\") }).await?;\nOk(())");
+        assert_eq!(
+            obligations_of(&async_context),
+            ["forward read|retry in context"]
+        );
+        let outer = subject("retry(|| read(p).context(\"c\")).map_err(Outer::Retry)?;\nOk(())");
+        assert_eq!(obligations_of(&outer), ["either read|retry Outer::Retry"]);
     }
 
     #[test]
     fn call_bindings_name_the_callee_under_error_adaptors() {
         let source_text = subject("let r = foo().context(\"c\");\nr?;\nOk(())");
-        assert_eq!(obligations_of(&source_text), ["forward foo"]);
+        assert_eq!(obligations_of(&source_text), ["forward foo in context"]);
         let facts = facts_of(&subject("let r = x.map_err(Error::Wrap);\nr?;\nOk(())"));
         assert_eq!(facts.obligations, []);
         assert!(facts.has_opaque_source);
@@ -5823,7 +6642,7 @@ mod tests {
         );
         assert_eq!(
             obligations_of(&source_text),
-            ["either spawn_child anyhow::Error"]
+            ["forward spawn_child in context"]
         );
         assert!(facts_of(&source_text).has_opaque_source);
         assert_eq!(sites_of(&source_text), ["6:5"]);
@@ -5892,7 +6711,7 @@ mod tests {
                     "        }\n",
                     "    })?;\n",
                 ),
-                "either load Outer::Inner|Inner::Wrap",
+                "either load Inner::Wrap|Outer::Inner",
             ),
             (
                 concat!(
@@ -5901,7 +6720,7 @@ mod tests {
                     "        Ok(())\n",
                     "    })()?;\n",
                 ),
-                "either load Outer::Inner|Inner::Wrap",
+                "either load Inner::Wrap|Outer::Inner",
             ),
             (
                 concat!(
@@ -6049,7 +6868,7 @@ mod tests {
              })().context(\"d\")?;\nOk(())",
         );
         let facts = facts_of(&source_text);
-        assert_eq!(obligations_of(&source_text), ["either b anyhow::Error"]);
+        assert_eq!(obligations_of(&source_text), ["forward b in context"]);
         assert!(facts.has_opaque_source);
         assert_eq!(sites(&facts), ["3:37"]);
         for nested_callee in ["a", "c"] {
@@ -6070,7 +6889,6 @@ mod tests {
         for body in [
             "self.subject().map_err(Into::into)?;\nOk(())",
             "Self::subject(self).inspect_err(report)",
-            "let r = self.subject().context(\"c\");\nr?;\nOk(())",
             "let f = || Self::subject(self).with_context(|| \"c\");\nf()",
             "std::thread::scope(|_| self.subject())",
             "tokio::task::block_in_place(|| { Self::subject(self)?; Ok(()) })",
@@ -6092,15 +6910,19 @@ mod tests {
         for (body, obligation) in [
             (
                 "Self::subject(self).context(\"c\")",
-                "either Self::subject anyhow::Error",
+                "forward Self::subject in context",
             ),
             (
                 "self.subject().map_err(Error::Wrap)",
                 "either Self::subject Error::Wrap",
             ),
             (
+                "let r = self.subject().context(\"c\");\nr?;\nOk(())",
+                "forward Self::subject in context",
+            ),
+            (
                 "std::thread::scope(|_| self.subject().with_context(|| \"c\"))",
-                "either Self::subject anyhow::Error",
+                "forward Self::subject in context",
             ),
         ] {
             assert_eq!(obligations_of(&trait_impl(body)), [obligation], "`{body}`");
@@ -6132,7 +6954,6 @@ mod tests {
             ("self.field?;\nOk(())", vec!["2:11"]),
             ("handle.await??;\nOk(())", vec!["2:13", "2:14"]),
             ("(self.callback)(x)?;\nOk(())", vec!["2:19"]),
-            ("some_macro!(x)?;\nOk(())", vec!["2:15"]),
             ("r.into()", vec!["2:1"]),
             (
                 "items.collect::<Result<Vec<_>, _>>()?;\nOk(())",
@@ -6186,6 +7007,7 @@ mod tests {
                 !facts.has_opaque_source && !facts.has_opaque_error,
                 "relaxation of `{body}`"
             );
+            assert!(!facts.is_infallible(), "fallibility of `{body}`");
         }
         let facts = facts_of(&subject("x?"));
         assert_eq!(sites(&facts), ["2:1", "2:2"]);
@@ -6319,18 +7141,54 @@ mod tests {
 
     #[test]
     fn err_bindings_under_anyhow_contexts_and_mappers_forward_the_matched_call() {
-        for body in [
-            "if let Err(e) = load() { return Err(e.context(\"x\")); }\nOk(())",
-            "if let Err(e) = load() { return Err(e.with_context(|| \"x\").into()); }\nOk(())",
-            "match load() { Err(e) => return Err(e).context(\"x\"), Ok(v) => v }\nOk(())",
-            "match load() { Err(e) => Err(e).with_context(|| \"x\"), Ok(v) => Ok(v) }",
-            "match load() { Err(e @ Error::A(_)) => return Err(e), _ => {} }\nOk(())",
-            "if let Err(e) = load() { return Err(e).map_err(Into::into); }\nOk(())",
-            "if let Err(e) = &load() { return Err(e.clone()); }\nOk(())",
-            "match &load() { Err(e) => return Err(e.clone()), _ => {} }\nOk(())",
+        for (body, obligation) in [
+            (
+                "if let Err(e) = load() { return Err(e.context(\"x\")); }\nOk(())",
+                "forward load in context",
+            ),
+            (
+                "if let Err(e) = load() { return Err(e.with_context(|| \"x\").into()); }\nOk(())",
+                "forward load as Error",
+            ),
+            (
+                "match load() { Err(e) => return Err(e).context(\"x\"), Ok(v) => v }\nOk(())",
+                "forward load in context",
+            ),
+            (
+                "match load() { Err(e) => Err(e).with_context(|| \"x\"), Ok(v) => Ok(v) }",
+                "forward load in context",
+            ),
+            (
+                "match load() { Err(e) => Err(anyhow::anyhow!(e)), Ok(v) => Ok(v) }",
+                "forward load in context",
+            ),
+            (
+                "match load() { Err(e) => Err(Error::from(e)), Ok(v) => Ok(v) }",
+                "forward load as Error",
+            ),
+            (
+                "match load() { Err(e) => Err(Other::from(e).into()), Ok(v) => Ok(v) }",
+                "forward load as Error",
+            ),
+            (
+                "match load() { Err(e @ Error::A(_)) => return Err(e), _ => {} }\nOk(())",
+                "forward load",
+            ),
+            (
+                "if let Err(e) = load() { return Err(e).map_err(Into::into); }\nOk(())",
+                "forward load as Error",
+            ),
+            (
+                "if let Err(e) = &load() { return Err(e.clone()); }\nOk(())",
+                "forward load",
+            ),
+            (
+                "match &load() { Err(e) => return Err(e.clone()), _ => {} }\nOk(())",
+                "forward load",
+            ),
         ] {
             let source_text = subject(body);
-            assert_eq!(obligations_of(&source_text), ["forward load"], "`{body}`");
+            assert_eq!(obligations_of(&source_text), [obligation], "`{body}`");
             assert_eq!(sites_of(&source_text), Vec::<String>::new(), "`{body}`");
         }
         assert_eq!(
@@ -6350,7 +7208,7 @@ mod tests {
                 "if let Err(e) = parse(x).and_then(apply) { return Err(e.context(\"x\")); \
                  }\nOk(())"
             )),
-            ["forward parse", "forward apply"]
+            ["forward parse in context", "forward apply in context"]
         );
     }
 
@@ -6848,7 +7706,7 @@ mod tests {
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
         let source_text =
             subject("let Err(e) = load() else { return Ok(()); };\nErr(e.context(\"x\"))");
-        assert_eq!(obligations_of(&source_text), ["either load anyhow::Error"]);
+        assert_eq!(obligations_of(&source_text), ["forward load in context"]);
         let source_text = subject(
             "let Some(e) = self.error.take() else { return Ok(()); };\nErr(e.in_archive(1))",
         );
@@ -7046,7 +7904,7 @@ mod tests {
         );
         assert_eq!(
             obligations_of(&source_text),
-            ["forward load", "either-unknown load"]
+            ["forward load as Error", "either-unknown load"]
         );
         assert_eq!(sites_of(&source_text), Vec::<String>::new());
         assert_eq!(

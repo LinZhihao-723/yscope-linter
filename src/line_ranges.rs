@@ -151,10 +151,13 @@ impl FromStr for LineRanges {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`LineRangesParseError::InvalidRange`] if a range starts at 0 or ends before it starts.
-    /// * Forwards [`parse_line_number`]'s return values on failure.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`parse_line_number`]'s errors.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let mut bounds = Vec::new();
         for item in text.split(',') {
@@ -197,11 +200,15 @@ pub enum LineRangesParseError {
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Returned directly
 ///
 /// * [`LineRangesParseError::Syntax`] if `text` is empty or has a character other than an ASCII
 ///   digit.
-/// * [`LineRangesParseError::Overflow`] if the number overflows `usize`.
+///
+/// ## Forwarded from calls
+///
+/// * [`str::parse`]'s errors, as [`LineRangesParseError::Overflow`], when the number overflows
+///   `usize`.
 fn parse_line_number(text: &str) -> Result<usize, LineRangesParseError> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(LineRangesParseError::Syntax);

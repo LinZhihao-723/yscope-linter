@@ -51,12 +51,12 @@ pub struct FileGroup {
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * Forwards [`crate::config::DiffInput::read`]'s return values on failure.
-/// * Forwards [`diff::parse`]'s return values on failure.
-/// * Forwards [`source::discover`]'s return values on failure.
-/// * Forwards [`check`]'s return values on failure.
+/// * [`crate::config::DiffInput::read`]'s errors.
+/// * [`diff::parse`]'s errors.
+/// * [`source::discover`]'s errors.
+/// * [`check`]'s errors.
 pub fn run(config: LintConfig) -> Result<Report, Error> {
     let diff_ranges: BTreeMap<PathBuf, LineRanges> = match &config.diff_input {
         Some(diff_input) => diff::parse(&diff_input.read()?)?,
@@ -78,9 +78,9 @@ pub fn run(config: LintConfig) -> Result<Report, Error> {
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// ## Forwarded from calls
 ///
-/// * [`Error::Io`] if a source file can't be read.
+/// * [`fs::read_to_string`]'s errors, as [`Error::Io`], when a source file can't be read.
 pub fn check(file_groups: Vec<FileGroup>) -> Result<Report, Error> {
     let mut diagnostics = Vec::new();
     let mut num_files_checked = 0;
@@ -239,9 +239,9 @@ mod tests {
             "    ///\n",
             "    /// # Errors\n",
             "    ///\n",
-            "    /// Returns an error if:\n",
+            "    /// ## Forwarded from calls\n",
             "    ///\n",
-            "    /// * Forwards [`load`]'s return values on failure.\n",
+            "    /// * [`load`]'s errors.\n",
             "    fn checks(value: Result<(), E>) -> Result<(), E> {\n",
             "        value?;\n",
             "        Ok(())\n",
@@ -382,9 +382,9 @@ mod tests {
 
     #[test]
     fn errors_doc_finding_is_kept_when_any_line_of_its_fn_is_in_range() {
-        let source_text = "/// Loads.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n/// \
-                           * Forwards [`save`]'s return values on failure.\nfn f() -> Result<(), \
-                           E> {\n    load()?;\n    save()?;\n    Ok(())\n}\n\nfn g() {}\n";
+        let source_text = "/// Loads.\n///\n/// # Errors\n///\n/// ## Forwarded from \
+                           calls\n///\n/// * [`save`]'s errors.\nfn f() -> Result<(), E> {\n    \
+                           load()?;\n    save()?;\n    Ok(())\n}\n\nfn g() {}\n";
         let messages = |ranges: &str| -> Vec<String> {
             let line_filter = LineFilter::Ranges(ranges.parse().expect("valid ranges"));
             file_checker(RuleSet::all())
@@ -393,8 +393,8 @@ mod tests {
                 .map(|diagnostic| diagnostic.message().to_owned())
                 .collect()
         };
-        let finding = "`f` forwards errors from `load`, but `# Errors` does not list it; add \"* \
-                       Forwards [`load`]'s return values on failure.\"";
+        let finding = "`f` forwards errors from `load`, but `Forwarded from calls` has no bullet \
+                       for it; add \"* [`load`]'s errors.\"";
         assert_eq!(messages("4"), [finding]);
         assert_eq!(messages("12"), [finding]);
         assert_eq!(messages("13-14"), Vec::<String>::new());
@@ -513,9 +513,9 @@ mod tests {
             "///\n",
             "/// # Errors\n",
             "///\n",
-            "/// Returns an error if:\n",
+            "/// ## Forwarded from calls\n",
             "///\n",
-            "/// * Forwards [`Store::insert`]'s return values on failure.\n",
+            "/// * [`Store::insert`]'s errors.\n",
             "fn run(&self, job: Job) -> Result<(), Error> {\n",
             "    self.store.insert(&job)?;\n",
             "    // yscope-linter: allow(errors-doc): the audit log documents its own errors\n",
@@ -537,9 +537,9 @@ mod tests {
             "///\n",
             "/// # Errors\n",
             "///\n",
-            "/// Returns an error if:\n",
+            "/// ## Forwarded from calls\n",
             "///\n",
-            "/// * Forwards [`Store::insert`]'s return values on failure.\n",
+            "/// * [`Store::insert`]'s errors.\n",
             "fn run(&self, job: Job) -> Result<(), Error> {\n",
             "    self.store.insert(&job)?;\n",
             "    // yscope-linter: allow(errors-doc): the audit log documents its own errors, and \
@@ -580,9 +580,9 @@ mod tests {
             "///\n",
             "/// # Errors\n",
             "///\n",
-            "/// Returns an error if:\n",
+            "/// ## Forwarded from calls\n",
             "///\n",
-            "/// * Forwards [`a`]'s return values on failure.\n",
+            "/// * [`a`]'s errors.\n",
             "// yscope-linter: allow(errors-doc): the errors come from the callback the caller \
              provides, so the\n",
             "// caller documents them\n",

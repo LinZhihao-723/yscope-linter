@@ -5,22 +5,24 @@ use std::collections::HashSet;
 
 use crate::diagnostic::Diagnostic;
 use crate::diagnostic::Position;
-use crate::diagnostic::counted;
 use crate::doc::doc_lines;
 use crate::file_context::FileContext;
 use crate::rules::RuleId;
 use crate::rules::errors_doc::body;
 use crate::rules::errors_doc::body::BodyFacts;
+use crate::rules::errors_doc::body::Mapping;
 use crate::rules::errors_doc::body::Obligation;
 use crate::rules::errors_doc::body::ObligationKind;
 use crate::rules::errors_doc::body::Spellings;
 use crate::rules::errors_doc::errors_section;
-use crate::rules::errors_doc::errors_section::CANONICAL_INTRO;
+use crate::rules::errors_doc::errors_section::BulletStatus;
+use crate::rules::errors_doc::errors_section::CallBullet;
+use crate::rules::errors_doc::errors_section::DirectBullet;
 use crate::rules::errors_doc::errors_section::ErrorsSection;
 use crate::rules::errors_doc::errors_section::FormatFindingKind;
-use crate::rules::errors_doc::errors_section::ForwardBullet;
-use crate::rules::errors_doc::errors_section::ForwardKind;
-use crate::rules::errors_doc::errors_section::VariantBullet;
+use crate::rules::errors_doc::errors_section::IMPLEMENTATIONS_SENTENCE;
+use crate::rules::errors_doc::errors_section::SectionShape;
+use crate::rules::errors_doc::errors_section::SubsectionKind;
 use crate::rules::errors_doc::file_index::FileIndex;
 use crate::rules::errors_doc::items;
 use crate::rules::errors_doc::items::FnItem;
@@ -46,9 +48,14 @@ impl Checker {
         Self { skip_tests }
     }
 
-    /// Checks every checkable fn of one file. A trait fn without a default body only gets the
-    /// format findings of its section's bullets, since its section documents a contract rather than
-    /// a body, and its intro isn't checked.
+    /// Checks every checkable fn of one file:
+    ///
+    /// * A docstring without an `# Errors` section but with an `# Errors:` or `# Errors :` header
+    ///   gets a finding.
+    /// * A trait method declaration's section is a contract, which `contract_findings` checks.
+    /// * A fn whose body isn't scanned, such as one that returns an `impl Future` without an async
+    ///   tail, gets only the section's format findings.
+    /// * Any other fn's section is compared with its body, as `FnCheck::findings` describes.
     ///
     /// The file is skipped in these cases:
     ///
@@ -74,33 +81,35 @@ impl Checker {
         let file_index = FileIndex::build(syntax_tree);
         let qualifier_links = file_index.qualifier_links();
         for fn_item in items::collect(syntax_tree, self.skip_tests) {
-            let Some(section) = errors_section::parse(&doc_lines::collect(fn_item.attrs)) else {
-                continue;
+            let doc_lines = doc_lines::collect(fn_item.attrs);
+            let findings = match errors_section::parse(&doc_lines) {
+                Some(section) if fn_item.is_declaration => contract_findings(&fn_item, &section),
+                Some(section) if fn_item.block.is_none() => {
+                    format_findings(&fn_item, &section).collect()
+                }
+                Some(section) => {
+                    let facts = body::scan(&fn_item, &file_index);
+                    let fn_check = FnCheck {
+                        fn_item: &fn_item,
+                        section: &section,
+                        facts: &facts,
+                        qualifier_links: &qualifier_links,
+                        file_index: &file_index,
+                    };
+                    fn_check.findings()
+                }
+                None => errors_section::misspelled_header(&doc_lines)
+                    .map(|doc_section| Finding {
+                        position: doc_section.header,
+                        message: format!(
+                            "write the header as `{} Errors`, without the colon",
+                            "#".repeat(doc_section.level)
+                        ),
+                    })
+                    .into_iter()
+                    .collect(),
             };
-            if fn_item.block.is_none() {
-                let contract_findings = section.format_findings.iter().filter(|format_finding| {
-                    format_finding.kind != FormatFindingKind::NonCanonicalIntro
-                });
-                diagnostics.extend(contract_findings.map(|format_finding| {
-                    Diagnostic::new(
-                        RuleId::ErrorsDoc.into(),
-                        format_finding.position,
-                        format_message(&format_finding.kind, &fn_item.param_names),
-                    )
-                    .with_anchor(fn_item.anchor)
-                    .with_fn_header(fn_item.header)
-                }));
-                continue;
-            }
-            let facts = body::scan(&fn_item, &file_index);
-            let fn_check = FnCheck {
-                fn_item: &fn_item,
-                section: &section,
-                facts: &facts,
-                file_index: &file_index,
-                qualifier_links: &qualifier_links,
-            };
-            diagnostics.extend(fn_check.findings().into_iter().map(|finding| {
+            diagnostics.extend(findings.into_iter().map(|finding| {
                 Diagnostic::new(RuleId::ErrorsDoc.into(), finding.position, finding.message)
                     .with_anchor(fn_item.anchor)
                     .with_fn_header(fn_item.header)
@@ -131,28 +140,44 @@ struct FnCheck<'check, 'ast> {
 }
 
 impl FnCheck<'_, '_> {
-    /// Compares the section with the body.
+    /// Compares the section with the body. Each obligation is reported once.
     ///
-    /// Forward checks, each reported once per obligation:
+    /// `Returned directly`, whose bullets are paired by their heads:
     ///
-    /// * A `Direct` error must be matched by a variant head path or a prose link.
-    /// * A `Forward` callee must be matched by a forward bullet's path.
-    /// * A `Forward` callee may also be matched by a link of a variant bullet beyond its head, such
-    ///   as a condition that names the function the error comes from.
-    /// * An `Either` or a `HigherOrder` is satisfied by either of the two.
-    /// * An `EitherUnknown` is satisfied by a matching forward bullet, or by any variant bullet or
-    ///   prose link at all.
-    /// * A `HelperError` is satisfied by a variant head path or a prose link of its error type, or
-    ///   by any of them if the type is unknown.
+    /// * A `Direct` error needs a bullet whose `as` clause names what it is converted into, as
+    ///   [`Self::direct_requirement`] describes.
+    /// * A `HelperError` needs a bullet for an error of its type, or for any error if the type is
+    ///   unknown.
+    /// * The closure errors of a `HigherOrder` may be documented instead of its callee.
+    /// * A bullet that names no such error, isn't mentioned by the body and isn't kept by
+    ///   [`Self::is_kept_direct`] is stale. An unresolved mapper in the body keeps every bullet.
+    /// * A bullet that names an error the body maps a call's error into, or a function the body
+    ///   forwards, documents the call, and is reported for removal beside the call's bullet.
     ///
-    /// Reverse checks, for bullets only:
+    /// `Forwarded from calls`, whose bullets are paired by their callees:
     ///
-    /// * A variant bullet is stale when none of its head paths is returned or mentioned and none of
-    ///   its links names a callee, unless [`Self::is_kept_variant`] keeps it.
-    /// * An unresolved mapper in the body keeps every variant bullet.
-    /// * A forward path is stale when no callee matches it and [`Self::is_stale_forward`] holds.
+    /// * A `Forward`, an `Either`, an `EitherUnknown` or a `HigherOrder` needs a bullet whose `as`
+    ///   clause names how the callee's error is mapped, as [`Self::call_requirement`] describes. In
+    ///   an `anyhow` fn, an `[anyhow::Error]` head also documents a call with an anyhow context,
+    ///   which may turn a `None` into an error.
+    /// * A bullet whose callee no obligation names is stale if [`Self::is_stale_forward`] holds.
+    /// * A second bullet with the same callee and `as` clause is reported.
     ///
-    /// Missing forwards together with stale variants become one delegation finding.
+    /// A call bullet whose callee is a code span that names no parameter of the fn documents its
+    /// callee and is reported, and so is one that names a `let` closure of the body. A paired
+    /// bullet of either subsection whose `as` clause fits none of its obligations is reported, even
+    /// when another bullet documents them.
+    ///
+    /// Placement: a bullet in the other subsection documents what it names and is reported as
+    /// misplaced, and so is a head bullet in either subsection for an error that the body maps a
+    /// call's error into, or for the function of a call, when the call has no bullet. Beside the
+    /// call's bullet, such a head under `Forwarded from calls` is reported for removal. A bullet
+    /// with a format finding documents what it names and gets no other finding. A paired bullet
+    /// whose `as` clause doesn't fit is reported at the bullet, unless it documents another
+    /// obligation, which leaves this one missing.
+    ///
+    /// A section without subsections in a fn whose body has an error source gets a finding, which
+    /// names `Forwarded from values` when the body's only error sources are opaque.
     ///
     /// # Returns
     ///
@@ -160,141 +185,305 @@ impl FnCheck<'_, '_> {
     fn findings(&self) -> Vec<Finding> {
         let obligations = unique_obligations(&self.facts.obligations);
         let coverage = self.coverage(&obligations);
-        let has_documented_errors =
-            !self.section.variant_bullets.is_empty() || !self.section.prose_links.is_empty();
+        let mut state = CheckState::default();
+        for (obligation_index, obligation) in obligations.iter().enumerate() {
+            self.check_obligation(obligation_index, obligation, &coverage, &mut state);
+        }
 
         let mut findings = Vec::new();
-        let mut missing_forwards: Vec<&Obligation> = Vec::new();
-        for (obligation_index, obligation) in obligations.iter().enumerate() {
-            let is_callee_documented = coverage.callees.paired_facts.contains(&obligation_index);
-            let documented_errors: Vec<bool> = (0..obligation.kind.errors().len())
-                .map(|error_index| {
-                    coverage.errors.paired_facts.contains(&ErrorKey {
-                        obligation_index,
-                        error_index,
-                    })
-                })
-                .collect();
-            let are_errors_documented =
-                documented_errors.iter().all(|is_documented| *is_documented);
-            let is_documented = match &obligation.kind {
-                ObligationKind::Direct { .. } => are_errors_documented,
-                ObligationKind::Forward { .. } => is_callee_documented,
-                ObligationKind::Either { .. } | ObligationKind::HigherOrder { .. } => {
-                    is_callee_documented || are_errors_documented
-                }
-                ObligationKind::EitherUnknown { .. } => {
-                    is_callee_documented || has_documented_errors
-                }
-                ObligationKind::HelperError { error_type, .. } => {
-                    self.documents_error_of_type(error_type.as_ref())
-                }
-            };
-            if is_documented {
-                continue;
-            }
-            if matches!(obligation.kind, ObligationKind::Forward { .. }) {
-                missing_forwards.push(obligation);
-            } else {
-                findings.push(self.missing_finding(obligation, &documented_errors));
+        for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
+            if bullet.status == BulletStatus::Misplaced
+                && state.reported_directs.insert(bullet_index)
+            {
+                findings.push(self.misplaced_direct_finding(&obligations, &coverage, bullet_index));
             }
         }
-
-        let stale_variants: Vec<&VariantBullet> = if self.facts.has_opaque_error {
-            Vec::new()
-        } else {
-            self.section
-                .variant_bullets
-                .iter()
-                .enumerate()
-                .filter(|(variant_bullet_index, bullet)| {
-                    let source = ErrorDocSource::VariantBullet {
-                        variant_bullet_index: *variant_bullet_index,
-                    };
-                    let link = CalleeDocKey::VariantLink {
-                        variant_bullet_index: *variant_bullet_index,
-                    };
-                    !coverage.errors.paired_docs.contains(&source)
-                        && !coverage.callees.paired_docs.contains(&link)
-                        && !bullet.head_paths.iter().any(|path| self.is_mentioned(path))
-                        && !self.is_kept_variant(bullet)
-                })
-                .map(|(_, bullet)| bullet)
-                .collect()
-        };
-
-        for (forward_bullet_index, bullet) in self.section.forward_bullets.iter().enumerate() {
-            if bullet.kind == ForwardKind::Unnamed {
-                continue;
-            }
-            for (path_index, path) in bullet.paths.iter().enumerate() {
-                let key = CalleeDocKey::ForwardBullet {
-                    forward_bullet_index,
-                    path_index,
+        for (bullet_index, bullet) in self.section.call_bullets.iter().enumerate() {
+            if bullet.status == BulletStatus::Misplaced {
+                findings.push(Finding {
+                    position: bullet.position,
+                    message: format!(
+                        "\"{}'s errors\" documents a forwarded call; move it to `{}`",
+                        bullet.reference(),
+                        SubsectionKind::ForwardedFromCalls.title()
+                    ),
+                });
+                state.reported_calls.insert(bullet_index);
+            } else if bullet.status == BulletStatus::Placed
+                && bullet.is_code_span
+                && !self
+                    .fn_item
+                    .param_names
+                    .iter()
+                    .any(|param_name| param_name == bullet.callee.last())
+            {
+                let message = if self.names_closure(&bullet.callee) {
+                    self.closure_bullet_message(bullet)
+                } else {
+                    format!(
+                        "a code span names a parameter, but `{}` has no parameter `{}`; link the \
+                         function, as \"* [`{}`]'s errors.\"",
+                        self.fn_item.name, bullet.callee, bullet.callee
+                    )
                 };
-                if !coverage.callees.paired_docs.contains(&key)
-                    && !is_upper_camel_case(path.last())
-                    && self.is_stale_forward(path)
-                {
-                    findings.push(self.stale_forward_finding(bullet, path));
-                }
+                findings.push(Finding {
+                    position: bullet.position,
+                    message,
+                });
+                state.reported_calls.insert(bullet_index);
             }
         }
-
-        if !missing_forwards.is_empty() && !stale_variants.is_empty() {
-            findings.push(self.delegation_finding(&missing_forwards, stale_variants.len()));
-        } else {
-            findings.extend(
-                missing_forwards
-                    .into_iter()
-                    .map(|obligation| self.missing_finding(obligation, &[])),
-            );
-            findings.extend(
-                stale_variants
-                    .into_iter()
-                    .map(|bullet| self.stale_variant_finding(bullet)),
-            );
+        findings.append(&mut state.findings);
+        findings.extend(
+            state
+                .mapped_placements
+                .iter()
+                .map(|placement| self.mapped_placement_finding(placement)),
+        );
+        for mismatch in std::mem::take(&mut state.mismatches) {
+            findings.extend(self.mismatch_finding(&obligations, &mismatch, &mut state));
         }
-
-        findings.extend(self.format_findings());
+        findings.extend(self.duplicate_call_findings(&mut state));
+        findings.extend(self.extra_bullet_findings(&obligations, &coverage, &state));
+        findings.extend(self.stale_findings(&obligations, &coverage, &state));
+        if matches!(
+            self.section.shape,
+            SectionShape::NoSubsections { .. } | SectionShape::Empty
+        ) && !self.facts.is_infallible()
+        {
+            let subsections = if obligations.is_empty() && !self.facts.has_literal_error {
+                format!(
+                    "the errors of the values it forwards under `{}`",
+                    self.heading(SubsectionKind::ForwardedFromValues)
+                )
+            } else {
+                format!(
+                    "its errors under `{}` and `{}`",
+                    self.heading(SubsectionKind::ReturnedDirectly),
+                    self.heading(SubsectionKind::ForwardedFromCalls)
+                )
+            };
+            findings.push(Finding {
+                position: self.section.first_content.unwrap_or(self.section.header),
+                message: format!(
+                    "`{}` can fail, but its `# Errors` section has no subsection; document \
+                     {subsections}",
+                    self.fn_item.name
+                ),
+            });
+        }
+        findings.extend(format_findings(self.fn_item, self.section));
         findings
     }
 
-    /// Turns the section's format findings into findings. A section without bullets in a fn whose
-    /// body has no error source states that the fn never fails, such as a section kept for
-    /// `clippy::missing_errors_doc`, so its intro finding is dropped.
+    /// Checks one obligation against the bullets it is paired with, records the bullets that
+    /// document it in `state`, and records a finding or a mismatch if none does.
+    fn check_obligation(
+        &self,
+        obligation_index: usize,
+        obligation: &Obligation,
+        coverage: &Coverage,
+        state: &mut CheckState,
+    ) {
+        let error_bullets = |error_index: usize| -> Vec<usize> {
+            let key = ErrorKey {
+                obligation_index,
+                error_index,
+            };
+            sorted_docs(&coverage.directs, key)
+        };
+        let call_bullets = sorted_docs(&coverage.calls, obligation_index);
+        match &obligation.kind {
+            ObligationKind::Direct { error, mapping } => {
+                let bullets = error_bullets(0);
+                state.paired_directs.extend(&bullets);
+                if bullets.is_empty() {
+                    state
+                        .findings
+                        .push(self.missing_direct_finding(obligation, error, mapping));
+                    return;
+                }
+                let documenting: Vec<usize> = bullets
+                    .iter()
+                    .copied()
+                    .filter(|bullet_index| self.documents_direct(*bullet_index, error, mapping))
+                    .collect();
+                if documenting.is_empty() {
+                    state.mismatches.push(Mismatch {
+                        obligation_index,
+                        bullets: MismatchedBullets::Direct {
+                            bullet_indices: bullets,
+                        },
+                    });
+                }
+                state.documenting_directs.extend(documenting);
+            }
+            ObligationKind::HelperError { error_type, .. } => {
+                let bullets = self.bullets_of_error_type(error_type.as_ref());
+                if bullets.is_empty() {
+                    state
+                        .findings
+                        .extend(self.missing_helper_finding(obligation));
+                }
+                state.paired_directs.extend(&bullets);
+                state.documenting_directs.extend(&bullets);
+            }
+            ObligationKind::HigherOrder { closure_errors, .. } => {
+                let documented_errors: Vec<bool> = (0..closure_errors.len())
+                    .map(|error_index| {
+                        let bullets = error_bullets(error_index);
+                        state.paired_directs.extend(&bullets);
+                        state.documenting_directs.extend(&bullets);
+                        !bullets.is_empty()
+                    })
+                    .collect();
+                if documented_errors.iter().all(|is_documented| *is_documented) {
+                    if let Some(requirement) = self.call_requirement(&obligation.kind) {
+                        state
+                            .documenting_calls
+                            .extend(self.fitting_call_bullets(&call_bullets, &requirement));
+                    }
+                    return;
+                }
+                if !self.check_call_bullets(obligation_index, obligation, &call_bullets, state)
+                    && call_bullets.is_empty()
+                {
+                    state
+                        .findings
+                        .extend(self.missing_higher_order_finding(obligation, &documented_errors));
+                }
+            }
+            ObligationKind::Forward { .. }
+            | ObligationKind::Either { .. }
+            | ObligationKind::EitherUnknown { .. } => {
+                if !self.check_call_bullets(obligation_index, obligation, &call_bullets, state)
+                    && call_bullets.is_empty()
+                {
+                    self.check_call_without_bullet(obligation_index, obligation, coverage, state);
+                }
+            }
+        }
+    }
+
+    /// Checks a `Forward`, an `Either` or an `EitherUnknown` that no call bullet is paired with. It
+    /// is documented by an `anyhow::Error` head if it is a context in an `anyhow` fn, and by a
+    /// misplaced head as [`Self::record_mapped_placement`] and [`Self::record_callee_placement`]
+    /// find it. Otherwise it is missing.
+    fn check_call_without_bullet(
+        &self,
+        obligation_index: usize,
+        obligation: &Obligation,
+        coverage: &Coverage,
+        state: &mut CheckState,
+    ) {
+        if let ObligationKind::Forward {
+            mapping: Mapping::Context,
+            ..
+        } = &obligation.kind
+            && self.fn_item.is_anyhow
+        {
+            let anyhow_bullets = self.anyhow_error_bullets();
+            if !anyhow_bullets.is_empty() {
+                state.paired_directs.extend(&anyhow_bullets);
+                state.documenting_directs.extend(&anyhow_bullets);
+                return;
+            }
+        }
+        if let ObligationKind::Either { .. } = &obligation.kind
+            && self.record_mapped_placement(obligation_index, obligation, coverage, state)
+        {
+            return;
+        }
+        if self.record_callee_placement(obligation_index, obligation, coverage, state) {
+            return;
+        }
+        state.findings.extend(self.missing_call_finding(obligation));
+    }
+
+    /// Checks the callee side of an obligation against `call_bullets`, the call bullets paired with
+    /// it, recording the ones that document it in `state`, and a mismatch if each has an `as`
+    /// clause that doesn't fit.
     ///
     /// # Returns
     ///
-    /// The format findings.
-    fn format_findings(&self) -> impl Iterator<Item = Finding> {
-        let states_infallibility = !self.section.has_bullets && self.facts.is_infallible();
-        self.section
-            .format_findings
-            .iter()
-            .filter(move |format_finding| {
-                !(states_infallibility
-                    && format_finding.kind == FormatFindingKind::NonCanonicalIntro)
-            })
-            .map(|format_finding| Finding {
-                position: format_finding.position,
-                message: format_message(&format_finding.kind, &self.fn_item.param_names),
-            })
+    /// Whether a bullet documents the obligation.
+    fn check_call_bullets(
+        &self,
+        obligation_index: usize,
+        obligation: &Obligation,
+        call_bullets: &[usize],
+        state: &mut CheckState,
+    ) -> bool {
+        let Some(requirement) = self.call_requirement(&obligation.kind) else {
+            return false;
+        };
+        let documenting = self.fitting_call_bullets(call_bullets, &requirement);
+        if !documenting.is_empty() {
+            state.documenting_calls.extend(documenting);
+            return true;
+        }
+        if !call_bullets.is_empty() {
+            state.mismatches.push(Mismatch {
+                obligation_index,
+                bullets: MismatchedBullets::Call {
+                    bullet_indices: call_bullets.to_vec(),
+                },
+            });
+        }
+        false
     }
 
-    /// Pairs the returned errors with the documented errors, and the callees with the documented
-    /// forwards and the variant bullets' links, with the two-pass rule of
+    /// # Returns
+    ///
+    /// The call bullets among `call_bullets` that document a call whose bullet must fit
+    /// `requirement`: the well-formed ones whose `as` clause fits it, and the others, which
+    /// document what they name.
+    fn fitting_call_bullets(
+        &self,
+        call_bullets: &[usize],
+        requirement: &AsRequirement,
+    ) -> Vec<usize> {
+        call_bullets
+            .iter()
+            .copied()
+            .filter(|bullet_index| {
+                let bullet = &self.section.call_bullets[*bullet_index];
+                bullet.status != BulletStatus::Placed
+                    || self.satisfies(bullet.as_targets.as_ref(), requirement)
+            })
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// Whether the direct bullet at `bullet_index` documents the `Direct` error `error`, mapped by
+    /// `mapping`: it is well formed and its `as` clause fits, or it isn't, and documents what it
+    /// names.
+    fn documents_direct(&self, bullet_index: usize, error: &Spellings, mapping: &Mapping) -> bool {
+        let bullet = &self.section.direct_bullets[bullet_index];
+        bullet.status != BulletStatus::Placed
+            || self.satisfies(
+                bullet.as_targets.as_ref(),
+                &self.direct_requirement(error, mapping, &bullet.head),
+            )
+    }
+
+    /// Pairs the body's errors with the heads of the direct bullets, and its callees with the call
+    /// bullets and with the direct bullets whose head names a function, with the two-pass rule of
     /// [`crate::rules::errors_doc::symbol::SymbolScope::pair`].
     ///
     /// # Returns
     ///
-    /// Both pairings.
+    /// The pairings.
     fn coverage(&self, obligations: &[&Obligation]) -> Coverage {
         let scope = &self.fn_item.scope;
-        let error_facts: Vec<KeyedPath<'_, ErrorKey>> =
+        let keyed_errors = |is_mapped: bool| -> Vec<KeyedPath<'_, ErrorKey>> {
             obligations
                 .iter()
                 .enumerate()
+                .filter(move |(_, obligation)| {
+                    matches!(obligation.kind, ObligationKind::Either { .. }) == is_mapped
+                })
                 .flat_map(|(obligation_index, obligation)| {
                     obligation.kind.errors().iter().enumerate().flat_map(
                         move |(error_index, error)| {
@@ -308,24 +497,17 @@ impl FnCheck<'_, '_> {
                         },
                     )
                 })
-                .collect();
-        let error_docs: Vec<KeyedPath<'_, ErrorDocSource>> = self
+                .collect()
+        };
+        let direct_docs: Vec<KeyedPath<'_, usize>> = self
             .section
-            .variant_bullets
+            .direct_bullets
             .iter()
             .enumerate()
-            .flat_map(|(variant_bullet_index, bullet)| {
-                bullet.head_paths.iter().map(move |path| KeyedPath {
-                    key: ErrorDocSource::VariantBullet {
-                        variant_bullet_index,
-                    },
-                    path,
-                })
+            .map(|(bullet_index, bullet)| KeyedPath {
+                key: bullet_index,
+                path: &bullet.head,
             })
-            .chain(self.section.prose_links.iter().map(|path| KeyedPath {
-                key: ErrorDocSource::ProseLink,
-                path,
-            }))
             .collect();
         let callee_facts: Vec<KeyedPath<'_, usize>> = obligations
             .iter()
@@ -342,61 +524,720 @@ impl FnCheck<'_, '_> {
                     })
             })
             .collect();
-        let forward_docs: Vec<KeyedPath<'_, CalleeDocKey>> = self
+        let call_docs: Vec<KeyedPath<'_, usize>> = self
             .section
-            .forward_bullets
+            .call_bullets
             .iter()
             .enumerate()
-            .flat_map(|(forward_bullet_index, bullet)| {
-                bullet
-                    .paths
-                    .iter()
-                    .enumerate()
-                    .map(move |(path_index, path)| KeyedPath {
-                        key: CalleeDocKey::ForwardBullet {
-                            forward_bullet_index,
-                            path_index,
-                        },
-                        path,
-                    })
+            .map(|(bullet_index, bullet)| KeyedPath {
+                key: bullet_index,
+                path: &bullet.callee,
             })
-            .chain(self.section.variant_bullets.iter().enumerate().flat_map(
-                |(variant_bullet_index, bullet)| {
-                    bullet.linked_paths.iter().map(move |path| KeyedPath {
-                        key: CalleeDocKey::VariantLink {
-                            variant_bullet_index,
-                        },
-                        path,
-                    })
-                },
-            ))
+            .collect();
+        let function_heads: Vec<KeyedPath<'_, usize>> = direct_docs
+            .iter()
+            .filter(|keyed_path| !is_upper_camel_case(keyed_path.path.last()))
+            .map(|keyed_path| KeyedPath {
+                key: keyed_path.key,
+                path: keyed_path.path,
+            })
             .collect();
         Coverage {
-            errors: scope.pair(&error_facts, &error_docs, self.qualifier_links),
-            callees: scope.pair(&callee_facts, &forward_docs, self.qualifier_links),
+            directs: scope.pair(&keyed_errors(false), &direct_docs, self.qualifier_links),
+            mapped: scope.pair(&keyed_errors(true), &direct_docs, self.qualifier_links),
+            calls: scope.pair(&callee_facts, &call_docs, self.qualifier_links),
+            callee_heads: scope.pair(&callee_facts, &function_heads, self.qualifier_links),
+        }
+    }
+
+    /// Decides what the `as` clause of the bullet with `head` must say for the `Direct` error
+    /// `error`, mapped by `mapping`:
+    ///
+    /// * An error wrapped in a variant, such as `Outer::V(Inner::X)`, is documented by the wrapper
+    ///   as it is mapped, or by another spelling with ``as [`Outer::V`]``.
+    /// * An error converted explicitly needs its target, or any target if the scan can't name it.
+    /// * Any other error needs no `as` clause.
+    ///
+    /// # Returns
+    ///
+    /// The requirement.
+    fn direct_requirement(
+        &self,
+        error: &Spellings,
+        mapping: &Mapping,
+        head: &SymbolPath,
+    ) -> AsRequirement {
+        match error.wrapper() {
+            Some(wrapper) if !self.fn_item.scope.matches_exactly(wrapper, head) => {
+                AsRequirement::Targets {
+                    targets: vec![vec![wrapper.clone()]],
+                }
+            }
+            _ => self.mapping_requirement(mapping),
+        }
+    }
+
+    /// Decides what the `as` clause of a call bullet must say for an obligation of `kind`:
+    ///
+    /// * A `Forward` needs what its mapping needs, as [`Self::mapping_requirement`] describes.
+    /// * A `HigherOrder` whose result leaves unchanged needs no `as` clause, or one that names its
+    ///   closure errors, which leave through the call. Otherwise it needs what its mapping needs.
+    /// * An `Either` needs the errors it maps into.
+    /// * An `EitherUnknown` needs an `as` clause with any targets.
+    ///
+    /// # Returns
+    ///
+    /// The requirement, or [`None`] for a kind without a callee.
+    fn call_requirement(&self, kind: &ObligationKind) -> Option<AsRequirement> {
+        match kind {
+            ObligationKind::HigherOrder {
+                closure_errors,
+                mapping: Mapping::Unchanged,
+                ..
+            } => Some(AsRequirement::AbsentOrTargets {
+                targets: closure_errors
+                    .iter()
+                    .map(|error| error.paths().to_vec())
+                    .collect(),
+            }),
+            ObligationKind::Forward { mapping, .. }
+            | ObligationKind::HigherOrder { mapping, .. } => {
+                Some(self.mapping_requirement(mapping))
+            }
+            ObligationKind::Either { errors, .. } => Some(AsRequirement::Targets {
+                targets: errors.iter().map(|error| error.paths().to_vec()).collect(),
+            }),
+            ObligationKind::EitherUnknown { .. } => Some(AsRequirement::Unchecked),
+            ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => None,
         }
     }
 
     /// # Returns
     ///
-    /// Whether a variant head path or a prose link names `error_type` or one of its variants, or
-    /// whether any of them exists if `error_type` is [`None`].
-    fn documents_error_of_type(&self, error_type: Option<&SymbolPath>) -> bool {
-        let mut documented = self
-            .section
-            .variant_bullets
-            .iter()
-            .flat_map(|bullet| &bullet.head_paths)
-            .chain(&self.section.prose_links);
-        match error_type {
-            Some(error_type) => documented.any(|path| {
-                path.matches_type(error_type)
-                    || path
-                        .parent()
-                        .is_some_and(|parent| parent.matches_type(error_type))
-            }),
-            None => documented.next().is_some(),
+    /// What the `as` clause must say for an error mapped by `mapping`: nothing if it is unchanged,
+    /// the type of a conversion or its variants, any target if the scan can't name the type, and
+    /// `anyhow::Error` for an anyhow context outside an `anyhow` fn.
+    fn mapping_requirement(&self, mapping: &Mapping) -> AsRequirement {
+        match mapping {
+            Mapping::Unchanged => AsRequirement::Absent,
+            Mapping::Converted {
+                target: Some(target),
+            } => AsRequirement::TypeOrVariants {
+                error_type: target.clone(),
+            },
+            Mapping::Converted { target: None } => AsRequirement::Unchecked,
+            Mapping::Context if self.fn_item.is_anyhow => AsRequirement::Absent,
+            Mapping::Context => AsRequirement::Targets {
+                targets: vec![vec![SymbolPath::anyhow_error()]],
+            },
         }
+    }
+
+    /// # Returns
+    ///
+    /// Whether a bullet whose `as` clause has `as_targets`, or none if [`None`], fits
+    /// `requirement`. Targets fit when each documented target matches one of the required ones and
+    /// each required one is matched, or, for a type, when each documented target names the type or
+    /// one of its variants. A type, and a required `anyhow::Error`, is matched only by a path that
+    /// names the same type, as [`Self::names_same_type`] decides.
+    fn satisfies(&self, as_targets: Option<&Vec<SymbolPath>>, requirement: &AsRequirement) -> bool {
+        match (requirement, as_targets) {
+            (AsRequirement::Absent | AsRequirement::AbsentOrTargets { .. }, None)
+            | (AsRequirement::Unchecked, Some(_)) => true,
+            (AsRequirement::TypeOrVariants { error_type }, Some(documented)) => {
+                !documented.is_empty()
+                    && documented
+                        .iter()
+                        .all(|documented| self.names_type_or_variant(error_type, documented))
+            }
+            (
+                AsRequirement::Targets { targets } | AsRequirement::AbsentOrTargets { targets },
+                Some(documented),
+            ) => {
+                let anyhow_error = SymbolPath::anyhow_error();
+                let matches = |required: &Vec<SymbolPath>, documented: &SymbolPath| {
+                    required.iter().any(|spelling| {
+                        if *spelling == anyhow_error {
+                            self.names_same_type(spelling, documented)
+                        } else {
+                            self.paths_match(spelling, documented)
+                        }
+                    })
+                };
+                !documented.is_empty()
+                    && targets.iter().all(|required| {
+                        documented
+                            .iter()
+                            .any(|documented| matches(required, documented))
+                    })
+                    && documented.iter().all(|documented| {
+                        targets.iter().any(|required| matches(required, documented))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The indices of the direct bullets whose head names `error_type` or one of its variants, or
+    /// of every direct bullet if `error_type` is [`None`].
+    fn bullets_of_error_type(&self, error_type: Option<&SymbolPath>) -> Vec<usize> {
+        let documents = |head: &SymbolPath| {
+            error_type.is_none_or(|error_type| self.names_type_or_variant(error_type, head))
+        };
+        self.section
+            .direct_bullets
+            .iter()
+            .enumerate()
+            .filter(|(_, bullet)| documents(&bullet.head))
+            .map(|(bullet_index, _)| bullet_index)
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// Whether `documented` names `error_type` or one of its variants, as [`Self::names_same_type`]
+    /// decides.
+    fn names_type_or_variant(&self, error_type: &SymbolPath, documented: &SymbolPath) -> bool {
+        self.names_same_type(error_type, documented)
+            || documented
+                .parent()
+                .is_some_and(|parent| self.names_same_type(error_type, &parent))
+    }
+
+    /// # Returns
+    ///
+    /// Whether `fact` and `documented` name the same type: by [`FileIndex::names_same_type`], or
+    /// because the file's qualifier links link their qualifiers.
+    fn names_same_type(&self, fact: &SymbolPath, documented: &SymbolPath) -> bool {
+        self.file_index
+            .names_same_type(&self.fn_item.scope, fact, documented)
+            || self.is_loosely_paired(fact, documented)
+    }
+
+    /// # Returns
+    ///
+    /// The indices of the direct bullets whose head is `anyhow::Error`.
+    fn anyhow_error_bullets(&self) -> Vec<usize> {
+        let anyhow_error = SymbolPath::anyhow_error();
+        self.section
+            .direct_bullets
+            .iter()
+            .enumerate()
+            .filter(|(_, bullet)| bullet.head == anyhow_error)
+            .map(|(bullet_index, _)| bullet_index)
+            .collect()
+    }
+
+    /// Finds a well-formed direct bullet, in either subsection, that names an error that the
+    /// `Either` `obligation` maps its callee's error into, and that names no error the body returns
+    /// directly: the bullet documents the mapped call as a head. The bullet is recorded in `state`
+    /// with the call bullet that replaces it.
+    ///
+    /// # Returns
+    ///
+    /// Whether there is such a bullet.
+    fn record_mapped_placement(
+        &self,
+        obligation_index: usize,
+        obligation: &Obligation,
+        coverage: &Coverage,
+        state: &mut CheckState,
+    ) -> bool {
+        let ObligationKind::Either { callee, errors } = &obligation.kind else {
+            return false;
+        };
+        let Some(bullet_index) = (0..errors.len())
+            .flat_map(|error_index| {
+                sorted_docs(
+                    &coverage.mapped,
+                    ErrorKey {
+                        obligation_index,
+                        error_index,
+                    },
+                )
+            })
+            .find(|bullet_index| {
+                self.section.direct_bullets[*bullet_index].status != BulletStatus::Malformed
+                    && !coverage.directs.paired_docs.contains(bullet_index)
+            })
+        else {
+            return false;
+        };
+        let Some(requirement) = self.call_requirement(&obligation.kind) else {
+            return false;
+        };
+        state.reported_directs.insert(bullet_index);
+        let replacement = MappedCall {
+            callee: callee.primary().clone(),
+            suggestion: self.call_suggestion(callee.primary(), &requirement),
+        };
+        match state
+            .mapped_placements
+            .iter_mut()
+            .find(|placement| placement.bullet_index == bullet_index)
+        {
+            Some(placement) => placement.mapped_calls.push(replacement),
+            None => state.mapped_placements.push(MappedPlacement {
+                bullet_index,
+                mapped_calls: vec![replacement],
+            }),
+        }
+        true
+    }
+
+    /// # Returns
+    ///
+    /// The finding of a direct bullet that names an error that the body maps the errors of the
+    /// calls of `placement` into, at the bullet.
+    fn mapped_placement_finding(&self, placement: &MappedPlacement) -> Finding {
+        let bullet = &self.section.direct_bullets[placement.bullet_index];
+        let callees: Vec<String> = placement
+            .mapped_calls
+            .iter()
+            .map(|mapped_call| format!("`{}`", mapped_call.callee))
+            .collect();
+        let suggestions: Vec<String> = placement
+            .mapped_calls
+            .iter()
+            .map(|mapped_call| format!("\"{}\"", mapped_call.suggestion))
+            .collect();
+        let whose_errors = match callees.as_slice() {
+            [callee] => format!("{callee}'s errors"),
+            _ => format!("the errors of {}", join_words(&callees)),
+        };
+        Finding {
+            position: bullet.position,
+            message: format!(
+                "[`{}`] is what `{}` maps {whose_errors} into; replace the bullet with {} under \
+                 `{}`",
+                bullet.head,
+                self.fn_item.name,
+                join_words(&suggestions),
+                SubsectionKind::ForwardedFromCalls.title()
+            ),
+        }
+    }
+
+    /// Reports a mismatch: the first paired bullet that documents no other obligation and has no
+    /// finding yet is reported for its `as` clause. If there is none, the obligation is missing.
+    ///
+    /// # Returns
+    ///
+    /// The finding, or [`None`] if the obligation's kind doesn't fit the mismatched bullets: a
+    /// `Returned directly` bullet's mismatch of an obligation other than a `Direct`, or a call
+    /// bullet's mismatch of an obligation without a callee.
+    fn mismatch_finding(
+        &self,
+        obligations: &[&Obligation],
+        mismatch: &Mismatch,
+        state: &mut CheckState,
+    ) -> Option<Finding> {
+        let obligation = obligations[mismatch.obligation_index];
+        match &mismatch.bullets {
+            MismatchedBullets::Direct { bullet_indices } => {
+                let ObligationKind::Direct { error, mapping } = &obligation.kind else {
+                    return None;
+                };
+                let Some(bullet_index) = bullet_indices.iter().copied().find(|bullet_index| {
+                    !state.documenting_directs.contains(bullet_index)
+                        && !state.reported_directs.contains(bullet_index)
+                }) else {
+                    return Some(self.missing_direct_finding(obligation, error, mapping));
+                };
+                state.reported_directs.insert(bullet_index);
+                let bullet = &self.section.direct_bullets[bullet_index];
+                let requirement = self.direct_requirement(error, mapping, &bullet.head);
+                let suggested_head = match (&requirement, error.converted_from()) {
+                    (AsRequirement::Absent, Some(_)) => error.primary(),
+                    _ => &bullet.head,
+                };
+                Some(Finding {
+                    position: bullet.position,
+                    message: format!(
+                        "{}, but its bullet {}; write \"{}\"{}",
+                        self.describe_direct(error, mapping, &requirement, true),
+                        describe_as_clause(bullet.as_targets.as_ref()),
+                        direct_suggestion(suggested_head, &requirement),
+                        placeholder_hint(&requirement)
+                    ),
+                })
+            }
+            MismatchedBullets::Call { bullet_indices } => {
+                let Some(bullet_index) = bullet_indices.iter().copied().find(|bullet_index| {
+                    !state.documenting_calls.contains(bullet_index)
+                        && !state.reported_calls.contains(bullet_index)
+                }) else {
+                    return match &obligation.kind {
+                        ObligationKind::HigherOrder { closure_errors, .. } => self
+                            .missing_higher_order_finding(
+                                obligation,
+                                &vec![false; closure_errors.len()],
+                            ),
+                        _ => self.missing_call_finding(obligation),
+                    };
+                };
+                let requirement = self.call_requirement(&obligation.kind)?;
+                state.reported_calls.insert(bullet_index);
+                let bullet = &self.section.call_bullets[bullet_index];
+                Some(Finding {
+                    position: bullet.position,
+                    message: format!(
+                        "{}, but its bullet {}; write \"{}\"{}",
+                        self.describe_call(&obligation.kind, &bullet.callee, true),
+                        describe_as_clause(bullet.as_targets.as_ref()),
+                        self.call_suggestion(&bullet.callee, &requirement),
+                        placeholder_hint(&requirement)
+                    ),
+                })
+            }
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The findings of the well-formed call bullets that repeat an earlier one's callee and `as`
+    /// clause, which are recorded as reported in `state`.
+    fn duplicate_call_findings(&self, state: &mut CheckState) -> Vec<Finding> {
+        let mut seen = HashSet::new();
+        let mut findings = Vec::new();
+        for (bullet_index, bullet) in self.section.call_bullets.iter().enumerate() {
+            if bullet.status != BulletStatus::Placed {
+                continue;
+            }
+            if !seen.insert((&bullet.callee, &bullet.as_targets)) {
+                state.reported_calls.insert(bullet_index);
+                findings.push(Finding {
+                    position: bullet.position,
+                    message: format!(
+                        "\"{}'s errors\" repeats an earlier bullet with the same `as` clause; \
+                         remove it",
+                        bullet.reference()
+                    ),
+                });
+            }
+        }
+        findings
+    }
+
+    /// Finds the well-formed bullets that are paired with obligations but document none of them,
+    /// since their `as` clause fits none: a direct bullet paired with `Direct` errors, and a call
+    /// bullet paired with callees. Bullets with a finding are skipped.
+    ///
+    /// # Returns
+    ///
+    /// A finding for each such bullet, which describes how the body maps what the bullet names.
+    fn extra_bullet_findings(
+        &self,
+        obligations: &[&Obligation],
+        coverage: &Coverage,
+        state: &CheckState,
+    ) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
+            if bullet.status != BulletStatus::Placed
+                || state.documenting_directs.contains(&bullet_index)
+                || state.reported_directs.contains(&bullet_index)
+            {
+                continue;
+            }
+            let mut paired: Vec<ErrorKey> = coverage
+                .directs
+                .pairs
+                .iter()
+                .filter(|(_, doc_key)| *doc_key == bullet_index)
+                .map(|(error_key, _)| *error_key)
+                .collect();
+            paired.sort_unstable_by_key(|error_key| error_key.obligation_index);
+            let descriptions: Vec<String> = paired
+                .iter()
+                .filter_map(
+                    |error_key| match &obligations[error_key.obligation_index].kind {
+                        ObligationKind::Direct { error, mapping } => Some(self.describe_direct(
+                            error,
+                            mapping,
+                            &self.direct_requirement(error, mapping, &bullet.head),
+                            true,
+                        )),
+                        _ => None,
+                    },
+                )
+                .collect();
+            if descriptions.is_empty() {
+                continue;
+            }
+            findings.push(Finding {
+                position: bullet.position,
+                message: format!(
+                    "\"{}\" documents nothing: {}; remove the bullet",
+                    bullet.quoted(),
+                    descriptions.join(", and ")
+                ),
+            });
+        }
+        for (bullet_index, bullet) in self.section.call_bullets.iter().enumerate() {
+            if bullet.status != BulletStatus::Placed
+                || state.documenting_calls.contains(&bullet_index)
+                || state.reported_calls.contains(&bullet_index)
+            {
+                continue;
+            }
+            let paired = sorted_facts(&coverage.calls, bullet_index);
+            let descriptions: Vec<String> = paired
+                .iter()
+                .map(|obligation_index| {
+                    self.describe_call(&obligations[*obligation_index].kind, &bullet.callee, true)
+                })
+                .collect();
+            if descriptions.is_empty() {
+                continue;
+            }
+            findings.push(Finding {
+                position: bullet.position,
+                message: format!(
+                    "\"{}\" documents nothing: {}; remove the bullet",
+                    bullet.quoted(),
+                    descriptions.join(", and ")
+                ),
+            });
+        }
+        findings
+    }
+
+    /// Finds the well-formed bullets that document nothing the body does:
+    ///
+    /// * A direct bullet whose head names a function that the body forwards, which documents a call
+    ///   in the wrong subsection.
+    /// * Unless the body has an unresolved mapper, a direct bullet that pairs with no error and
+    ///   isn't kept by [`Self::is_kept_direct`]: if its head is an error that the body maps a
+    ///   call's error into, the call's bullet documents it; otherwise, unless the body mentions it,
+    ///   it is stale.
+    /// * A call bullet that pairs with no callee and whose callee [`Self::is_stale_forward`] finds
+    ///   stale. A bullet that names a `let` closure is told so.
+    ///
+    /// # Returns
+    ///
+    /// A finding for each such bullet.
+    fn stale_findings(
+        &self,
+        obligations: &[&Obligation],
+        coverage: &Coverage,
+        state: &CheckState,
+    ) -> Vec<Finding> {
+        let fn_name = &self.fn_item.name;
+        let mut findings = Vec::new();
+        for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
+            if bullet.status != BulletStatus::Placed
+                || state.paired_directs.contains(&bullet_index)
+                || state.reported_directs.contains(&bullet_index)
+            {
+                continue;
+            }
+            if coverage.callee_heads.paired_docs.contains(&bullet_index) {
+                findings.push(self.callee_head_finding(bullet));
+                continue;
+            }
+            if self.facts.has_opaque_error || self.is_kept_direct(bullet) {
+                continue;
+            }
+            if let Some(mapped_call) = self.mapped_call_of(obligations, coverage, bullet_index) {
+                findings.push(self.mapped_head_finding(bullet, &mapped_call));
+                continue;
+            }
+            if self.is_mentioned(&bullet.head) {
+                continue;
+            }
+            findings.push(Finding {
+                position: bullet.position,
+                message: format!(
+                    "[`{}`] is documented under `{}`, but `{fn_name}` never returns it directly; \
+                     remove the bullet, or document the call that returns it under `{}`",
+                    bullet.head,
+                    SubsectionKind::ReturnedDirectly.title(),
+                    SubsectionKind::ForwardedFromCalls.title()
+                ),
+            });
+        }
+        for (bullet_index, bullet) in self.section.call_bullets.iter().enumerate() {
+            if bullet.status != BulletStatus::Placed
+                || coverage.calls.paired_docs.contains(&bullet_index)
+                || state.reported_calls.contains(&bullet_index)
+                || !self.is_stale_forward(&bullet.callee)
+            {
+                continue;
+            }
+            let message = if self.names_closure(&bullet.callee) {
+                self.closure_bullet_message(bullet)
+            } else {
+                format!(
+                    "\"{}'s errors\" names a function whose errors `{fn_name}` never forwards",
+                    bullet.reference()
+                )
+            };
+            findings.push(Finding {
+                position: bullet.position,
+                message,
+            });
+        }
+        findings
+    }
+
+    /// # Returns
+    ///
+    /// The finding of the direct bullet at `bullet_index`, which is under `Forwarded from calls`:
+    /// if it pairs with no error, a head that names a function the body forwards, or an error that
+    /// the body maps a call's error into, documents the call, whose bullet documents it, so it is
+    /// reported for removal. Otherwise it is told to move to `Returned directly`.
+    fn misplaced_direct_finding(
+        &self,
+        obligations: &[&Obligation],
+        coverage: &Coverage,
+        bullet_index: usize,
+    ) -> Finding {
+        let bullet = &self.section.direct_bullets[bullet_index];
+        if !coverage.directs.paired_docs.contains(&bullet_index) {
+            if coverage.callee_heads.paired_docs.contains(&bullet_index) {
+                return self.callee_head_finding(bullet);
+            }
+            if let Some(mapped_call) = self.mapped_call_of(obligations, coverage, bullet_index) {
+                return self.mapped_head_finding(bullet, &mapped_call);
+            }
+        }
+        Finding {
+            position: bullet.position,
+            message: format!(
+                "[`{}`] documents an error rather than a forwarded call; move it to `{}`",
+                bullet.head,
+                SubsectionKind::ReturnedDirectly.title()
+            ),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The finding of `bullet`, whose head names a function whose errors the body forwards and
+    /// whose call bullet documents them, at the bullet.
+    fn callee_head_finding(&self, bullet: &DirectBullet) -> Finding {
+        Finding {
+            position: bullet.position,
+            message: format!(
+                "[`{}`] names a function rather than an error, and `{}` documents the errors that \
+                 `{}` forwards from it; remove the bullet",
+                bullet.head,
+                SubsectionKind::ForwardedFromCalls.title(),
+                self.fn_item.name
+            ),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The finding of `bullet`, whose head names an error that the body maps the errors of
+    /// `mapped_call` into, which its call bullet documents, at the bullet.
+    fn mapped_head_finding(&self, bullet: &DirectBullet, mapped_call: &MappedCall) -> Finding {
+        Finding {
+            position: bullet.position,
+            message: format!(
+                "[`{}`] is what `{}` maps `{}`'s errors into, which \"{}\" documents under `{}`; \
+                 remove the bullet",
+                bullet.head,
+                self.fn_item.name,
+                mapped_call.callee,
+                mapped_call.suggestion,
+                SubsectionKind::ForwardedFromCalls.title()
+            ),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The first call, in obligation order, whose error an `Either` maps into an error that the
+    /// head of the direct bullet at `bullet_index` names, with the call bullet that documents it,
+    /// or [`None`] if there is none.
+    fn mapped_call_of(
+        &self,
+        obligations: &[&Obligation],
+        coverage: &Coverage,
+        bullet_index: usize,
+    ) -> Option<MappedCall> {
+        let obligation_index = coverage
+            .mapped
+            .pairs
+            .iter()
+            .filter(|(_, doc_key)| *doc_key == bullet_index)
+            .map(|(error_key, _)| error_key.obligation_index)
+            .min()?;
+        let kind = &obligations[obligation_index].kind;
+        let callee = kind.callee()?.primary();
+        let requirement = self.call_requirement(kind)?;
+        Some(MappedCall {
+            callee: callee.clone(),
+            suggestion: self.call_suggestion(callee, &requirement),
+        })
+    }
+
+    /// Finds a well-formed direct bullet, in either subsection, whose head names the callee of
+    /// `obligation`, a call without a call bullet, and pairs with no error: the bullet documents
+    /// the call as a head. A finding at the bullet is recorded in `state`, unless it has one.
+    ///
+    /// # Returns
+    ///
+    /// Whether there is such a bullet.
+    fn record_callee_placement(
+        &self,
+        obligation_index: usize,
+        obligation: &Obligation,
+        coverage: &Coverage,
+        state: &mut CheckState,
+    ) -> bool {
+        let Some(bullet_index) = sorted_docs(&coverage.callee_heads, obligation_index)
+            .into_iter()
+            .find(|bullet_index| {
+                self.section.direct_bullets[*bullet_index].status != BulletStatus::Malformed
+                    && !coverage.directs.paired_docs.contains(bullet_index)
+            })
+        else {
+            return false;
+        };
+        let Some(requirement) = self.call_requirement(&obligation.kind) else {
+            return false;
+        };
+        if state.reported_directs.insert(bullet_index) {
+            let bullet = &self.section.direct_bullets[bullet_index];
+            state.findings.push(Finding {
+                position: bullet.position,
+                message: format!(
+                    "[`{}`] names a function whose errors `{}` forwards rather than an error; \
+                     replace the bullet with \"{}\" under `{}`",
+                    bullet.head,
+                    self.fn_item.name,
+                    self.call_suggestion(&bullet.head, &requirement),
+                    SubsectionKind::ForwardedFromCalls.title()
+                ),
+            });
+        }
+        true
+    }
+
+    /// # Returns
+    ///
+    /// Whether `callee` is one segment that the body binds a closure to with `let`.
+    fn names_closure(&self, callee: &SymbolPath) -> bool {
+        callee.len() == 1 && self.facts.closure_names.contains(callee.last())
+    }
+
+    /// # Returns
+    ///
+    /// The finding message of a call bullet that names a `let` closure of the body.
+    fn closure_bullet_message(&self, bullet: &CallBullet) -> String {
+        format!(
+            "\"{}'s errors\" names a closure, which is never a callee; document the calls whose \
+             errors `{}` returns, which `{}` forwards",
+            bullet.reference(),
+            bullet.callee,
+            self.fn_item.name
+        )
     }
 
     /// # Returns
@@ -409,57 +1250,34 @@ impl FnCheck<'_, '_> {
             .any(|mention| self.fn_item.scope.matches_mention(documented, mention))
     }
 
-    /// Decides whether a variant bullet that the body doesn't return is kept anyway.
+    /// Decides whether a direct bullet that the body doesn't return is kept anyway.
     ///
     /// The bullet is kept in these cases:
     ///
-    /// * A head path names the fn's own error type, which the signature guarantees.
-    /// * The body has an opaque source, and every head path names an error type rather than a
-    ///   variant, since the opaque source may produce that type.
-    /// * A head path names a variant of a type `X` that the body converts into with `X::from`, and
-    ///   some `From` conversion into `X` may build it: any variant if the file doesn't declare `X`,
-    ///   or one that the file's conversions build.
+    /// * Its head names the fn's own error type, which the signature guarantees.
+    /// * The body has an opaque source, and its head names an error type rather than a variant,
+    ///   since the opaque source may produce that type.
     ///
     /// # Returns
     ///
     /// Whether the bullet is kept.
-    fn is_kept_variant(&self, bullet: &VariantBullet) -> bool {
-        let names_conversion_target = bullet.head_paths.iter().any(|path| {
-            path.qualifier()
-                .filter(|qualifier| self.facts.conversion_targets.contains(*qualifier))
-                .is_some_and(|qualifier| {
-                    self.file_index
-                        .conversion_variants_into(qualifier)
-                        .is_none_or(|variants| {
-                            variants
-                                .iter()
-                                .any(|variant| self.fn_item.scope.matches_exactly(variant, path))
-                        })
-                })
-        });
-        if names_conversion_target {
-            return true;
-        }
+    fn is_kept_direct(&self, bullet: &DirectBullet) -> bool {
         let names_own_error_type =
             self.fn_item
                 .own_error_type
                 .as_ref()
                 .is_some_and(|own_error_type| {
-                    bullet
-                        .head_paths
-                        .iter()
-                        .any(|path| self.fn_item.scope.matches_exactly(path, own_error_type))
+                    self.fn_item
+                        .scope
+                        .matches_exactly(&bullet.head, own_error_type)
                 });
-        let names_only_error_types = bullet
-            .head_paths
-            .iter()
-            .all(|path| !path.qualifier().is_some_and(is_upper_camel_case));
-        names_own_error_type || (self.facts.has_opaque_source && names_only_error_types)
+        let names_error_type = !bullet.head.qualifier().is_some_and(is_upper_camel_case);
+        names_own_error_type || (self.facts.has_opaque_source && names_error_type)
     }
 
-    /// Decides whether a forward path that no callee matches is stale.
+    /// Decides whether a call bullet's callee that no obligation names is stale.
     ///
-    /// The path is kept in these cases:
+    /// The callee is kept in these cases:
     ///
     /// * It matches a nested callee: a callee whose error leaves a closure or an async block of the
     ///   body, such as a `?` inside an async block that the body hands to a helper, or the callee
@@ -471,11 +1289,11 @@ impl FnCheck<'_, '_> {
     ///   join handle the body awaits.
     /// * It names a callable parameter of the fn that the body mentions.
     ///
-    /// A path that the body only mentions, such as a call whose `Option` it checks, is stale.
+    /// A callee that the body only mentions, such as a call whose `Option` it checks, is stale.
     ///
     /// # Returns
     ///
-    /// Whether the forward path is stale.
+    /// Whether the callee is stale.
     fn is_stale_forward(&self, documented: &SymbolPath) -> bool {
         if self.facts.nested_callees.iter().any(|nested_callee| {
             self.fn_item
@@ -500,6 +1318,18 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
+    /// Whether `fact` and `documented` match: exactly, loosely as [`Self::is_loosely_paired`]
+    /// decides, or as `Self` and a name of `Self`.
+    fn paths_match(&self, fact: &SymbolPath, documented: &SymbolPath) -> bool {
+        let names_self =
+            |path: &SymbolPath| path.len() == 1 && self.fn_item.scope.is_self_name(path.last());
+        self.fn_item.scope.matches_exactly(fact, documented)
+            || self.is_loosely_paired(fact, documented)
+            || (names_self(fact) && names_self(documented))
+    }
+
+    /// # Returns
+    ///
     /// Whether `fact` and `documented` match loosely: their last segments are equal, both are
     /// qualified, and the file's qualifier links link their qualifiers.
     fn is_loosely_paired(&self, fact: &SymbolPath, documented: &SymbolPath) -> bool {
@@ -514,179 +1344,344 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// The finding of an obligation that the section doesn't document, at the obligation's
-    /// position. `documented_errors` tells, for each error of the obligation, whether the section
-    /// documents it, so that an `Either` or a `HigherOrder` asks only for the undocumented ones.
-    fn missing_finding(&self, obligation: &Obligation, documented_errors: &[bool]) -> Finding {
-        let fn_name = &self.fn_item.name;
-        let message = match &obligation.kind {
-            ObligationKind::Direct { error } => {
-                let error = error.primary();
-                format!(
-                    "`{fn_name}` returns [`{error}`] directly, but `# Errors` has no bullet for \
-                     it; add \"* [`{error}`] if ...\""
-                )
-            }
-            ObligationKind::Forward { callee } => {
-                let callee = callee.primary();
-                format!(
-                    "`{fn_name}` forwards errors from `{callee}`, but `# Errors` does not list \
-                     it; add \"* Forwards [`{callee}`]'s return values on failure.\""
-                )
-            }
-            ObligationKind::Either { callee, errors } => {
-                let callee = callee.primary();
-                let error_paths: Vec<SymbolPath> =
-                    errors.iter().map(|error| error.primary().clone()).collect();
-                let error_links = join_links(&error_paths);
-                let (documented, undocumented) = split_documented(&error_paths, documented_errors);
-                if documented.is_empty() {
-                    let variant_suggestion = match error_paths.as_slice() {
-                        [error] => format!("\"* [`{error}`] if ...\""),
-                        _ => "a variant bullet for each of them".to_owned(),
-                    };
-                    format!(
-                        "`{fn_name}` maps errors from `{callee}` into {error_links}, but `# \
-                         Errors` documents neither; add \"* Forwards [`{callee}`]'s return values \
-                         on failure.\" or {variant_suggestion}"
-                    )
-                } else {
-                    format!(
-                        "`{fn_name}` maps errors from `{callee}` into {error_links}, but `# \
-                         Errors` documents only {}; add \"* Forwards [`{callee}`]'s return values \
-                         on failure.\" or a variant bullet for {}",
-                        join_links(&documented),
-                        join_links(&undocumented)
-                    )
-                }
-            }
-            ObligationKind::HelperError { helper, error_type } => {
-                let helper = helper.primary();
-                let type_suggestion = error_type
-                    .as_ref()
-                    .map_or_default(|error_type| format!(", or \"* [`{error_type}`] if ...\""));
-                let built = error_type.as_ref().map_or_else(
-                    || "an error".to_owned(),
-                    |error_type| format!("the [`{error_type}`]"),
-                );
-                format!(
-                    "`{fn_name}` returns {built} that `{helper}` builds, but `# Errors` has no \
-                     bullet for it; add a bullet for the variant `{helper}` \
-                     builds{type_suggestion}"
-                )
-            }
-            ObligationKind::EitherUnknown { callee, mapper } => {
-                let callee = callee.primary();
-                format!(
-                    "`{fn_name}` maps errors from `{callee}` with {mapper}, but `# Errors` \
-                     documents neither; add \"* Forwards [`{callee}`]'s return values on \
-                     failure.\" or a variant bullet"
-                )
-            }
-            ObligationKind::HigherOrder {
-                callee,
-                closure_errors,
-            } => {
-                let callee = callee.primary();
-                let error_paths: Vec<SymbolPath> = closure_errors
-                    .iter()
-                    .map(|error| error.primary().clone())
-                    .collect();
-                let error_links = join_links(&error_paths);
-                let (documented, undocumented) = split_documented(&error_paths, documented_errors);
-                if documented.is_empty() {
-                    format!(
-                        "`{fn_name}` forwards errors from `{callee}`, whose closures return \
-                         {error_links}, but `# Errors` documents neither; add \"* Forwards \
-                         [`{callee}`]'s return values on failure.\" or a variant bullet for each \
-                         closure error"
-                    )
-                } else {
-                    format!(
-                        "`{fn_name}` forwards errors from `{callee}`, whose closures return \
-                         {error_links}, but `# Errors` documents only {}; add \"* Forwards \
-                         [`{callee}`]'s return values on failure.\" or a variant bullet for {}",
-                        join_links(&documented),
-                        join_links(&undocumented)
-                    )
-                }
-            }
-        };
+    /// The finding of a `Direct` error that no direct bullet documents, at the obligation.
+    fn missing_direct_finding(
+        &self,
+        obligation: &Obligation,
+        error: &Spellings,
+        mapping: &Mapping,
+    ) -> Finding {
+        let requirement = self.direct_requirement(error, mapping, error.primary());
         Finding {
             position: obligation.position,
-            message,
+            message: format!(
+                "{}, but `{}` has no bullet for it; add \"{}\"{}",
+                self.describe_direct(error, mapping, &requirement, false),
+                SubsectionKind::ReturnedDirectly.title(),
+                direct_suggestion(error.primary(), &requirement),
+                placeholder_hint(&requirement)
+            ),
         }
     }
 
     /// # Returns
     ///
-    /// The finding of a variant bullet that the body never returns, at the bullet.
-    fn stale_variant_finding(&self, bullet: &VariantBullet) -> Finding {
-        let fn_name = &self.fn_item.name;
-        let head_links = join_links(&bullet.head_paths);
-        let (verb, pronoun) = if bullet.head_paths.len() == 1 {
-            ("is", "it")
-        } else {
-            ("are", "them")
+    /// The finding of a `HelperError` that no direct bullet documents, at the obligation, or
+    /// [`None`] for an obligation of another kind.
+    fn missing_helper_finding(&self, obligation: &Obligation) -> Option<Finding> {
+        let ObligationKind::HelperError { helper, error_type } = &obligation.kind else {
+            return None;
         };
-        Finding {
-            position: bullet.position,
-            message: format!(
-                "{head_links} {verb} documented, but `{fn_name}` never returns {pronoun} \
-                 directly; if a callee returns {pronoun}, write \"* Forwards [`callee`]'s return \
-                 values on failure.\" instead, or remove the bullet"
-            ),
-        }
-    }
-
-    /// # Returns
-    ///
-    /// The finding of a forward bullet's path whose errors the body never forwards, at the bullet.
-    fn stale_forward_finding(&self, bullet: &ForwardBullet, documented: &SymbolPath) -> Finding {
         let fn_name = &self.fn_item.name;
-        Finding {
-            position: bullet.position,
+        let helper = helper.primary();
+        let type_suggestion = error_type
+            .as_ref()
+            .map_or_default(|error_type| format!(", or \"* [`{error_type}`] if ...\""));
+        let built = error_type.as_ref().map_or_else(
+            || "an error".to_owned(),
+            |error_type| format!("the [`{error_type}`]"),
+        );
+        Some(Finding {
+            position: obligation.position,
             message: format!(
-                "\"Forwards [`{documented}`]\" names a function whose errors `{fn_name}` never \
-                 forwards"
+                "`{fn_name}` returns {built} that `{helper}` builds, but `{}` has no bullet for \
+                 it; add a bullet for the variant `{helper}` builds{type_suggestion}",
+                SubsectionKind::ReturnedDirectly.title()
             ),
-        }
+        })
     }
 
     /// # Returns
     ///
-    /// The one finding that replaces the missing forwards and the stale variants of the fn, at the
-    /// section's header.
-    fn delegation_finding(
+    /// The finding of a call obligation that no call bullet documents, at the obligation, or
+    /// [`None`] for an obligation without a callee.
+    fn missing_call_finding(&self, obligation: &Obligation) -> Option<Finding> {
+        let (callee, requirement) = obligation
+            .kind
+            .callee()
+            .zip(self.call_requirement(&obligation.kind))?;
+        let option_hint = match &obligation.kind {
+            ObligationKind::Forward {
+                mapping: Mapping::Context,
+                ..
+            } if self.fn_item.is_anyhow => format!(
+                ", or \"* [`{}`] if ...\" under `{}` if it is an `Option`",
+                SymbolPath::anyhow_error(),
+                SubsectionKind::ReturnedDirectly.title()
+            ),
+            _ => String::new(),
+        };
+        Some(Finding {
+            position: obligation.position,
+            message: format!(
+                "{}, but `{}` has no bullet for it; add \"{}\"{}{option_hint}",
+                self.describe_call(&obligation.kind, callee.primary(), false),
+                SubsectionKind::ForwardedFromCalls.title(),
+                self.call_suggestion(callee.primary(), &requirement),
+                placeholder_hint(&requirement)
+            ),
+        })
+    }
+
+    /// # Returns
+    ///
+    /// The finding of a `HigherOrder` that neither a call bullet nor direct bullets for all of its
+    /// closure errors document, at the obligation, or [`None`] for an obligation of another kind.
+    /// `documented_errors` tells, for each closure error, whether a direct bullet documents it, so
+    /// that only the undocumented ones are asked for.
+    fn missing_higher_order_finding(
         &self,
-        missing_forwards: &[&Obligation],
-        num_stale_variants: usize,
-    ) -> Finding {
+        obligation: &Obligation,
+        documented_errors: &[bool],
+    ) -> Option<Finding> {
+        let ObligationKind::HigherOrder {
+            callee,
+            closure_errors,
+            mapping,
+        } = &obligation.kind
+        else {
+            return None;
+        };
         let fn_name = &self.fn_item.name;
-        let callees: Vec<&SymbolPath> = missing_forwards
+        let callee = callee.primary();
+        let error_paths: Vec<SymbolPath> = closure_errors
             .iter()
-            .filter_map(|obligation| obligation.kind.callee().map(Spellings::primary))
+            .map(|error| error.primary().clone())
             .collect();
-        let callee_names = callees
-            .iter()
-            .map(|callee| format!("`{callee}`"))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        let suggestions = callees
-            .iter()
-            .map(|callee| format!("\"* Forwards [`{callee}`]'s return values on failure.\""))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        let variants = counted(num_stale_variants, "variant");
-        let pronoun = if callees.len() == 1 { "it" } else { "them" };
-        Finding {
-            position: self.section.header,
-            message: format!(
-                "`{fn_name}` lists {variants} it never returns directly, and forwards \
-                 {callee_names} without listing {pronoun}; replace them with {suggestions}"
+        let (documented, undocumented) = split_documented(&error_paths, documented_errors);
+        let call_suggestion = self.call_suggestion(callee, &self.mapping_requirement(mapping));
+        let calls = SubsectionKind::ForwardedFromCalls.title();
+        let directs = SubsectionKind::ReturnedDirectly.title();
+        let message = if documented.is_empty() {
+            let error_suggestion = match error_paths.as_slice() {
+                [error] => format!("\"* [`{error}`] if ...\""),
+                _ => "a bullet for each closure error".to_owned(),
+            };
+            format!(
+                "`{fn_name}` forwards errors from `{callee}`, whose closures return {}, but `# \
+                 Errors` documents neither; add \"{call_suggestion}\" under `{calls}` or \
+                 {error_suggestion} under `{directs}`",
+                join_links(&error_paths, " and ")
+            )
+        } else {
+            format!(
+                "`{fn_name}` forwards errors from `{callee}`, whose closures return {}, but \
+                 `{directs}` documents only {}; add \"{call_suggestion}\" under `{calls}` or a \
+                 bullet for {} under `{directs}`",
+                join_links(&error_paths, " and "),
+                join_links(&documented, " and "),
+                join_links(&undocumented, " and ")
+            )
+        };
+        Some(Finding {
+            position: obligation.position,
+            message,
+        })
+    }
+
+    /// # Returns
+    ///
+    /// The description of the `Direct` error `error`, mapped by `mapping`, whose bullet must fit
+    /// `requirement`, for messages. If `is_mismatch` is set, an error without a conversion says so,
+    /// and so does an error that a `From` conversion of the file respelled, with the error it was
+    /// converted from.
+    fn describe_direct(
+        &self,
+        error: &Spellings,
+        mapping: &Mapping,
+        requirement: &AsRequirement,
+        is_mismatch: bool,
+    ) -> String {
+        let fn_name = &self.fn_item.name;
+        let error_path = error.primary();
+        let how = match (requirement, error.wrapper(), mapping) {
+            (AsRequirement::Absent, ..) if is_mismatch => error.converted_from().map_or_else(
+                || " without converting it".to_owned(),
+                |converted_from| {
+                    format!(
+                        ", converted from [`{converted_from}`] by a `From` conversion of this \
+                         file, which needs no `as`"
+                    )
+                },
+            ),
+            (AsRequirement::Absent, ..) => String::new(),
+            (AsRequirement::Targets { .. }, Some(wrapper), _)
+                if !self.fn_item.scope.matches_exactly(wrapper, error_path) =>
+            {
+                format!(", wrapped in [`{wrapper}`]")
+            }
+            (
+                _,
+                _,
+                Mapping::Converted {
+                    target: Some(target),
+                },
+            ) => format!(", converted into [`{target}`]"),
+            _ => ", converted into an error type that `errors-doc` can't name".to_owned(),
+        };
+        format!("`{fn_name}` returns [`{error_path}`] directly{how}")
+    }
+
+    /// # Returns
+    ///
+    /// The description of how the call obligation of `kind` maps its callee's error, with the
+    /// callee spelled as `callee`, for messages. If `is_mismatch` is set, a forward without an
+    /// explicit mapping says so.
+    fn describe_call(
+        &self,
+        kind: &ObligationKind,
+        callee: &SymbolPath,
+        is_mismatch: bool,
+    ) -> String {
+        let fn_name = &self.fn_item.name;
+        let mapping = match kind {
+            ObligationKind::Forward { mapping, .. }
+            | ObligationKind::HigherOrder { mapping, .. } => mapping,
+            ObligationKind::Either { errors, .. } => {
+                let errors: Vec<SymbolPath> =
+                    errors.iter().map(|error| error.primary().clone()).collect();
+                return format!(
+                    "`{fn_name}` maps errors from `{callee}` into {}",
+                    join_links(&errors, " or ")
+                );
+            }
+            ObligationKind::EitherUnknown { mapper, .. } => {
+                return format!(
+                    "`{fn_name}` maps errors from `{callee}` with {mapper}, which `errors-doc` \
+                     can't resolve"
+                );
+            }
+            ObligationKind::Direct { .. } | ObligationKind::HelperError { .. } => {
+                return format!("`{fn_name}` returns errors directly");
+            }
+        };
+        match mapping {
+            Mapping::Unchanged if is_mismatch => {
+                format!(
+                    "`{fn_name}` forwards errors from `{callee}` without mapping them explicitly"
+                )
+            }
+            Mapping::Context if self.fn_item.is_anyhow && is_mismatch => format!(
+                "`{fn_name}` forwards errors from `{callee}` with an anyhow context, which needs \
+                 no `as` in an `anyhow` fn"
+            ),
+            Mapping::Context if !self.fn_item.is_anyhow => format!(
+                "`{fn_name}` wraps errors from `{callee}` in an [`{}`]",
+                SymbolPath::anyhow_error()
+            ),
+            Mapping::Unchanged | Mapping::Context => {
+                format!("`{fn_name}` forwards errors from `{callee}`")
+            }
+            Mapping::Converted {
+                target: Some(target),
+            } => format!("`{fn_name}` converts errors from `{callee}` into [`{target}`]"),
+            Mapping::Converted { target: None } => format!(
+                "`{fn_name}` converts errors from `{callee}` into an error type that `errors-doc` \
+                 can't name"
             ),
         }
     }
+
+    /// # Returns
+    ///
+    /// The bullet that documents a call to `callee` with an `as` clause that fits `requirement`,
+    /// such as ``* [`load`]'s errors, as [`Error::Load`].``. A callable parameter is a code span.
+    fn call_suggestion(&self, callee: &SymbolPath, requirement: &AsRequirement) -> String {
+        let is_callable_param = callee.len() == 1
+            && self
+                .fn_item
+                .callable_params
+                .iter()
+                .any(|param| param == callee.last());
+        let reference = if is_callable_param {
+            format!("`{callee}`")
+        } else {
+            format!("[`{callee}`]")
+        };
+        format!("* {reference}'s errors{}.", as_clause_text(requirement))
+    }
+
+    /// # Returns
+    ///
+    /// The heading of the subsection of `kind`, one level below the section's header, such as
+    /// `## Returned directly`.
+    fn heading(&self, kind: SubsectionKind) -> String {
+        subsection_heading(self.section.level, kind)
+    }
+}
+
+/// What the `as` clause of a bullet must say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AsRequirement {
+    /// The bullet has no `as` clause.
+    Absent,
+
+    /// The bullet's `as` targets name exactly the `targets`, each by one of its spellings.
+    Targets { targets: Vec<Vec<SymbolPath>> },
+
+    /// The bullet has no `as` clause, or one whose targets are as [`Self::Targets`] needs them.
+    AbsentOrTargets { targets: Vec<Vec<SymbolPath>> },
+
+    /// The bullet's `as` targets name `error_type` or its variants, which an explicit conversion
+    /// into the type may build.
+    TypeOrVariants { error_type: SymbolPath },
+
+    /// The bullet has an `as` clause, whose targets aren't checked.
+    Unchecked,
+}
+
+/// What the check of one fn has found out about its bullets so far.
+#[derive(Default)]
+struct CheckState {
+    /// The direct bullets paired with an error the body returns directly.
+    paired_directs: HashSet<usize>,
+
+    /// The direct bullets that document an obligation.
+    documenting_directs: HashSet<usize>,
+
+    /// The direct bullets that have a finding.
+    reported_directs: HashSet<usize>,
+
+    /// The call bullets that document an obligation.
+    documenting_calls: HashSet<usize>,
+
+    /// The call bullets that have a finding.
+    reported_calls: HashSet<usize>,
+
+    /// The paired bullets whose `as` clause doesn't fit their obligation, to report once all
+    /// obligations are checked.
+    mismatches: Vec<Mismatch>,
+
+    /// The direct bullets that document mapped calls instead of the call bullets that should.
+    mapped_placements: Vec<MappedPlacement>,
+
+    findings: Vec<Finding>,
+}
+
+/// An obligation whose paired bullets all have an `as` clause that doesn't fit it.
+struct Mismatch {
+    obligation_index: usize,
+    bullets: MismatchedBullets,
+}
+
+/// A direct bullet that names an error that the body maps calls' errors into, instead of call
+/// bullets for those calls.
+struct MappedPlacement {
+    bullet_index: usize,
+    mapped_calls: Vec<MappedCall>,
+}
+
+/// A call whose errors the body maps, with the call bullet that documents it.
+struct MappedCall {
+    callee: SymbolPath,
+    suggestion: String,
+}
+
+/// The bullets paired with a [`Mismatch`]'s obligation, in increasing order.
+#[derive(Debug, Clone)]
+enum MismatchedBullets {
+    Direct { bullet_indices: Vec<usize> },
+    Call { bullet_indices: Vec<usize> },
 }
 
 /// Identifies one error of one obligation, by the obligation's index among the unique obligations
@@ -697,37 +1692,22 @@ struct ErrorKey {
     error_index: usize,
 }
 
-/// Where a documented error path comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ErrorDocSource {
-    /// The head of the variant bullet at `variant_bullet_index`.
-    VariantBullet { variant_bullet_index: usize },
-
-    /// A link in the section's prose or in a bullet of another kind.
-    ProseLink,
-}
-
-/// Where a documented callee path comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum CalleeDocKey {
-    /// The path at `path_index` of the forward bullet at `forward_bullet_index`.
-    ForwardBullet {
-        forward_bullet_index: usize,
-        path_index: usize,
-    },
-
-    /// A link beyond the head of the variant bullet at `variant_bullet_index`.
-    VariantLink { variant_bullet_index: usize },
-}
-
-/// The pairings of a fn's obligations with its `# Errors` section.
+/// The pairings of a fn's obligations with its `# Errors` section, by bullet index.
 struct Coverage {
-    /// The returned errors paired with variant head paths and prose links.
-    errors: Pairing<ErrorKey, ErrorDocSource>,
+    /// The errors that the body returns directly, and those its closures return, paired with the
+    /// heads of the direct bullets.
+    directs: Pairing<ErrorKey, usize>,
 
-    /// The callees, keyed by their obligation's index, paired with the forward bullets' paths and
-    /// the variant bullets' links.
-    callees: Pairing<usize, CalleeDocKey>,
+    /// The errors that the body maps calls' errors into, paired with the heads of the direct
+    /// bullets.
+    mapped: Pairing<ErrorKey, usize>,
+
+    /// The callees, keyed by their obligation's index, paired with the call bullets' callees.
+    calls: Pairing<usize, usize>,
+
+    /// The callees, keyed by their obligation's index, paired with the heads of the direct bullets
+    /// that name a function rather than an error.
+    callee_heads: Pairing<usize, usize>,
 }
 
 /// What makes two obligations the same one: an `EitherUnknown` is identified by its callee only,
@@ -740,9 +1720,11 @@ struct Coverage {
 enum ObligationKey<'check> {
     Direct {
         error: &'check Spellings,
+        mapping: &'check Mapping,
     },
     Forward {
         callee: &'check Spellings,
+        mapping: &'check Mapping,
     },
     Either {
         callee: &'check Spellings,
@@ -758,6 +1740,7 @@ enum ObligationKey<'check> {
     HigherOrder {
         callee: &'check Spellings,
         closure_errors: &'check Vec<Spellings>,
+        mapping: &'check Mapping,
     },
 }
 
@@ -769,8 +1752,8 @@ impl<'check> ObligationKey<'check> {
     /// The key of `kind`.
     const fn new(kind: &'check ObligationKind) -> Self {
         match kind {
-            ObligationKind::Direct { error } => Self::Direct { error },
-            ObligationKind::Forward { callee } => Self::Forward { callee },
+            ObligationKind::Direct { error, mapping } => Self::Direct { error, mapping },
+            ObligationKind::Forward { callee, mapping } => Self::Forward { callee, mapping },
             ObligationKind::Either { callee, errors } => Self::Either { callee, errors },
             ObligationKind::EitherUnknown { callee, .. } => Self::EitherUnknown { callee },
             ObligationKind::HelperError { helper, error_type } => {
@@ -779,12 +1762,158 @@ impl<'check> ObligationKey<'check> {
             ObligationKind::HigherOrder {
                 callee,
                 closure_errors,
+                mapping,
             } => Self::HigherOrder {
                 callee,
                 closure_errors,
+                mapping,
             },
         }
     }
+}
+
+/// Checks the `# Errors` section of a trait method declaration, which is a contract in one of two
+/// forms: only a `Returned directly` subsection, whose heads aren't compared with any body, or
+/// exactly [`IMPLEMENTATIONS_SENTENCE`]. Other prose before the subsection is reported.
+///
+/// # Returns
+///
+/// The section's format findings, and a finding for a section in neither form, for the sentence
+/// next to a subsection, for other prose before the subsection, for each other subsection, and for
+/// each forwarded call written under `Returned directly`.
+fn contract_findings(fn_item: &FnItem<'_>, section: &ErrorsSection) -> Vec<Finding> {
+    let level = section.level;
+    let contract_forms = format!(
+        "either only a `{}` subsection or exactly \"{IMPLEMENTATIONS_SENTENCE}\"",
+        subsection_heading(level, SubsectionKind::ReturnedDirectly)
+    );
+    let mut findings: Vec<Finding> = format_findings(fn_item, section).collect();
+    match section.shape {
+        SectionShape::NoSubsections {
+            is_contract_sentence: true,
+        } => {}
+        SectionShape::NoSubsections {
+            is_contract_sentence: false,
+        }
+        | SectionShape::Empty => findings.push(Finding {
+            position: section.first_content.unwrap_or(section.header),
+            message: format!("a trait method declaration's `# Errors` section is {contract_forms}"),
+        }),
+        SectionShape::Subsections => {
+            let mut prose = section.preamble_prose.iter().peekable();
+            if prose
+                .clone()
+                .any(|paragraph| paragraph == IMPLEMENTATIONS_SENTENCE)
+            {
+                findings.push(Finding {
+                    position: section.first_content.unwrap_or(section.header),
+                    message: format!(
+                        "a trait method declaration's `# Errors` section is {contract_forms}, not \
+                         both; remove one"
+                    ),
+                });
+            } else if prose.peek().is_some() {
+                findings.push(Finding {
+                    position: section.first_content.unwrap_or(section.header),
+                    message: format!(
+                        "a trait method declaration's `# Errors` section is {contract_forms}; \
+                         remove the prose before the subsections"
+                    ),
+                });
+            }
+            for subsection in &section.subsections {
+                if subsection.kind != SubsectionKind::ReturnedDirectly {
+                    findings.push(Finding {
+                        position: subsection.position,
+                        message: format!(
+                            "a trait method declaration's contract has only a `{}` subsection; \
+                             remove `{}`",
+                            subsection_heading(level, SubsectionKind::ReturnedDirectly),
+                            subsection_heading(level, subsection.kind)
+                        ),
+                    });
+                }
+            }
+            for bullet in &section.call_bullets {
+                if bullet.status == BulletStatus::Misplaced {
+                    findings.push(Finding {
+                        position: bullet.position,
+                        message: format!(
+                            "a trait method declaration's contract lists errors, not forwarded \
+                             calls; replace \"{}'s errors\" with the errors it returns",
+                            bullet.reference()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// # Type Parameters
+///
+/// * `'section` - The lifetime of the fn and its section.
+///
+/// # Returns
+///
+/// The format findings of `section`, the section of `fn_item`, as findings.
+fn format_findings<'section>(
+    fn_item: &'section FnItem<'_>,
+    section: &'section ErrorsSection,
+) -> impl Iterator<Item = Finding> + 'section {
+    section
+        .format_findings
+        .iter()
+        .map(move |format_finding| Finding {
+            position: format_finding.position,
+            message: format_message(&format_finding.kind, fn_item, section.level),
+        })
+}
+
+/// # Type Parameters
+///
+/// * `FactKeyType` - The key of the paired facts.
+///
+/// # Returns
+///
+/// The indices of the documented paths paired with `fact` in `pairing`, in increasing order.
+fn sorted_docs<FactKeyType: Copy + Eq>(
+    pairing: &Pairing<FactKeyType, usize>,
+    fact: FactKeyType,
+) -> Vec<usize> {
+    let mut docs: Vec<usize> = pairing
+        .pairs
+        .iter()
+        .filter(|(fact_key, _)| *fact_key == fact)
+        .map(|(_, doc_key)| *doc_key)
+        .collect();
+    docs.sort_unstable();
+    docs.dedup();
+    docs
+}
+
+/// # Type Parameters
+///
+/// * `DocKeyType` - The key of the documented paths.
+///
+/// # Returns
+///
+/// The indices of the facts paired with the documented path `doc` in `pairing`, in increasing
+/// order.
+fn sorted_facts<DocKeyType: Copy + Eq>(
+    pairing: &Pairing<usize, DocKeyType>,
+    doc: DocKeyType,
+) -> Vec<usize> {
+    let mut facts: Vec<usize> = pairing
+        .pairs
+        .iter()
+        .filter(|(_, doc_key)| *doc_key == doc)
+        .map(|(fact_key, _)| *fact_key)
+        .collect();
+    facts.sort_unstable();
+    facts.dedup();
+    facts
 }
 
 /// # Returns
@@ -823,52 +1952,185 @@ fn split_documented(
 
 /// # Returns
 ///
-/// `paths` as intra-doc links joined with "and", such as ``[`A`] and [`B`]``.
-fn join_links(paths: &[SymbolPath]) -> String {
-    paths
-        .iter()
-        .map(|path| format!("[`{path}`]"))
-        .collect::<Vec<_>>()
-        .join(" and ")
+/// `words` joined with commas and a final "and", such as "`a`, `b` and `c`".
+fn join_words(words: &[String]) -> String {
+    match words {
+        [] => String::new(),
+        [word] => word.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
 }
 
 /// # Returns
 ///
-/// The message of a format finding of `kind`, in a fn whose parameters are named `param_names`. An
-/// unnamed forward that names a parameter in a bare code span is told to forward that parameter.
-fn format_message(kind: &FormatFindingKind, param_names: &[String]) -> String {
-    match kind {
-        FormatFindingKind::UnnamedForward { code_names } => code_names
-            .iter()
-            .find(|name| param_names.contains(name))
-            .map_or_else(
-                || {
-                    "this Forwards bullet names no function; write \"* Forwards \
-                     [`path::to::func`]'s return values on failure.\""
-                        .to_owned()
-                },
-                |param_name| {
-                    format!(
-                        "this Forwards bullet names no function; write \"* Forwards \
-                         `{param_name}`'s return values on failure.\""
-                    )
-                },
-            ),
-        FormatFindingKind::NonCanonicalForward => {
-            "write \"Forwards [`func`]'s return values on failure.\"".to_owned()
+/// `paths` as intra-doc links joined with `separator`, such as ``[`A`] or [`B`]``.
+fn join_links(paths: &[SymbolPath], separator: &str) -> String {
+    paths
+        .iter()
+        .map(|path| format!("[`{path}`]"))
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// # Returns
+///
+/// The `as` clause that fits `requirement`, such as ``, as [`E::A`] or [`E::B`]``, with `[..]` for
+/// targets that aren't checked, or nothing if the bullet may take none.
+fn as_clause_text(requirement: &AsRequirement) -> String {
+    match requirement {
+        AsRequirement::Absent | AsRequirement::AbsentOrTargets { .. } => String::new(),
+        AsRequirement::Targets { targets } => {
+            let primaries: Vec<SymbolPath> = targets
+                .iter()
+                .filter_map(|spellings| spellings.first().cloned())
+                .collect();
+            format!(", as {}", join_links(&primaries, " or "))
         }
-        FormatFindingKind::ForwardNamesType { path } => format!(
-            "\"Forwards [`{path}`]\" names a type, not a function; name the function whose errors \
-             are forwarded, or write \"* [`{path}`] if ...\" for an error the fn returns"
+        AsRequirement::TypeOrVariants { error_type } => format!(", as [`{error_type}`]"),
+        AsRequirement::Unchecked => ", as [..]".to_owned(),
+    }
+}
+
+/// # Returns
+///
+/// The hint that follows a suggestion with a `[..]` placeholder, for a requirement whose targets
+/// aren't checked, or nothing for any other requirement.
+const fn placeholder_hint(requirement: &AsRequirement) -> &'static str {
+    match requirement {
+        AsRequirement::Unchecked => ", naming what the errors become in place of `[..]`",
+        AsRequirement::Absent
+        | AsRequirement::Targets { .. }
+        | AsRequirement::AbsentOrTargets { .. }
+        | AsRequirement::TypeOrVariants { .. } => "",
+    }
+}
+
+/// # Returns
+///
+/// How a bullet's `as` clause with `as_targets`, or none if [`None`], reads in a message, such as
+/// ``says ", as [`E::A`]"``.
+fn describe_as_clause(as_targets: Option<&Vec<SymbolPath>>) -> String {
+    as_targets.map_or_else(
+        || "has no `as` clause".to_owned(),
+        |targets| format!("says \", as {}\"", join_links(targets, " or ")),
+    )
+}
+
+/// # Returns
+///
+/// The direct bullet for `head` with an `as` clause that fits `requirement`, such as
+/// ``* [`X::V`], as [`E`], if ...``.
+fn direct_suggestion(head: &SymbolPath, requirement: &AsRequirement) -> String {
+    match requirement {
+        AsRequirement::Absent | AsRequirement::AbsentOrTargets { .. } => {
+            format!("* [`{head}`] if ...")
+        }
+        _ => format!("* [`{head}`]{}, if ...", as_clause_text(requirement)),
+    }
+}
+
+/// # Returns
+///
+/// The heading of the subsection of `kind` in an `Errors` section at `level`, such as
+/// `## Returned directly` for `# Errors`.
+fn subsection_heading(level: usize, kind: SubsectionKind) -> String {
+    format!("{} {}", "#".repeat(level + 1), kind.title())
+}
+
+/// # Returns
+///
+/// The message of a format finding of `kind`, in the `Errors` section at `level` of `fn_item`. A
+/// bullet that names no function but names a parameter of the fn in a bare code span is told to
+/// forward that parameter, as [`unnamed_call_message`] words it.
+fn format_message(kind: &FormatFindingKind, fn_item: &FnItem<'_>, level: usize) -> String {
+    let directs = subsection_heading(level, SubsectionKind::ReturnedDirectly);
+    let calls = subsection_heading(level, SubsectionKind::ForwardedFromCalls);
+    let values = subsection_heading(level, SubsectionKind::ForwardedFromValues);
+    match kind {
+        FormatFindingKind::UnknownSubsection {
+            title,
+            suggestion: Some(suggestion),
+        } => format!(
+            "`{title}` isn't an `# Errors` subsection; write the heading as `{}`",
+            subsection_heading(level, *suggestion)
         ),
-        FormatFindingKind::NonCanonicalIntro => format!(
-            "start the `# Errors` section with \"{CANONICAL_INTRO}\" followed by one bullet per \
-             error"
+        FormatFindingKind::UnknownSubsection {
+            title,
+            suggestion: None,
+        } => format!(
+            "`{title}` isn't an `# Errors` subsection, and its content documents nothing; use \
+             `{directs}`, `{calls}` or `{values}`"
+        ),
+        FormatFindingKind::SubsectionLevel { kind, level: found } => format!(
+            "write `{} {}` one level below the `Errors` header, as `{}`",
+            "#".repeat(*found),
+            kind.title(),
+            subsection_heading(level, *kind)
+        ),
+        FormatFindingKind::SubsectionOrder { kind } => format!(
+            "the subsections go in the order `{directs}`, `{calls}`, `{values}`; move `{}` up",
+            subsection_heading(level, *kind)
+        ),
+        FormatFindingKind::DuplicateSubsection { kind } => format!(
+            "the section has a second `{}` subsection; merge them",
+            subsection_heading(level, *kind)
+        ),
+        FormatFindingKind::EmptySubsection { kind } => format!(
+            "`{}` documents nothing; add its bullets or remove the subsection",
+            subsection_heading(level, *kind)
+        ),
+        FormatFindingKind::BulletOutsideSubsection => format!(
+            "this bullet is outside the subsections and documents nothing; move it to `{directs}` \
+             or `{calls}`"
         ),
         FormatFindingKind::DuplicateSection => {
             "the docstring has a second `# Errors` section at the same level; merge them".to_owned()
         }
+        FormatFindingKind::UnlinkedHead => "start the bullet with a link to the error it \
+                                            documents, such as \"* [`Error::NotFound`] if ...\""
+            .to_owned(),
+        FormatFindingKind::MultipleHeads { heads } => format!(
+            "a bullet documents one error; write a bullet for each of {}",
+            join_links(heads, " and ")
+        ),
+        FormatFindingKind::UnnamedCall { code_names } => unnamed_call_message(code_names, fn_item),
+        FormatFindingKind::ForwardNamesType { path } => format!(
+            "\"[`{path}`]'s errors\" names a type, not a function; name the function whose errors \
+             are forwarded, or write \"* [`{path}`] if ...\" under `{directs}` for an error the \
+             fn returns"
+        ),
+        FormatFindingKind::MultipleCallees { callees } => format!(
+            "a bullet documents one call; write a bullet for each of {}",
+            join_links(callees, " and ")
+        ),
+        FormatFindingKind::MalformedCallBullet { callee } => format!(
+            "write \"* {}'s errors.\", followed by \", as [`E::V`]\" if the errors are mapped \
+             explicitly",
+            callee.quoted()
+        ),
+        FormatFindingKind::UnlinkedAsTarget => "name each `as` target with an intra-doc link, \
+                                                such as \", as [`Error::Sql`]\""
+            .to_owned(),
+        FormatFindingKind::CallBulletOrder => "list the bullets without `as` before the bullets \
+                                               with `as`; move this bullet up"
+            .to_owned(),
     }
+}
+
+/// # Returns
+///
+/// The message of the format finding of a `Forwarded from calls` bullet of `fn_item` that names no
+/// function, whose code spans name `code_names`. If one of them is a parameter of the fn, the
+/// bullet is told to forward it.
+fn unnamed_call_message(code_names: &[String], fn_item: &FnItem<'_>) -> String {
+    let callee = code_names
+        .iter()
+        .find(|name| fn_item.param_names.contains(name))
+        .map_or_else(
+            || "[`path::to::func`]".to_owned(),
+            |param_name| format!("`{param_name}`"),
+        );
+    format!("this bullet names no function; write \"* {callee}'s errors.\"")
 }
 
 #[cfg(test)]
@@ -878,16 +2140,18 @@ mod tests {
     use super::*;
     use crate::config::Width;
     use crate::line_ranges::LineSpan;
+    use crate::rules::errors_doc::errors_section::FORWARDED_FROM_CALLS;
+    use crate::rules::errors_doc::errors_section::RETURNED_DIRECTLY;
     use crate::syntax::test_code::TestModuleCache;
 
-    const INTRO_MESSAGE: &str = "start the `# Errors` section with";
+    const NO_SUBSECTIONS_MESSAGE: &str = "has no subsection";
 
     /// Checks `source_text` as a file that no other file declares.
     ///
     /// # Returns
     ///
     /// Each finding as `<line>:<column>: <message>`, sorted by position, without the findings of a
-    /// section that has no bullet. [`intro_findings`] reports those.
+    /// section that has no subsection, which [`all_findings`] reports too.
     ///
     /// # Panics
     ///
@@ -895,17 +2159,7 @@ mod tests {
     fn checked(source_text: &str) -> Vec<String> {
         all_findings(source_text)
             .into_iter()
-            .filter(|finding| !finding.contains(INTRO_MESSAGE))
-            .collect()
-    }
-
-    /// # Returns
-    ///
-    /// The findings of `source_text` about a section's intro, as [`checked`] formats them.
-    fn intro_findings(source_text: &str) -> Vec<String> {
-        all_findings(source_text)
-            .into_iter()
-            .filter(|finding| finding.contains(INTRO_MESSAGE))
+            .filter(|finding| !finding.contains(NO_SUBSECTIONS_MESSAGE))
             .collect()
     }
 
@@ -936,86 +2190,1361 @@ mod tests {
 
     /// # Returns
     ///
-    /// A fn named `subject` whose `# Errors` section has `bullets` and whose body is `body`.
-    fn subject(bullets: &[&str], body: &str) -> String {
-        let mut doc = String::new();
-        for bullet in bullets {
-            doc.push_str("/// * ");
-            doc.push_str(bullet);
-            doc.push('\n');
+    /// The doc lines of an `# Errors` section with `direct` bullets under `Returned directly` and
+    /// `calls` bullets under `Forwarded from calls`, each subsection only if it has bullets, with
+    /// each line prefixed by `indent` and `///`.
+    fn errors_doc(indent: &str, direct: &[&str], calls: &[&str]) -> String {
+        let mut lines = vec![format!("{indent}/// # Errors")];
+        for (title, bullets) in [(RETURNED_DIRECTLY, direct), (FORWARDED_FROM_CALLS, calls)] {
+            if bullets.is_empty() {
+                continue;
+            }
+            lines.extend([
+                format!("{indent}///"),
+                format!("{indent}/// ## {title}"),
+                format!("{indent}///"),
+            ]);
+            lines.extend(
+                bullets
+                    .iter()
+                    .map(|bullet| format!("{indent}/// * {bullet}")),
+            );
         }
+        lines.push(String::new());
+        lines.join("\n")
+    }
+
+    /// # Returns
+    ///
+    /// A fn named `subject` whose `# Errors` section has `direct` bullets under `Returned directly`
+    /// and `calls` bullets under `Forwarded from calls`, and whose body is `body`. With one
+    /// subsection of `n` bullets, they are on lines 7 to `6 + n`, and the body starts on line
+    /// `8 + n`.
+    fn subject(direct: &[&str], calls: &[&str], body: &str) -> String {
         format!(
-            "/// Does things.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n{doc}fn \
-             subject() -> Result<(), Error> {{\n{body}\n}}\n"
+            "/// Does things.\n///\n{}fn subject() -> Result<(), Error> {{\n{body}\n}}\n",
+            errors_doc("", direct, calls)
         )
     }
 
     #[test]
-    fn missing_variant_and_its_satisfied_twin() {
+    fn missing_direct_error_and_its_satisfied_twin() {
         let body = "    load()?;\n    Err(Error::NotFound)";
         assert_eq!(
+            checked(&subject(&[], &["[`load`]'s errors."], body)),
+            [
+                "10:5: `subject` returns [`Error::NotFound`] directly, but `Returned directly` \
+                 has no bullet for it; add \"* [`Error::NotFound`] if ...\""
+            ]
+        );
+        assert_eq!(
             checked(&subject(
-                &["Forwards [`load`]'s return values on failure."],
+                &["[`Error::NotFound`] if the thing is missing."],
+                &["[`load`]'s errors."],
                 body
             )),
-            [
-                "10:5: `subject` returns [`Error::NotFound`] directly, but `# Errors` has no \
-                 bullet for it; add \"* [`Error::NotFound`] if ...\""
-            ]
+            Vec::<String>::new()
         );
-        let bullets = [
-            "[`Error::NotFound`] if the thing is missing.",
-            "Forwards [`load`]'s return values on failure.",
-        ];
-        assert_eq!(checked(&subject(&bullets, body)), Vec::<String>::new());
     }
 
     #[test]
-    fn missing_forward_and_its_satisfied_twin() {
+    fn missing_call_and_its_satisfied_twin() {
         let body = "    self.store.load().await?;\n    Ok(())";
         assert_eq!(
-            checked(&subject(&[], body)),
+            checked(&subject(&[], &[], body)),
             [
-                "8:28: `subject` forwards errors from `load`, but `# Errors` does not list it; \
-                 add \"* Forwards [`load`]'s return values on failure.\""
+                "5:28: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\""
             ]
         );
-        let bullets = ["Forwards [`Store::load`]'s return values on failure."];
-        assert_eq!(checked(&subject(&bullets, body)), Vec::<String>::new());
+        assert_eq!(
+            checked(&subject(&[], &["[`Store::load`]'s errors."], body)),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
-    fn missing_either_is_satisfied_by_either_form() {
+    fn mapped_calls_need_their_mapping_as_an_as_clause() {
         let body = "    serialize(x).map_err(InternalError::TaskOutputs)?;\n    Ok(())";
         assert_eq!(
-            checked(&subject(&[], body)),
+            checked(&subject(&[], &[], body)),
             [
-                "8:53: `subject` maps errors from `serialize` into \
-                 [`InternalError::TaskOutputs`], but `# Errors` documents neither; add \"* \
-                 Forwards [`serialize`]'s return values on failure.\" or \"* \
-                 [`InternalError::TaskOutputs`] if ...\""
+                "5:53: `subject` maps errors from `serialize` into \
+                 [`InternalError::TaskOutputs`], but `Forwarded from calls` has no bullet for it; \
+                 add \"* [`serialize`]'s errors, as [`InternalError::TaskOutputs`].\""
             ]
         );
-        for bullet in [
-            "Forwards [`serialize`]'s return values on failure.",
-            "[`InternalError::TaskOutputs`] if serialization fails.",
-        ] {
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`serialize`]'s errors, as [`InternalError::TaskOutputs`]."],
+                body
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`serialize`]'s errors."], body)),
+            [
+                "7:1: `subject` maps errors from `serialize` into [`InternalError::TaskOutputs`], \
+                 but its bullet has no `as` clause; write \"* [`serialize`]'s errors, as \
+                 [`InternalError::TaskOutputs`].\""
+            ]
+        );
+    }
+
+    /// # Returns
+    ///
+    /// The findings of a `subject` with `body` whose `# Errors` section has only `bullet` under
+    /// `Forwarded from calls`, as [`checked`] gives them.
+    fn mismatch(bullet: &str, body: &str) -> Vec<String> {
+        checked(&subject(&[], &[bullet], body))
+    }
+
+    #[test]
+    fn implicit_forwards_reject_as_clauses_and_mapped_ones_need_their_variants() {
+        let implicit = "    call()?;\n    Ok(())";
+        assert_eq!(
+            mismatch("[`call`]'s errors.", implicit),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`call`]'s errors, as [`Error`].", implicit),
+            [
+                "7:1: `subject` forwards errors from `call` without mapping them explicitly, but \
+                 its bullet says \", as [`Error`]\"; write \"* [`call`]'s errors.\""
+            ]
+        );
+        for body in
+            [
+                "    call().map_err(Error::V)?;\n    Ok(())",
+                "    call().map_err(|e| Error::V(e))?;\n    Ok(())",
+                "    match call() {\n        Err(e) => Err(Error::V(e)),\n        Ok(()) => \
+                 Ok(()),\n    }",
+                "    call().or_else(|e| Err(Error::V(e)))?;\n    Ok(())",
+            ]
+        {
             assert_eq!(
-                checked(&subject(&[bullet], body)),
+                mismatch("[`call`]'s errors, as [`Error::V`].", body),
                 Vec::<String>::new(),
-                "`{bullet}`"
+                "`{body}`"
+            );
+            assert_eq!(
+                mismatch("[`call`]'s errors.", body),
+                [
+                    "7:1: `subject` maps errors from `call` into [`Error::V`], but its bullet has \
+                     no `as` clause; write \"* [`call`]'s errors, as [`Error::V`].\""
+                ],
+                "`{body}`"
+            );
+            assert_eq!(
+                mismatch("[`call`]'s errors, as [`Error::W`].", body),
+                [
+                    "7:1: `subject` maps errors from `call` into [`Error::V`], but its bullet \
+                     says \", as [`Error::W`]\"; write \"* [`call`]'s errors, as [`Error::V`].\""
+                ],
+                "`{body}`"
+            );
+        }
+        let several =
+            "    call().map_err(|e| if e.a() { Error::A } else { Error::B })?;\n    Ok(())";
+        assert_eq!(
+            mismatch(
+                "[`call`]'s errors, as [`Error::A`] or [`Error::B`].",
+                several
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`call`]'s errors, as [`Error::A`].", several),
+            [
+                "7:1: `subject` maps errors from `call` into [`Error::A`] or [`Error::B`], but \
+                 its bullet says \", as [`Error::A`]\"; write \"* [`call`]'s errors, as \
+                 [`Error::A`] or [`Error::B`].\""
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_respelled_by_a_same_file_from_need_no_as_clause() {
+        for body in ["Err(Inner::X.into())", "Err(Error::from(Inner::X))"] {
+            let source_text = |bullet: &str| {
+                format!(
+                    "pub enum Error {{\n    Sql(Inner),\n}}\n\nimpl From<Inner> for Error {{\n    \
+                     fn from(e: Inner) -> Self {{\n        Error::Sql(e)\n    }}\n}}\n\n/// Does \
+                     things.\n///\n/// # Errors\n///\n/// ## Returned directly\n///\n/// * \
+                     {bullet}\nfn subject() -> Result<(), Error> {{\n    {body}\n}}\n"
+                )
+            };
+            for bullet in ["[`Error::Sql`] if x.", "[`Inner::X`] if x."] {
+                assert_eq!(
+                    checked(&source_text(bullet)),
+                    Vec::<String>::new(),
+                    "`{body}` with `{bullet}`"
+                );
+            }
+            assert_eq!(
+                checked(&source_text("[`Inner::X`], as [`Error::Sql`], if x.")),
+                [
+                    "17:1: `subject` returns [`Error::Sql`] directly, converted from [`Inner::X`] \
+                     by a `From` conversion of this file, which needs no `as`, but its bullet \
+                     says \", as [`Error::Sql`]\"; write \"* [`Error::Sql`] if ...\""
+                ],
+                "`{body}`"
             );
         }
     }
 
     #[test]
+    fn conversions_may_name_a_variant_of_their_target_type() {
+        let into = "    call().map_err(Into::into)?;\n    Ok(())";
+        assert_eq!(
+            mismatch(
+                "[`call`]'s errors, as [`Error::Db`] or [`Error::Io`].",
+                into
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`call`]'s errors, as [`Other::Db`].", into),
+            [
+                "7:1: `subject` converts errors from `call` into [`Error`], but its bullet says \
+                 \", as [`Other::Db`]\"; write \"* [`call`]'s errors, as [`Error`].\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`DbError::Corrupted`], as [`Error::Db`], if the DB is corrupted."],
+                &[],
+                "    return Err(DbError::Corrupted.into());"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch(
+                "[`call`]'s errors, as [`Error::V`].",
+                "    call().map_err(Error::W)?;\n    Ok(())"
+            ),
+            [
+                "7:1: `subject` maps errors from `call` into [`Error::W`], but its bullet says \
+                 \", as [`Error::V`]\"; write \"* [`call`]'s errors, as [`Error::W`].\""
+            ]
+        );
+    }
+
+    #[test]
+    fn conversions_need_their_target_type_as_an_as_clause() {
+        for (body, target) in [
+            ("    call().map_err(Into::into)?;\n    Ok(())", "Error"),
+            ("    call().map_err(From::from)?;\n    Ok(())", "Error"),
+            ("    call().map_err(|e| e.into())?;\n    Ok(())", "Error"),
+            ("    call().map_err(Other::from)?;\n    Ok(())", "Other"),
+            (
+                "    call().map_err(|e| Other::from(e))?;\n    Ok(())",
+                "Other",
+            ),
+        ] {
+            assert_eq!(
+                mismatch(&format!("[`call`]'s errors, as [`{target}`]."), body),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+            assert_eq!(
+                mismatch("[`call`]'s errors.", body),
+                [format!(
+                    "7:1: `subject` converts errors from `call` into [`{target}`], but its bullet \
+                     has no `as` clause; write \"* [`call`]'s errors, as [`{target}`].\""
+                )],
+                "`{body}`"
+            );
+        }
+        assert_eq!(
+            mismatch(
+                "[`call`]'s errors.",
+                "    call().map_err(|e| e)?;\n    Ok(())"
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn bound_calls_keep_the_mapping_of_their_error_adaptors() {
+        let forms = [
+            "    let r = call()ADAPTOR;\n    r?;\n    Ok(())",
+            "    let r = call()ADAPTOR;\n    r",
+            "    let r = call()ADAPTOR;\n    let s = r;\n    s?;\n    Ok(())",
+            "    let r = call()ADAPTOR;\n    match r {\n        Ok(()) => Ok(()),\n        Err(e) \
+             => Err(e),\n    }",
+            "    match call()ADAPTOR {\n        Ok(()) => Ok(()),\n        r => r,\n    }",
+            "    let Err(e) = call()ADAPTOR else {\n        return Ok(());\n    };\n    Err(e)",
+            "    let r = call();\n    rADAPTOR?;\n    Ok(())",
+        ];
+        for (adaptor, target, described) in [
+            (
+                ".map_err(Error::V)",
+                "Error::V",
+                "maps errors from `call` into [`Error::V`]",
+            ),
+            (
+                ".map_err(Into::into)",
+                "Error",
+                "converts errors from `call` into [`Error`]",
+            ),
+            (
+                ".context(\"c\")",
+                "anyhow::Error",
+                "wraps errors from `call` in an [`anyhow::Error`]",
+            ),
+        ] {
+            for form in forms {
+                let body = form.replace("ADAPTOR", adaptor);
+                let as_bullet = format!("[`call`]'s errors, as [`{target}`].");
+                assert_eq!(
+                    mismatch(&as_bullet, &body),
+                    Vec::<String>::new(),
+                    "`{body}`"
+                );
+                assert_eq!(
+                    mismatch("[`call`]'s errors.", &body),
+                    [format!(
+                        "7:1: `subject` {described}, but its bullet has no `as` clause; write \"* \
+                         {as_bullet}\""
+                    )],
+                    "`{body}`"
+                );
+            }
+        }
+        for form in forms {
+            let body = form.replace("ADAPTOR", ".context(\"c\")");
+            let anyhow_fn = |bullet: &str| {
+                checked(
+                    &subject(&[], &[bullet], &body)
+                        .replace("Result<(), Error>", "anyhow::Result<()>"),
+                )
+            };
+            assert_eq!(
+                anyhow_fn("[`call`]'s errors."),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+            assert_eq!(
+                anyhow_fn("[`call`]'s errors, as [`anyhow::Error`]."),
+                [
+                    "7:1: `subject` forwards errors from `call` with an anyhow context, which \
+                     needs no `as` in an `anyhow` fn, but its bullet says \", as \
+                     [`anyhow::Error`]\"; write \"* [`call`]'s errors.\""
+                ],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptors_on_and_then_chains_map_the_errors_of_both_sides() {
+        for (body, target, column, described) in [
+            (
+                "    call().and_then(|_| other()).map_err(|_| Error::V)?;\n    Ok(())",
+                "Error::V",
+                55,
+                "maps errors from `call` into [`Error::V`]",
+            ),
+            (
+                "    call().and_then(other).map_err(Into::into)?;\n    Ok(())",
+                "Error",
+                47,
+                "converts errors from `call` into [`Error`]",
+            ),
+            (
+                "    call().and_then(|_| other()).context(\"c\")?;\n    Ok(())",
+                "anyhow::Error",
+                46,
+                "wraps errors from `call` in an [`anyhow::Error`]",
+            ),
+        ] {
+            let bullets = [
+                format!("[`call`]'s errors, as [`{target}`]."),
+                format!("[`other`]'s errors, as [`{target}`]."),
+            ];
+            assert_eq!(
+                checked(&subject(&[], &[&bullets[0], &bullets[1]], body)),
+                Vec::<String>::new(),
+                "`{body}`"
+            );
+            assert_eq!(
+                checked(&subject(&[], &[&bullets[1]], body)),
+                [format!(
+                    "9:{column}: `subject` {described}, but `Forwarded from calls` has no bullet \
+                     for it; add \"* {}\"",
+                    bullets[0]
+                )],
+                "`{body}`"
+            );
+        }
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &[],
+                "    x.and_then(|v| Ok(v)).map_err(|_| Error::V)?;\n    Ok(())"
+            )),
+            [
+                "5:48: `subject` returns [`Error::V`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Error::V`] if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn contexts_need_anyhow_error_and_unresolved_mappers_any_linked_as_clause() {
+        let context = "    call().context(\"c\")?;\n    Ok(())";
+        assert_eq!(
+            mismatch("[`call`]'s errors, as [`anyhow::Error`].", context),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`call`]'s errors.", context),
+            [
+                "7:1: `subject` wraps errors from `call` in an [`anyhow::Error`], but its bullet \
+                 has no `as` clause; write \"* [`call`]'s errors, as [`anyhow::Error`].\""
+            ]
+        );
+        let anyhow_fn = |bullet: &str| {
+            checked(
+                &subject(&[], &[bullet], context)
+                    .replace("Result<(), Error>", "anyhow::Result<()>"),
+            )
+        };
+        assert_eq!(anyhow_fn("[`call`]'s errors."), Vec::<String>::new());
+        assert_eq!(
+            anyhow_fn("[`call`]'s errors, as [`anyhow::Error`]."),
+            [
+                "7:1: `subject` forwards errors from `call` with an anyhow context, which needs \
+                 no `as` in an `anyhow` fn, but its bullet says \", as [`anyhow::Error`]\"; write \
+                 \"* [`call`]'s errors.\""
+            ]
+        );
+        let unresolved = "    call().map_err(to_status)?;\n    Ok(())";
+        assert_eq!(
+            mismatch("[`call`]'s errors, as [`Status`].", unresolved),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`call`]'s errors.", unresolved),
+            [
+                "7:1: `subject` maps errors from `call` with `to_status`, which `errors-doc` \
+                 can't resolve, but its bullet has no `as` clause; write \"* [`call`]'s errors, \
+                 as [..].\", naming what the errors become in place of `[..]`"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[], unresolved)),
+            [
+                "5:30: `subject` maps errors from `call` with `to_status`, which `errors-doc` \
+                 can't resolve, but `Forwarded from calls` has no bullet for it; add \"* \
+                 [`call`]'s errors, as [..].\", naming what the errors become in place of `[..]`"
+            ]
+        );
+        let same_named_helper = |bullet: &str| {
+            checked(&format!(
+                "{}fn helper(e: Inner) -> Error {{\n    Error::Sql(e)\n}}\n",
+                subject(
+                    &[],
+                    &[bullet],
+                    "    call().map_err(other::helper)?;\n    Ok(())"
+                )
+            ))
+        };
+        assert_eq!(
+            same_named_helper("[`call`]'s errors, as [`Error::A`]."),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            same_named_helper("[`call`]'s errors."),
+            [
+                "7:1: `subject` maps errors from `call` with `other::helper`, which `errors-doc` \
+                 can't resolve, but its bullet has no `as` clause; write \"* [`call`]'s errors, \
+                 as [..].\", naming what the errors become in place of `[..]`"
+            ]
+        );
+    }
+
+    #[test]
+    fn each_mapping_of_a_callee_needs_its_own_bullet() {
+        let body = "    load()?;\n    load().map_err(Error::V)?;\n    Ok(())";
+        let plain = "[`load`]'s errors.";
+        let mapped = "[`load`]'s errors, as [`Error::V`].";
+        assert_eq!(
+            checked(&subject(&[], &[plain, mapped], body)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(&[], &[plain], body)),
+            [
+                "10:29: `subject` maps errors from `load` into [`Error::V`], but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`load`]'s errors, as [`Error::V`].\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[mapped], body)),
+            [
+                "9:11: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[plain, mapped, plain], body)),
+            [
+                "9:1: \"[`load`]'s errors\" repeats an earlier bullet with the same `as` clause; \
+                 remove it",
+                "9:1: list the bullets without `as` before the bullets with `as`; move this \
+                 bullet up"
+            ]
+        );
+    }
+
+    #[test]
+    fn converted_direct_errors_need_their_target_as_an_as_clause() {
+        let body = "    return Err(DbError::Corrupted.into());";
+        assert_eq!(
+            checked(&subject(
+                &[
+                    "[`Error::Unrelated`] if the moon is full.",
+                    "[`Error::AlsoUnrelated`] if it rains."
+                ],
+                &[],
+                body
+            )),
+            [
+                "7:1: [`Error::Unrelated`] is documented under `Returned directly`, but `subject` \
+                 never returns it directly; remove the bullet, or document the call that returns \
+                 it under `Forwarded from calls`",
+                "8:1: [`Error::AlsoUnrelated`] is documented under `Returned directly`, but \
+                 `subject` never returns it directly; remove the bullet, or document the call \
+                 that returns it under `Forwarded from calls`",
+                "10:12: `subject` returns [`DbError::Corrupted`] directly, converted into \
+                 [`Error`], but `Returned directly` has no bullet for it; add \"* \
+                 [`DbError::Corrupted`], as [`Error`], if ...\"",
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`DbError::Corrupted`], as [`Error`], if the DB is corrupted."],
+                &[],
+                body
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`DbError::Corrupted`] if the DB is corrupted."],
+                &[],
+                body
+            )),
+            [
+                "7:1: `subject` returns [`DbError::Corrupted`] directly, converted into \
+                 [`Error`], but its bullet has no `as` clause; write \"* [`DbError::Corrupted`], \
+                 as [`Error`], if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`], as [`Error`], if a."],
+                &[],
+                "    Err(Error::A)"
+            )),
+            [
+                "7:1: `subject` returns [`Error::A`] directly without converting it, but its \
+                 bullet says \", as [`Error`]\"; write \"* [`Error::A`] if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if a."],
+                &[],
+                "    Err(Error::A.into())"
+            )),
+            Vec::<String>::new()
+        );
+
+        let from_conversion = concat!(
+            "enum DecodeError { Invalid(ProtocolError) }\n",
+            "impl From<ProtocolError> for DecodeError {\n",
+            "    fn from(error: ProtocolError) -> Self { Self::Invalid(error) }\n",
+            "}\n",
+            "/// Checks.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`DecodeError::Invalid`] if the count is wrong.\n",
+            "fn subject() -> Result<(), DecodeError> {\n",
+            "    Err(ProtocolError::Malformed(n).into())\n",
+            "}\n",
+        );
+        assert_eq!(checked(from_conversion), Vec::<String>::new());
+    }
+
+    #[test]
+    fn same_name_types_of_other_qualifiers_are_other_types() {
+        let fixture = |direct: &[&str; 3], calls: &[&str; 2]| {
+            let documented = |name: &str, direct: &[&str], calls: &[&str], signature: &str| {
+                format!(
+                    "/// Does things.\n///\n{}fn {name}() -> {signature} {{\n",
+                    errors_doc("", direct, calls)
+                )
+            };
+            [
+                "enum Error { A }\n".to_owned(),
+                documented("into_anyhow", &[direct[0]], &[], "anyhow::Result<()>"),
+                "    Err(Error::A.into())\n}\n".to_owned(),
+                documented("from_anyhow", &[direct[1]], &[], "anyhow::Result<()>"),
+                "    Err(anyhow::Error::from(Error::A))\n}\n".to_owned(),
+                documented("from_db", &[direct[2]], &[], "Result<(), Error>"),
+                "    Err(db::Error::Corrupted.into())\n}\n".to_owned(),
+                documented("as_type", &[], &[calls[0]], "anyhow::Result<()>"),
+                "    load().map_err(Into::into)\n}\n".to_owned(),
+                documented("as_variant", &[], &[calls[1]], "anyhow::Result<()>"),
+                "    load().map_err(Into::into)\n}\n".to_owned(),
+            ]
+            .concat()
+        };
+        assert_eq!(
+            checked(&fixture(
+                &[
+                    "[`Error::A`] if a.",
+                    "[`Error::A`] if a.",
+                    "[`db::Error::Corrupted`] if corrupted."
+                ],
+                &[
+                    "[`load`]'s errors, as [`Error`].",
+                    "[`load`]'s errors, as [`Error::A`]."
+                ]
+            )),
+            [
+                "8:1: `into_anyhow` returns [`Error::A`] directly, converted into \
+                 [`anyhow::Error`], but its bullet has no `as` clause; write \"* [`Error::A`], as \
+                 [`anyhow::Error`], if ...\"",
+                "18:1: `from_anyhow` returns [`Error::A`] directly, converted into \
+                 [`anyhow::Error`], but its bullet has no `as` clause; write \"* [`Error::A`], as \
+                 [`anyhow::Error`], if ...\"",
+                "28:1: `from_db` returns [`db::Error::Corrupted`] directly, converted into \
+                 [`Error`], but its bullet has no `as` clause; write \"* \
+                 [`db::Error::Corrupted`], as [`Error`], if ...\"",
+                "38:1: `as_type` converts errors from `load` into [`anyhow::Error`], but its \
+                 bullet says \", as [`Error`]\"; write \"* [`load`]'s errors, as \
+                 [`anyhow::Error`].\"",
+                "48:1: `as_variant` converts errors from `load` into [`anyhow::Error`], but its \
+                 bullet says \", as [`Error::A`]\"; write \"* [`load`]'s errors, as \
+                 [`anyhow::Error`].\"",
+            ]
+        );
+        assert_eq!(
+            checked(&fixture(
+                &[
+                    "[`Error::A`], as [`anyhow::Error`], if a.",
+                    "[`Error::A`], as [`anyhow::Error`], if a.",
+                    "[`db::Error::Corrupted`], as [`Error`], if corrupted."
+                ],
+                &[
+                    "[`load`]'s errors, as [`anyhow::Error`].",
+                    "[`load`]'s errors, as [`anyhow::Error`]."
+                ]
+            )),
+            Vec::<String>::new()
+        );
+
+        let context_and_helper = |call: &str, direct: &str| {
+            format!(
+                "enum Error {{ A }}\nfn db_error() -> db::Error {{\n    make()\n}}\n/// Does \
+                 things.\n///\n{}fn context() -> Result<(), Error> {{\n    \
+                 load().context(\"x\")?;\n    Ok(())\n}}\n/// Does things.\n///\n{}fn helper() -> \
+                 Result<(), db::Error> {{\n    Err(db_error())\n}}\n",
+                errors_doc("", &[], &[call]),
+                errors_doc("", &[direct], &[]),
+            )
+        };
+        assert_eq!(
+            checked(&context_and_helper(
+                "[`load`]'s errors, as [`Error`].",
+                "[`Error::A`] if a."
+            )),
+            [
+                "11:1: `context` wraps errors from `load` in an [`anyhow::Error`], but its bullet \
+                 says \", as [`Error`]\"; write \"* [`load`]'s errors, as [`anyhow::Error`].\"",
+                "24:5: `helper` returns the [`db::Error`] that `db_error` builds, but `Returned \
+                 directly` has no bullet for it; add a bullet for the variant `db_error` builds, \
+                 or \"* [`db::Error`] if ...\"",
+            ]
+        );
+        assert_eq!(
+            checked(&context_and_helper(
+                "[`load`]'s errors, as [`anyhow::Error`].",
+                "[`db::Error`] if a."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn wrapped_errors_and_conversions_into_an_unknown_type_name_their_target() {
+        let wrapped = "    Err(Outer::V(Inner::X))";
+        for bullet in ["[`Inner::X`], as [`Outer::V`], if x.", "[`Outer::V`] if x."] {
+            assert_eq!(
+                checked(&subject(&[bullet], &[], wrapped)),
+                Vec::<String>::new(),
+                "`{bullet}`"
+            );
+        }
+        assert_eq!(
+            checked(&subject(&["[`Inner::X`] if x."], &[], wrapped)),
+            [
+                "7:1: `subject` returns [`Inner::X`] directly, wrapped in [`Outer::V`], but its \
+                 bullet has no `as` clause; write \"* [`Inner::X`], as [`Outer::V`], if ...\""
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[], wrapped)),
+            [
+                "5:5: `subject` returns [`Inner::X`] directly, wrapped in [`Outer::V`], but \
+                 `Returned directly` has no bullet for it; add \"* [`Inner::X`], as [`Outer::V`], \
+                 if ...\""
+            ]
+        );
+
+        let unknown_own_type = "/// Does.\n///\n/// # Errors\n///\n/// ## Returned \
+                                directly\n///\n/// * [`X::V`], as [`DbError`], if x.\nfn \
+                                subject() -> DbResult<()> {\n    Err(X::V.into())\n}\n";
+        assert_eq!(checked(unknown_own_type), Vec::<String>::new());
+        assert_eq!(
+            checked(&unknown_own_type.replace(", as [`DbError`],", "")),
+            [
+                "7:1: `subject` returns [`X::V`] directly, converted into an error type that \
+                 `errors-doc` can't name, but its bullet has no `as` clause; write \"* [`X::V`], \
+                 as [..], if ...\", naming what the errors become in place of `[..]`"
+            ]
+        );
+    }
+
+    #[test]
+    fn anyhow_errors_are_returned_directly() {
+        let anyhow_fn = |direct: &[&str]| {
+            checked(
+                &subject(
+                    direct,
+                    &[],
+                    "    if a {\n        anyhow::bail!(\"a\");\n    }\n    anyhow::ensure!(b, \
+                     \"b\");\n    Ok(())",
+                )
+                .replace("Result<(), Error>", "anyhow::Result<()>"),
+            )
+        };
+        assert_eq!(
+            anyhow_fn(&["[`anyhow::Error`] if:\n///   * `a` is set; or\n///   * `b` isn't."]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            anyhow_fn(&[
+                "[`anyhow::Error`] if `a` is set.",
+                "[`anyhow::Error`] if `b` isn't."
+            ]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            anyhow_fn(&[]),
+            [
+                "6:9: `subject` returns [`anyhow::Error`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`anyhow::Error`] if ...\""
+            ]
+        );
+    }
+
+    #[test]
+    fn bullets_in_the_other_subsection_are_reported_as_misplaced() {
+        assert_eq!(
+            checked(&subject(
+                &["[`load`]'s errors."],
+                &[],
+                "    load()?;\n    Ok(())"
+            )),
+            [
+                "7:1: \"[`load`]'s errors\" documents a forwarded call; move it to `Forwarded \
+                 from calls`"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`Error::A`] if a."], "    Err(Error::A)")),
+            [
+                "7:1: [`Error::A`] documents an error rather than a forwarded call; move it to \
+                 `Returned directly`"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`Error::A`] when a."], "    Ok(())")),
+            [
+                "7:1: [`Error::A`] documents an error rather than a forwarded call; move it to \
+                 `Returned directly`"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Sql`] if the query fails."],
+                &[],
+                "    fetch_one().map_err(Error::Sql)?;\n    Ok(())"
+            )),
+            [
+                "7:1: [`Error::Sql`] is what `subject` maps `fetch_one`'s errors into; replace \
+                 the bullet with \"* [`fetch_one`]'s errors, as [`Error::Sql`].\" under \
+                 `Forwarded from calls`"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[
+                    "[`ClientError::JobNotFound`] if no job exists.",
+                    "[`ClientError::Transport`] if the transport fails.",
+                ],
+                &[],
+                "    self.orchestration.submit_job(id).await"
+            )),
+            [
+                "7:1: [`ClientError::JobNotFound`] is documented under `Returned directly`, but \
+                 `subject` never returns it directly; remove the bullet, or document the call \
+                 that returns it under `Forwarded from calls`",
+                "8:1: [`ClientError::Transport`] is documented under `Returned directly`, but \
+                 `subject` never returns it directly; remove the bullet, or document the call \
+                 that returns it under `Forwarded from calls`",
+                "10:24: `subject` forwards errors from `submit_job`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`submit_job`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn misplaced_heads_naming_a_call_are_told_to_document_the_call() {
+        let forwards = "    load()?;\n    Ok(())";
+        let maps = "    load().map_err(Error::Io)?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &["[`load`] if it fails."], forwards)),
+            [
+                "7:1: [`load`] names a function whose errors `subject` forwards rather than an \
+                 error; replace the bullet with \"* [`load`]'s errors.\" under `Forwarded from \
+                 calls`"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`Error::Io`] if it fails."], maps)),
+            [
+                "7:1: [`Error::Io`] is what `subject` maps `load`'s errors into; replace the \
+                 bullet with \"* [`load`]'s errors, as [`Error::Io`].\" under `Forwarded from \
+                 calls`"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`load`] if it fails.", "[`load`]'s errors."],
+                forwards
+            )),
+            [
+                "7:1: [`load`] names a function rather than an error, and `Forwarded from calls` \
+                 documents the errors that `subject` forwards from it; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &[
+                    "[`Error::Io`] if it fails.",
+                    "[`load`]'s errors, as [`Error::Io`]."
+                ],
+                maps
+            )),
+            [
+                "7:1: [`Error::Io`] is what `subject` maps `load`'s errors into, which \"* \
+                 [`load`]'s errors, as [`Error::Io`].\" documents under `Forwarded from calls`; \
+                 remove the bullet"
+            ]
+        );
+    }
+
+    #[test]
+    fn heads_for_a_mapped_or_forwarded_call_beside_its_call_bullet_are_reported() {
+        let path_mapped = "    fetch_one().map_err(Error::Sql)?;\n    Ok(())";
+        let sql_bullet = "[`fetch_one`]'s errors, as [`Error::Sql`].";
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Sql`] if the query fails."],
+                &[sql_bullet],
+                path_mapped
+            )),
+            [
+                "7:1: [`Error::Sql`] is what `subject` maps `fetch_one`'s errors into, which \"* \
+                 [`fetch_one`]'s errors, as [`Error::Sql`].\" documents under `Forwarded from \
+                 calls`; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[sql_bullet], path_mapped)),
+            Vec::<String>::new()
+        );
+        let closure_mapped = "    load().map_err(|_| Error::Other)?;\n    Ok(())";
+        let other_bullet = "[`load`]'s errors, as [`Error::Other`].";
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Other`] if loading fails."],
+                &[other_bullet],
+                closure_mapped
+            )),
+            [
+                "7:1: [`Error::Other`] is what `subject` maps `load`'s errors into, which \"* \
+                 [`load`]'s errors, as [`Error::Other`].\" documents under `Forwarded from \
+                 calls`; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[other_bullet], closure_mapped)),
+            Vec::<String>::new()
+        );
+        let also_direct = "    if a {\n        return Err(Error::Other);\n    }\n    \
+                           load().map_err(|_| Error::Other)?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::Other`] if a."],
+                &[other_bullet],
+                also_direct
+            )),
+            Vec::<String>::new()
+        );
+        let forwarded = "    load()?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(
+                &["[`load`] if loading fails."],
+                &["[`load`]'s errors."],
+                forwarded
+            )),
+            [
+                "7:1: [`load`] names a function rather than an error, and `Forwarded from calls` \
+                 documents the errors that `subject` forwards from it; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&["[`load`] if loading fails."], &[], forwarded)),
+            [
+                "7:1: [`load`] names a function whose errors `subject` forwards rather than an \
+                 error; replace the bullet with \"* [`load`]'s errors.\" under `Forwarded from \
+                 calls`"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`load`]'s errors."], forwarded)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn bullets_whose_as_clause_fits_no_mapping_are_reported_beside_a_fitting_one() {
+        let forwarded = "    load()?;\n    Ok(())";
+        let plain = "[`load`]'s errors.";
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &[plain, "[`load`]'s errors, as [`Error::V`]."],
+                forwarded
+            )),
+            [
+                "8:1: \"[`load`]'s errors, as [`Error::V`]\" documents nothing: `subject` \
+                 forwards errors from `load` without mapping them explicitly; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &[plain], forwarded)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &[
+                    "[`load`]'s errors, as [`Error::V`].",
+                    "[`load`]'s errors, as [`Error::W`]."
+                ],
+                forwarded
+            )),
+            [
+                "7:1: `subject` forwards errors from `load` without mapping them explicitly, but \
+                 its bullet says \", as [`Error::V`]\"; write \"* [`load`]'s errors.\"",
+                "8:1: \"[`load`]'s errors, as [`Error::W`]\" documents nothing: `subject` \
+                 forwards errors from `load` without mapping them explicitly; remove the bullet",
+            ]
+        );
+        let both = "    load()?;\n    load().map_err(Error::V)?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &[plain, "[`load`]'s errors, as [`Error::W`]."],
+                both
+            )),
+            [
+                "8:1: `subject` maps errors from `load` into [`Error::V`], but its bullet says \
+                 \", as [`Error::W`]\"; write \"* [`load`]'s errors, as [`Error::V`].\""
+            ]
+        );
+        let direct = "    Err(Error::A)";
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if a.", "[`Error::A`], as [`Other`], if a."],
+                &[],
+                direct
+            )),
+            [
+                "8:1: \"[`Error::A`], as [`Other`]\" documents nothing: `subject` returns \
+                 [`Error::A`] directly without converting it; remove the bullet"
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&["[`Error::A`] if a."], &[], direct)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn self_as_the_own_error_type_names_the_impls_self_type() {
+        let source_text = |bullet: &str| {
+            format!(
+                "impl Error {{\n    /// Does things.\n    ///\n{}    fn subject() -> Result<(), \
+                 Self> {{\n        load().map_err(Into::into)?;\n        Ok(())\n    }}\n}}\n",
+                errors_doc("    ", &[], &[bullet])
+            )
+        };
+        for bullet in [
+            "[`load`]'s errors, as [`Error`].",
+            "[`load`]'s errors, as [`Self`].",
+            "[`load`]'s errors, as [`Error::Io`].",
+        ] {
+            assert_eq!(
+                checked(&source_text(bullet)),
+                Vec::<String>::new(),
+                "{bullet}"
+            );
+        }
+        assert_eq!(
+            checked(&source_text("[`load`]'s errors.")),
+            [
+                "8:5: `subject` converts errors from `load` into [`Error`], but its bullet has no \
+                 `as` clause; write \"* [`load`]'s errors, as [`Error`].\""
+            ]
+        );
+    }
+
+    #[test]
+    fn call_bullets_naming_a_let_closure_are_told_to_document_its_calls() {
+        let body = "    let attempt = || load();\n    attempt()?;\n    Ok(())";
+        let missing_load = "10:14: `subject` forwards errors from `load`, but `Forwarded from \
+                            calls` has no bullet for it; add \"* [`load`]'s errors.\"";
+        assert_eq!(
+            checked(&subject(&[], &["`attempt`'s errors."], body)),
+            [
+                "7:1: \"`attempt`'s errors\" names a closure, which is never a callee; document \
+                 the calls whose errors `attempt` returns, which `subject` forwards",
+                missing_load,
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`attempt`]'s errors."], body)),
+            [
+                "7:1: \"[`attempt`]'s errors\" names a closure, which is never a callee; document \
+                 the calls whose errors `attempt` returns, which `subject` forwards",
+                missing_load,
+            ]
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`load`]'s errors."], body)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn messages_quote_code_span_bullets_as_written() {
+        let source_text = |direct: &[&str], calls: &[&str], body: &str| {
+            format!(
+                "/// Runs.\n///\n{}fn subject(callback: impl Fn() -> Result<(), E>) -> Result<(), \
+                 E> {{\n{body}\n}}\n",
+                errors_doc("", direct, calls)
+            )
+        };
+        let calls_back = "    callback()?;\n    Ok(())";
+        assert_eq!(
+            checked(&source_text(
+                &[],
+                &["`callback`'s errors.", "`callback`'s errors."],
+                calls_back
+            )),
+            [
+                "8:1: \"`callback`'s errors\" repeats an earlier bullet with the same `as` \
+                 clause; remove it"
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(&["`callback`'s errors."], &[], calls_back)),
+            [
+                "7:1: \"`callback`'s errors\" documents a forwarded call; move it to `Forwarded \
+                 from calls`"
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(
+                &[],
+                &["`callback`'s errors."],
+                "    Err(E::A)"
+            )),
+            [
+                "7:1: \"`callback`'s errors\" names a function whose errors `subject` never \
+                 forwards",
+                "9:5: `subject` returns [`E::A`] directly, but `Returned directly` has no bullet \
+                 for it; add \"* [`E::A`] if ...\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(
+                &[],
+                &[
+                    "Forwards `callback`'s return values on failure.",
+                    "`callback`' errors."
+                ],
+                calls_back
+            )),
+            [
+                "7:1: this bullet names no function; write \"* `callback`'s errors.\"",
+                "8:1: write \"* `callback`'s errors.\", followed by \", as [`E::V`]\" if the \
+                 errors are mapped explicitly",
+            ]
+        );
+    }
+
+    #[test]
+    fn closure_values_passed_to_a_call_keep_their_error_adaptor() {
+        let mapped = "    retry(|| std::fs::read(p).map_err(Error::Io))?;\n    Ok(())";
+        for bullet in [
+            "[`std::fs::read`]'s errors, as [`Error::Io`].",
+            "[`retry`]'s errors, as [`Error::Io`].",
+            "[`retry`]'s errors.",
+        ] {
+            assert_eq!(
+                checked(&subject(&[], &[bullet], mapped)),
+                Vec::<String>::new(),
+                "{bullet}"
+            );
+        }
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`retry`]'s errors, as [`Error::Other`]."],
+                mapped
+            )),
+            [
+                "7:1: `subject` forwards errors from `retry` without mapping them explicitly, but \
+                 its bullet says \", as [`Error::Other`]\"; write \"* [`retry`]'s errors.\""
+            ]
+        );
+        let converted = "    retry(|| std::fs::read(p).map_err(Error::from))?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`std::fs::read`]'s errors, as [`Error`]."],
+                converted
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(&[], &["[`retry`]'s errors."], converted)),
+            [
+                "7:1: `subject` converts errors from `retry` into [`Error`], but its bullet has \
+                 no `as` clause; write \"* [`retry`]'s errors, as [`Error`].\""
+            ]
+        );
+    }
+
+    #[test]
+    fn prose_and_condition_links_document_no_call() {
+        let source_text = |direct: &[&str], calls: &[&str]| {
+            subject(
+                direct,
+                calls,
+                "    match requirement.ensure_met(state) {\n        Err(error) => \
+                 Err(error.into()),\n        Ok(()) => Ok(()),\n    }",
+            )
+            .replace("Result<(), Error>", "Result<(), CacheError>")
+            .replace(
+                "/// # Errors\n",
+                "/// # Errors\n///\n/// See [`ensure_met`].\n",
+            )
+        };
+        assert_eq!(
+            checked(&source_text(
+                &[
+                    "[`CacheError::StaleState`] if:\n///   * the job is terminal (see \
+                     [`StateRequirement::ensure_met`])."
+                ],
+                &[]
+            )),
+            [
+                "9:1: [`CacheError::StaleState`] is documented under `Returned directly`, but \
+                 `subject` never returns it directly; remove the bullet, or document the call \
+                 that returns it under `Forwarded from calls`",
+                "12:23: `subject` converts errors from `ensure_met` into [`CacheError`], but \
+                 `Forwarded from calls` has no bullet for it; add \"* [`ensure_met`]'s errors, as \
+                 [`CacheError`].\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(
+                &[],
+                &["[`StateRequirement::ensure_met`]'s errors, as [`CacheError`]."]
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn variants_of_a_from_conversion_target_are_stale() {
+        let body = "    s.parse::<Token>().map_err(ProtocolError::from)?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(
+                &["[`ProtocolError::InvalidToken`] if the token is invalid."],
+                &["[`str::parse`]'s errors."],
+                body
+            )),
+            [
+                "7:1: [`ProtocolError::InvalidToken`] is documented under `Returned directly`, \
+                 but `subject` never returns it directly; remove the bullet, or document the call \
+                 that returns it under `Forwarded from calls`",
+                "11:1: `subject` converts errors from `str::parse` into [`ProtocolError`], but \
+                 its bullet has no `as` clause; write \"* [`str::parse`]'s errors, as \
+                 [`ProtocolError`].\"",
+            ]
+        );
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`str::parse`]'s errors, as [`ProtocolError`]."],
+                body
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn one_bullet_for_the_mapped_errors_of_several_calls_gets_one_finding() {
+        let body = "    let io_error = |source| Error::Io { source };\n    let entries = \
+                    read_dir(d).map_err(io_error)?;\n    \
+                    entries.file_type().map_err(io_error)?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&["[`Error::Io`] if reading fails."], &[], body)),
+            [
+                "7:1: [`Error::Io`] is what `subject` maps the errors of `read_dir` and \
+                 `file_type` into; replace the bullet with \"* [`read_dir`]'s errors, as \
+                 [`Error::Io`].\" and \"* [`file_type`]'s errors, as [`Error::Io`].\" under \
+                 `Forwarded from calls`"
+            ]
+        );
+    }
+
+    #[test]
+    fn mapped_errors_are_named_by_the_mapper_before_a_from_conversion() {
+        let source_text = format!(
+            "enum Error {{ Protocol(ProtocolError) }}\nimpl From<ProtocolError> for Error {{\n    \
+             fn from(error: ProtocolError) -> Self {{ Self::Protocol(error) }}\n}}\n{}",
+            subject(
+                &[],
+                &[],
+                "    load().map_err(|_| ProtocolError::Malformed)?;\n    Ok(())"
+            )
+        );
+        assert_eq!(
+            checked(&source_text),
+            [
+                "9:49: `subject` maps errors from `load` into [`ProtocolError::Malformed`], but \
+                 `Forwarded from calls` has no bullet for it; add \"* [`load`]'s errors, as \
+                 [`ProtocolError::Malformed`].\""
+            ]
+        );
+        for target in ["ProtocolError::Malformed", "Error::Protocol"] {
+            let bullet = format!("[`load`]'s errors, as [`{target}`].");
+            assert_eq!(
+                checked(&source_text.replace("/// # Errors\n", &errors_doc("", &[], &[&bullet]))),
+                Vec::<String>::new(),
+                "`{target}`"
+            );
+        }
+    }
+
+    #[test]
+    fn section_format_findings_have_their_messages() {
+        let source_text = |doc: &str| {
+            format!(
+                "/// Does things.\n///\n/// # Errors\n///\n{doc}fn subject() -> Result<(), Error> \
+                 {{\n    load()?;\n    Err(Error::A)\n}}\n"
+            )
+        };
+        assert_eq!(
+            checked(&source_text(
+                "/// Returns an error if:\n///\n/// * [`Error::A`] if a.\n///\n/// ## Forwarded \
+                 from calls\n///\n/// * [`load`]'s errors.\n///\n/// ### Returned \
+                 directly\n///\n/// * [`Error::A`] if a.\n///\n/// ## Forwarded from \
+                 Values\n///\n/// ## Forwarded from values\n///\n/// ## Notes\n///\n/// * \
+                 [`Error::B`] if b.\n"
+            )),
+            [
+                "7:1: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`",
+                "13:1: write `### Returned directly` one level below the `Errors` header, as `## \
+                 Returned directly`",
+                "13:1: the subsections go in the order `## Returned directly`, `## Forwarded from \
+                 calls`, `## Forwarded from values`; move `## Returned directly` up",
+                "17:1: `Forwarded from Values` isn't an `# Errors` subsection; write the heading \
+                 as `## Forwarded from values`",
+                "17:1: `## Forwarded from values` documents nothing; add its bullets or remove \
+                 the subsection",
+                "19:1: the section has a second `## Forwarded from values` subsection; merge them",
+                "19:1: `## Forwarded from values` documents nothing; add its bullets or remove \
+                 the subsection",
+                "21:1: `Notes` isn't an `# Errors` subsection, and its content documents nothing; \
+                 use `## Returned directly`, `## Forwarded from calls` or `## Forwarded from \
+                 values`",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(
+                "/// ## Returned directly\n///\n/// * [`Error::A`], as [..], if a.\n///\n/// ## \
+                 Forwarded from calls\n///\n/// * [`load`] and [`save`]'s errors.\n"
+            )),
+            [
+                "7:1: name each `as` target with an intra-doc link, such as \", as \
+                 [`Error::Sql`]\"",
+                "11:1: a bullet documents one call; write a bullet for each of [`load`] and \
+                 [`save`]",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text(
+                "/// ## Returned directly\n///\n/// * [`Error::A`] if a.\n/// * The error if \
+                 x.\n/// * [`Error`] converted from [`X::V`] if y.\n///\n/// ## Forwarded from \
+                 calls\n///\n/// * [`load`]'s errors.\n"
+            )),
+            [
+                "8:1: start the bullet with a link to the error it documents, such as \"* \
+                 [`Error::NotFound`] if ...\""
+            ]
+        );
+    }
+
+    #[test]
     fn errors_a_helper_builds_are_direct_and_each_needs_a_bullet() {
-        let source_text = |bullets: &[&str]| {
+        let source_text = |direct: &[&str]| {
             format!(
                 "{}fn classify(error: E) -> Error {{\n    if large(&error) {{\n        return \
                  Error::PayloadRejected;\n    }}\n    Error::Timeout\n}}\n",
                 subject(
-                    bullets,
+                    direct,
+                    &[],
                     "    match insert() {\n        Ok(()) => Ok(()),\n        Err(e) => \
                      Err(classify(e)),\n    }"
                 )
@@ -1026,8 +3555,8 @@ mod tests {
         assert_eq!(
             checked(&source_text(&[payload_rejected])),
             [
-                "11:19: `subject` returns [`Error::Timeout`] directly, but `# Errors` has no \
-                 bullet for it; add \"* [`Error::Timeout`] if ...\""
+                "11:19: `subject` returns [`Error::Timeout`] directly, but `Returned directly` \
+                 has no bullet for it; add \"* [`Error::Timeout`] if ...\""
             ]
         );
         assert_eq!(
@@ -1037,207 +3566,252 @@ mod tests {
     }
 
     #[test]
-    fn helpers_passing_on_a_forwarded_error_are_covered_by_its_forward() {
-        let source_text = |bullets: &[&str]| {
+    fn helpers_passing_on_a_forwarded_error_are_covered_by_its_bullet() {
+        let source_text = |direct: &[&str], calls: &[&str]| {
             format!(
                 "{}fn classify(error: Error) -> Error {{\n    let Error::Sql(error) = error else \
                  {{\n        return error;\n    }};\n    if large(&error) {{\n        return \
                  Error::PayloadRejected(error);\n    }}\n    Error::Sql(error)\n}}\n",
                 subject(
-                    bullets,
+                    direct,
+                    calls,
                     "    match insert() {\n        Ok(()) => Ok(()),\n        Err(e) => \
                      Err(classify(e)),\n    }"
                 )
             )
         };
         let payload_rejected = "[`Error::PayloadRejected`] if the payload is too large.";
-        let forward = "Forwards [`insert`]'s return values on failure.";
+        let insert = "[`insert`]'s errors.";
         assert_eq!(
-            checked(&source_text(&[payload_rejected, forward])),
+            checked(&source_text(&[payload_rejected], &[insert])),
             Vec::<String>::new()
         );
         assert_eq!(
-            checked(&source_text(&[payload_rejected])),
+            checked(&source_text(&[payload_rejected], &[])),
             [
-                "9:11: `subject` forwards errors from `insert`, but `# Errors` does not list it; \
-                 add \"* Forwards [`insert`]'s return values on failure.\""
+                "9:11: `subject` forwards errors from `insert`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`insert`]'s errors.\""
             ]
         );
         assert_eq!(
-            checked(&source_text(&[forward])),
+            checked(&source_text(&[], &[insert])),
             [
-                "11:19: `subject` returns [`Error::PayloadRejected`] directly, but `# Errors` has \
-                 no bullet for it; add \"* [`Error::PayloadRejected`] if ...\""
+                "11:19: `subject` returns [`Error::PayloadRejected`] directly, but `Returned \
+                 directly` has no bullet for it; add \"* [`Error::PayloadRejected`] if ...\""
             ]
         );
     }
 
     #[test]
-    fn missing_either_unknown_is_satisfied_by_a_forward_or_any_variant() {
-        let body = "    send(x).map_err(to_status)?;\n    Ok(())";
+    fn stale_direct_bullet_and_its_satisfied_twin() {
+        let direct = ["[`Error::Conflict`] if the key exists."];
         assert_eq!(
-            checked(&subject(&[], body)),
+            checked(&subject(&direct, &[], "    Ok(())")),
             [
-                "8:31: `subject` maps errors from `send` with `to_status`, but `# Errors` \
-                 documents neither; add \"* Forwards [`send`]'s return values on failure.\" or a \
-                 variant bullet"
-            ]
-        );
-        for bullet in [
-            "Forwards [`send`]'s return values on failure.",
-            "[`Status`] if sending fails.",
-        ] {
-            assert_eq!(
-                checked(&subject(&[bullet], body)),
-                Vec::<String>::new(),
-                "`{bullet}`"
-            );
-        }
-    }
-
-    #[test]
-    fn stale_variant_and_its_satisfied_twin() {
-        let bullets = ["[`Error::Conflict`] if the key exists."];
-        assert_eq!(
-            checked(&subject(&bullets, "    Ok(())")),
-            [
-                "7:1: [`Error::Conflict`] is documented, but `subject` never returns it directly; \
-                 if a callee returns it, write \"* Forwards [`callee`]'s return values on \
-                 failure.\" instead, or remove the bullet"
+                "7:1: [`Error::Conflict`] is documented under `Returned directly`, but `subject` \
+                 never returns it directly; remove the bullet, or document the call that returns \
+                 it under `Forwarded from calls`"
             ]
         );
         let body = "    if exists { return Err(Error::Conflict); }\n    Ok(())";
-        assert_eq!(checked(&subject(&bullets, body)), Vec::<String>::new());
+        assert_eq!(checked(&subject(&direct, &[], body)), Vec::<String>::new());
     }
 
     #[test]
-    fn stale_forward_and_its_satisfied_twin() {
-        let bullets = ["Forwards [`plan_events`]'s return values on failure."];
+    fn stale_call_bullet_and_its_satisfied_twin() {
+        let calls = ["[`plan_events`]'s errors."];
         let stale = [
-            "7:1: \"Forwards [`plan_events`]\" names a function whose errors `subject` never \
+            "7:1: \"[`plan_events`]'s errors\" names a function whose errors `subject` never \
              forwards",
         ];
-        assert_eq!(checked(&subject(&bullets, "    Ok(())")), stale);
+        assert_eq!(checked(&subject(&[], &calls, "    Ok(())")), stale);
         let body = "    if let Some(events) = self.plan_events() {}\n    Ok(())";
-        assert_eq!(checked(&subject(&bullets, body)), stale);
+        assert_eq!(checked(&subject(&[], &calls, body)), stale);
         let body = "    let events = self.plan_events()?;\n    Ok(())";
-        assert_eq!(checked(&subject(&bullets, body)), Vec::<String>::new());
+        assert_eq!(checked(&subject(&[], &calls, body)), Vec::<String>::new());
     }
 
     #[test]
-    fn missing_forwards_with_stale_variants_are_one_delegation_finding() {
-        let bullets = [
-            "[`ClientError::JobNotFound`] if no job exists.",
-            "[`ClientError::Transport`] if the transport fails.",
-        ];
-        let body = "    self.orchestration.submit_job(id).await";
+    fn macros_whose_result_leaves_the_fn_are_callees() {
+        let forwarded = "    write!(f, \"x\")?;\n    Ok(())";
         assert_eq!(
-            checked(&subject(&bullets, body)),
+            checked(&subject(&[], &[], forwarded)),
             [
-                "3:1: `subject` lists 2 variants it never returns directly, and forwards \
-                 `submit_job` without listing it; replace them with \"* Forwards [`submit_job`]'s \
-                 return values on failure.\""
+                "5:19: `subject` forwards errors from `write!`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`write!`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            mismatch("[`write!`]'s errors.", forwarded),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`write`]'s errors.", forwarded),
+            [
+                "7:1: \"[`write`]'s errors\" names a function whose errors `subject` never \
+                 forwards",
+                "9:19: `subject` forwards errors from `write!`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`write!`]'s errors.\""
+            ]
+        );
+        let fn_call = "    write(f)?;\n    Ok(())";
+        assert_eq!(
+            mismatch("[`write!`]'s errors.", fn_call),
+            [
+                "7:1: \"[`write!`]'s errors\" names a function whose errors `subject` never \
+                 forwards",
+                "9:13: `subject` forwards errors from `write`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`write`]'s errors.\""
+            ]
+        );
+        let tail = "    writeln!(out, \"x\")";
+        assert_eq!(
+            checked(&subject(&[], &[], tail)),
+            [
+                "5:5: `subject` forwards errors from `writeln!`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`writeln!`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            mismatch("[`writeln!`]'s errors.", tail),
+            Vec::<String>::new()
+        );
+        let path_macro = "    tokio::task::yield_now!()?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &[], path_macro)),
+            [
+                "5:30: `subject` forwards errors from `tokio::task::yield_now!`, but `Forwarded \
+                 from calls` has no bullet for it; add \"* [`tokio::task::yield_now!`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            mismatch("[`tokio::task::yield_now!`]'s errors.", path_macro),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`emit!`]'s errors.", "    Ok(())"),
+            [
+                "7:1: \"[`emit!`]'s errors\" names a function whose errors `subject` never \
+                 forwards"
             ]
         );
     }
 
     #[test]
-    fn unnamed_typo_and_duplicate_forwards_get_format_findings() {
-        let bullets = [
-            "Forwards [`sqlx::Error`] on DB failure.",
-            "Forward [`a`]'s return values on failure.",
-            "Forwards [`b`]' return values on failure.",
-        ];
-        let source_text = subject(&bullets, "    a()?;\n    b()?;\n    Ok(())").replace(
+    fn macro_callees_take_as_clauses_like_fn_callees() {
+        let mapped = "    write!(f, \"x\").map_err(Error::Fmt)?;\n    Ok(())";
+        assert_eq!(
+            checked(&subject(&[], &[], mapped)),
+            [
+                "5:39: `subject` maps errors from `write!` into [`Error::Fmt`], but `Forwarded \
+                 from calls` has no bullet for it; add \"* [`write!`]'s errors, as \
+                 [`Error::Fmt`].\""
+            ]
+        );
+        assert_eq!(
+            mismatch("[`write!`]'s errors, as [`Error::Fmt`].", mapped),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mismatch("[`write!`]'s errors.", mapped),
+            [
+                "7:1: `subject` maps errors from `write!` into [`Error::Fmt`], but its bullet has \
+                 no `as` clause; write \"* [`write!`]'s errors, as [`Error::Fmt`].\""
+            ]
+        );
+        let implicit = "    write!(f, \"x\")?;\n    Ok(())";
+        assert_eq!(
+            mismatch("[`write!`]'s errors, as [`Error::Fmt`].", implicit),
+            [
+                "7:1: `subject` forwards errors from `write!` without mapping them explicitly, \
+                 but its bullet says \", as [`Error::Fmt`]\"; write \"* [`write!`]'s errors.\""
+            ]
+        );
+        let context = "    write!(f, \"x\").context(\"c\")?;\n    Ok(())";
+        let anyhow_fn = |bullet: &str| {
+            checked(
+                &subject(&[], &[bullet], context)
+                    .replace("Result<(), Error>", "anyhow::Result<()>"),
+            )
+        };
+        assert_eq!(anyhow_fn("[`write!`]'s errors."), Vec::<String>::new());
+        assert_eq!(
+            mismatch("[`write!`]'s errors, as [`anyhow::Error`].", context),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn malformed_bullets_that_name_a_callee_document_it() {
+        let source_text = subject(
+            &["[`Error::A`] or [`Error::B`] if it fails."],
+            &[
+                "Forwards [`sqlx::Error`] on DB failure.",
+                "Forward [`a`]'s return values on failure.",
+                "[`b`]' errors.",
+            ],
+            "    a()?;\n    b()?;\n    Err(Error::B)",
+        )
+        .replace(
             "fn subject",
-            "///\n/// # Errors\n///\n/// * [`Error::A`] if a.\nfn subject",
+            "///\n/// # Errors\n///\n/// * [`Error::C`] if c.\nfn subject",
         );
         assert_eq!(
             checked(&source_text),
             [
-                "7:1: this Forwards bullet names no function; write \"* Forwards \
-                 [`path::to::func`]'s return values on failure.\"",
-                "8:1: write \"Forwards [`func`]'s return values on failure.\"",
-                "9:1: write \"Forwards [`func`]'s return values on failure.\"",
-                "11:1: the docstring has a second `# Errors` section at the same level; merge them",
+                "7:1: a bullet documents one error; write a bullet for each of [`Error::A`] and \
+                 [`Error::B`]",
+                "11:1: this bullet names no function; write \"* [`path::to::func`]'s errors.\"",
+                "12:1: this bullet names no function; write \"* [`path::to::func`]'s errors.\"",
+                "13:1: write \"* [`b`]'s errors.\", followed by \", as [`E::V`]\" if the errors \
+                 are mapped explicitly",
+                "15:1: the docstring has a second `# Errors` section at the same level; merge them",
+                "19:8: `subject` forwards errors from `a`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`a`]'s errors.\"",
             ]
         );
     }
 
     #[test]
-    fn own_type_multi_head_and_opaque_mapper_bullets_are_never_stale() {
-        let own_type = subject(
-            &["[`Error`] converted from [`DbError::Corrupted`] if the DB is corrupted."],
-            "    Ok(())",
-        );
-        assert_eq!(checked(&own_type), Vec::<String>::new());
-
-        let one_of_several = subject(
-            &["[`Error::A`] or [`Error::B`] if it fails."],
-            "    Err(Error::B)",
-        );
-        assert_eq!(checked(&one_of_several), Vec::<String>::new());
-
-        let opaque_error = subject(
-            &[
-                "[`Error::A`] if a.",
-                "Forwards [`send`]'s return values on failure.",
-            ],
-            "    send().map_err(to_status)?;\n    Ok(())",
-        );
-        assert_eq!(checked(&opaque_error), Vec::<String>::new());
-
-        let opaque_source_type = subject(
-            &["[`tokio::task::JoinError`] if the task panics."],
-            "    handle.await?;\n    Ok(())",
-        );
-        assert_eq!(checked(&opaque_source_type), Vec::<String>::new());
-    }
-
-    #[test]
-    fn converted_foreign_errors_need_their_own_bullet() {
-        let body = "    return Err(DbError::Corrupted.into());";
-        let bullets = [
-            "[`Error::Unrelated`] if the moon is full.",
-            "[`Error::AlsoUnrelated`] if it rains.",
-        ];
+    fn own_type_and_opaque_source_type_bullets_are_never_stale() {
         assert_eq!(
-            checked(&subject(&bullets, body)),
-            [
-                "7:1: [`Error::Unrelated`] is documented, but `subject` never returns it \
-                 directly; if a callee returns it, write \"* Forwards [`callee`]'s return values \
-                 on failure.\" instead, or remove the bullet",
-                "8:1: [`Error::AlsoUnrelated`] is documented, but `subject` never returns it \
-                 directly; if a callee returns it, write \"* Forwards [`callee`]'s return values \
-                 on failure.\" instead, or remove the bullet",
-                "10:12: `subject` returns [`DbError::Corrupted`] directly, but `# Errors` has no \
-                 bullet for it; add \"* [`DbError::Corrupted`] if ...\"",
-            ]
+            checked(&subject(
+                &["[`Error`] if the DB is corrupted."],
+                &[],
+                "    Ok(())"
+            )),
+            Vec::<String>::new()
         );
-        let bullets = ["[`Error`] converted from [`DbError::Corrupted`] if the DB is corrupted."];
-        assert_eq!(checked(&subject(&bullets, body)), Vec::<String>::new());
+        assert_eq!(
+            checked(&subject(
+                &["[`tokio::task::JoinError`] if the task panics."],
+                &[],
+                "    handle.await?;\n    Ok(())"
+            )),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
-    fn forwards_of_a_differently_qualified_fn_are_missing_and_stale() {
+    fn calls_of_a_differently_qualified_fn_are_missing_and_stale() {
         let body = "    Storage::load()?;\n    Ok(())";
-        let bullets = ["Forwards [`Cache::load`]'s return values on failure."];
+        let calls = ["[`Cache::load`]'s errors."];
         assert_eq!(
-            checked(&subject(&bullets, body)),
+            checked(&subject(&[], &calls, body)),
             [
-                "7:1: \"Forwards [`Cache::load`]\" names a function whose errors `subject` never \
+                "7:1: \"[`Cache::load`]'s errors\" names a function whose errors `subject` never \
                  forwards",
-                "9:20: `subject` forwards errors from `Storage::load`, but `# Errors` does not \
-                 list it; add \"* Forwards [`Storage::load`]'s return values on failure.\"",
+                "9:20: `subject` forwards errors from `Storage::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Storage::load`]'s errors.\"",
             ]
         );
-        let source_text = format!("use config::Cache;\n{}", subject(&bullets, body));
+        let source_text = format!("use config::Cache;\n{}", subject(&[], &calls, body));
         assert_eq!(checked(&source_text), Vec::<String>::new());
     }
 
     #[test]
     fn findings_are_anchored_to_the_whole_fn_and_its_header() {
-        let source_text = subject(&[], "    load()?;\n    Ok(())");
+        let source_text = subject(&[], &[], "    load()?;\n    Ok(())");
         let test_module_cache = TestModuleCache::default();
         let context = FileContext::new(
             Path::new("nonexistent-fixture-directory/subject.rs"),
@@ -1248,50 +3822,49 @@ mod tests {
         let diagnostics = Checker::new(false).check(&context);
         let spans: Vec<_> = diagnostics
             .iter()
-            .filter(|diagnostic| !diagnostic.message().contains(INTRO_MESSAGE))
             .map(|diagnostic| (diagnostic.anchor(), diagnostic.fn_header()))
             .collect();
-        assert_eq!(
-            spans,
-            [(
-                LineSpan::new(1, 10).expect("valid span"),
-                LineSpan::new(1, 7)
-            )]
+        let span = (
+            LineSpan::new(1, 7).expect("valid span"),
+            LineSpan::new(1, 4),
         );
+        assert_eq!(spans, [span, span]);
     }
 
     #[test]
-    fn opaque_sources_keep_only_forwards_the_body_mentions_or_the_file_calls() {
-        let bullets = [
-            "Forwards [`mentioned`]'s return values on failure.",
-            "Forwards [`Client::spawned_elsewhere`]'s return values on failure.",
-            "Forwards [`never_called`]'s return values on failure.",
+    fn opaque_sources_keep_only_calls_the_body_mentions_or_the_file_calls() {
+        let calls = [
+            "[`mentioned`]'s errors.",
+            "[`Client::spawned_elsewhere`]'s errors.",
+            "[`never_called`]'s errors.",
         ];
         let other_fn = "fn other(client: Client) {\n    spawn(async move { \
                         client.spawned_elsewhere().await });\n}\nfn never_called() {}\n";
         let opaque = format!(
             "{}{other_fn}",
             subject(
-                &bullets,
+                &[],
+                &calls,
                 "    self.handle = spawn(mentioned());\n    self.handle.await??;\n    Ok(())"
             )
         );
         assert_eq!(
             checked(&opaque),
             [
-                "9:1: \"Forwards [`never_called`]\" names a function whose errors `subject` never \
+                "9:1: \"[`never_called`]'s errors\" names a function whose errors `subject` never \
                  forwards"
             ]
         );
 
-        let bullets = [
-            "Forwards [`race`]'s return values on failure.",
-            "Forwards [`Client::spawned_elsewhere`]'s return values on failure.",
+        let calls = [
+            "[`race`]'s errors.",
+            "[`Client::spawned_elsewhere`]'s errors.",
         ];
         let tuple_binding = format!(
             "{}{other_fn}",
             subject(
-                &bullets,
+                &[],
+                &calls,
                 "    let (commit, cancel) = race();\n    assert_eq!(commit?, 1);\n    Ok(())"
             )
         );
@@ -1300,28 +3873,32 @@ mod tests {
         let attributed = format!(
             "{}{other_fn}",
             subject(
-                &["Forwards [`load`]'s return values on failure.", bullets[1]],
+                &[],
+                &["[`load`]'s errors.", calls[1]],
                 "    load()?;\n    Ok(())"
             )
         );
         assert_eq!(
             checked(&attributed),
             [
-                "8:1: \"Forwards [`Client::spawned_elsewhere`]\" names a function whose errors \
+                "8:1: \"[`Client::spawned_elsewhere`]'s errors\" names a function whose errors \
                  `subject` never forwards"
             ]
         );
     }
 
     #[test]
-    fn opaque_sources_keep_variant_bullets_checked() {
-        let bullets = ["[`Error::Conflict`] if the key exists."];
+    fn opaque_sources_keep_direct_variant_bullets_checked() {
         assert_eq!(
-            checked(&subject(&bullets, "    handle.await?;\n    Ok(())")),
+            checked(&subject(
+                &["[`Error::Conflict`] if the key exists."],
+                &[],
+                "    handle.await?;\n    Ok(())"
+            )),
             [
-                "7:1: [`Error::Conflict`] is documented, but `subject` never returns it directly; \
-                 if a callee returns it, write \"* Forwards [`callee`]'s return values on \
-                 failure.\" instead, or remove the bullet"
+                "7:1: [`Error::Conflict`] is documented under `Returned directly`, but `subject` \
+                 never returns it directly; remove the bullet, or document the call that returns \
+                 it under `Forwarded from calls`"
             ]
         );
     }
@@ -1329,149 +3906,122 @@ mod tests {
     #[test]
     fn each_obligation_is_reported_once() {
         let body = "    load()?;\n    load()?;\n    Ok(())";
-        assert_eq!(checked(&subject(&[], body)).len(), 1);
+        assert_eq!(checked(&subject(&[], &[], body)).len(), 1);
     }
 
     #[test]
     fn fns_without_an_errors_section_or_result_are_not_checked() {
         let source_text = "/// No section.\nfn a() -> Result<(), E> { load()?; Ok(()) }\n/// # \
-                           Errors\n///\n/// * [`E::X`] if x.\nfn b() -> Option<()> { None }\n";
+                           Errors\n///\n/// ## Returned directly\n///\n/// * [`E::X`] if x.\nfn \
+                           b() -> Option<()> { None }\n";
         assert_eq!(checked(source_text), Vec::<String>::new());
     }
 
     #[test]
-    fn variant_bullet_links_satisfy_the_forward_of_a_converted_binding() {
-        let source_text = concat!(
-            "/// Waits.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * [`CacheError::StaleState`] if:\n",
-            "///   * The job is terminal (see [`StateRequirement::ensure_met`]).\n",
-            "fn subject() -> Result<(), CacheError> {\n",
-            "    match requirement.ensure_met(state) {\n",
-            "        Err(error) => Err(error.into()),\n",
-            "        Ok(()) => Ok(()),\n",
-            "    }\n",
-            "}\n",
+    fn higher_order_obligation_is_satisfied_by_the_call_or_the_closure_errors() {
+        let body = "    decode_frame(buffer, |reader| {\n        if x { return \
+                    Err(Error::A.into()); }\n        Ok(1)\n    })";
+        assert_eq!(
+            checked(&subject(&[], &[], body)),
+            [
+                "5:5: `subject` forwards errors from `decode_frame`, whose closures return \
+                 [`Error::A`], but `# Errors` documents neither; add \"* [`decode_frame`]'s \
+                 errors.\" under `Forwarded from calls` or \"* [`Error::A`] if ...\" under \
+                 `Returned directly`"
+            ]
         );
-        assert_eq!(checked(source_text), Vec::<String>::new());
-    }
-
-    #[test]
-    fn from_conversions_of_the_file_match_variant_bullets() {
-        let source_text = concat!(
-            "enum DecodeError { Invalid(ProtocolError) }\n",
-            "impl From<ProtocolError> for DecodeError {\n",
-            "    fn from(error: ProtocolError) -> Self { Self::Invalid(error) }\n",
-            "}\n",
-            "/// Checks.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * [`DecodeError::Invalid`] if the count is wrong.\n",
-            "fn subject() -> Result<(), DecodeError> {\n",
-            "    Err(ProtocolError::Malformed(n).into())\n",
-            "}\n",
+        assert_eq!(
+            checked(&subject(&[], &["[`decode_frame`]'s errors."], body)),
+            Vec::<String>::new()
         );
-        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&subject(&["[`Error::A`] if the frame is bad."], &[], body)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if the frame is bad."],
+                &["[`decode_frame`]'s errors."],
+                body
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Error::A`] if the frame is bad."],
+                &["[`decode_frame`]'s errors, as [`Error::B`]."],
+                body
+            )),
+            [
+                "11:1: \"[`decode_frame`]'s errors, as [`Error::B`]\" documents nothing: \
+                 `subject` forwards errors from `decode_frame` without mapping them explicitly; \
+                 remove the bullet"
+            ]
+        );
     }
 
     #[test]
-    fn variants_of_a_from_conversion_target_are_kept() {
-        let bullets = [
-            "[`ProtocolError::InvalidToken`] if the token is invalid.",
-            "Forwards [`str::parse`]'s return values on failure.",
+    fn bullets_for_nested_calls_and_passed_parameters_are_accepted_but_not_required() {
+        let calls = [
+            "[`Store::register`]'s errors.",
+            "[`Self::spawn_body`]'s errors.",
         ];
-        let body = "    s.parse::<Token>().map_err(ProtocolError::from)?;\n    Ok(())";
-        assert_eq!(checked(&subject(&bullets, body)), Vec::<String>::new());
+        let nested = "    self.spawn_body(async move { store.register().await?; Ok(()) }).await";
+        assert_eq!(checked(&subject(&[], &calls, nested)), Vec::<String>::new());
+        assert_eq!(
+            checked(&subject(&[], &calls[1..], nested)),
+            Vec::<String>::new()
+        );
+
+        let callable_param = |calls: &[&str], body: &str| {
+            format!(
+                "/// Runs.\n///\n{}fn subject(body: impl Future<Output = Result<(), E>>, decode: \
+                 impl FnOnce() -> Result<(), E>) -> Result<(), E> {{\n{body}\n}}\n",
+                errors_doc("", &[], calls)
+            )
+        };
+        assert_eq!(
+            checked(&callable_param(
+                &["`body`'s errors."],
+                "    let handle = tracker.spawn(body);\n    Ok(())"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&callable_param(&[], "    decode()?;\n    Ok(())")),
+            [
+                "5:13: `subject` forwards errors from `decode`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* `decode`'s errors.\""
+            ]
+        );
+    }
+
+    #[test]
+    fn unnamed_call_naming_a_parameter_is_told_to_forward_it() {
         let source_text = format!(
-            "enum ProtocolError {{ InvalidId(#[from] IdError), InvalidToken(String) }}\n{}",
-            subject(&bullets, body)
+            "/// Decodes.\n///\n{}fn subject(decode: impl FnOnce() -> Result<(), E>) -> \
+             Result<(), E> {{\n    match decode() {{ Ok(()) => Ok(()), Err(E::Invalid(e)) => \
+             Err(e) }}\n}}\n",
+            errors_doc("", &[], &["The error of an invalid frame from `decode`."])
+        );
+        assert_eq!(
+            checked(&source_text),
+            ["7:1: this bullet names no function; write \"* `decode`'s errors.\""]
+        );
+    }
+
+    #[test]
+    fn code_span_callees_that_name_no_parameter_are_told_to_link_the_function() {
+        let source_text = format!(
+            "/// Loads.\n///\n{}fn subject(decode: impl FnOnce() -> Result<(), E>) -> Result<(), \
+             E> {{\n    load()?;\n    decode()\n}}\n",
+            errors_doc("", &[], &["`decode`'s errors.", "`load`'s errors."])
         );
         assert_eq!(
             checked(&source_text),
             [
-                "8:1: [`ProtocolError::InvalidToken`] is documented, but `subject` never returns \
-                 it directly; if a callee returns it, write \"* Forwards [`callee`]'s return \
-                 values on failure.\" instead, or remove the bullet"
-            ]
-        );
-    }
-
-    #[test]
-    fn higher_order_obligation_is_satisfied_by_the_helper_or_the_closure_errors() {
-        let body = "    decode_frame(buffer, |reader| {\n        if x { return \
-                    Err(Error::A.into()); }\n        Ok(1)\n    })";
-        assert_eq!(
-            checked(&subject(&[], body)),
-            [
-                "8:5: `subject` forwards errors from `decode_frame`, whose closures return \
-                 [`Error::A`], but `# Errors` documents neither; add \"* Forwards \
-                 [`decode_frame`]'s return values on failure.\" or a variant bullet for each \
-                 closure error"
-            ]
-        );
-        for bullet in [
-            "Forwards [`decode_frame`]'s return values on failure.",
-            "[`Error::A`] if the frame is bad.",
-        ] {
-            assert_eq!(
-                checked(&subject(&[bullet], body)),
-                Vec::<String>::new(),
-                "`{bullet}`"
-            );
-        }
-    }
-
-    #[test]
-    fn forwards_of_callees_in_nested_scopes_and_of_callable_parameters_are_kept() {
-        let bullets = [
-            "Forwards [`Store::register`]'s return values on failure.",
-            "Forwards [`Self::spawn_body`]'s return values on failure.",
-        ];
-        let body = "    self.spawn_body(async move { store.register().await?; Ok(()) }).await";
-        assert_eq!(checked(&subject(&bullets, body)), Vec::<String>::new());
-
-        let source_text = concat!(
-            "/// Runs.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * Forwards `body`'s return values on failure.\n",
-            "fn subject(body: impl Future<Output = Result<(), E>>) -> Result<(), E> {\n",
-            "    let handle = tracker.spawn(body);\n",
-            "    Ok(())\n",
-            "}\n",
-        );
-        assert_eq!(checked(source_text), Vec::<String>::new());
-    }
-
-    #[test]
-    fn unnamed_forward_naming_a_parameter_is_told_to_forward_it() {
-        let source_text = concat!(
-            "/// Decodes.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * Forwards the error of an invalid frame from `decode`.\n",
-            "fn subject(decode: impl FnOnce() -> Result<(), E>) -> Result<(), E> {\n",
-            "    match decode() { Ok(()) => Ok(()), Err(E::Invalid(e)) => Err(e) }\n",
-            "}\n",
-        );
-        assert_eq!(
-            checked(source_text),
-            [
-                "7:1: this Forwards bullet names no function; write \"* Forwards `decode`'s \
-                 return values on failure.\""
+                "8:1: a code span names a parameter, but `subject` has no parameter `load`; link \
+                 the function, as \"* [`load`]'s errors.\""
             ]
         );
     }
@@ -1479,145 +4029,568 @@ mod tests {
     #[test]
     fn wrong_query_builder_qualifiers_are_missing_and_stale() {
         let body = "    sqlx::query_scalar(SQL).bind(id).fetch_one(&pool).await?;\n    Ok(())";
-        let bullets = ["Forwards [`sqlx::query::Query::fetch_one`]'s return values on failure."];
         assert_eq!(
-            checked(&subject(&bullets, body)),
+            checked(&subject(
+                &[],
+                &["[`sqlx::query::Query::fetch_one`]'s errors."],
+                body
+            )),
             [
-                "7:1: \"Forwards [`sqlx::query::Query::fetch_one`]\" names a function whose \
+                "7:1: \"[`sqlx::query::Query::fetch_one`]'s errors\" names a function whose \
                  errors `subject` never forwards",
-                "9:60: `subject` forwards errors from `QueryScalar::fetch_one`, but `# Errors` \
-                 does not list it; add \"* Forwards [`QueryScalar::fetch_one`]'s return values on \
-                 failure.\"",
+                "9:60: `subject` forwards errors from `QueryScalar::fetch_one`, but `Forwarded \
+                 from calls` has no bullet for it; add \"* [`QueryScalar::fetch_one`]'s errors.\"",
             ]
         );
-        let bullets =
-            ["Forwards [`sqlx::query::QueryScalar::fetch_one`]'s return values on failure."];
-        assert_eq!(checked(&subject(&bullets, body)), Vec::<String>::new());
-    }
-
-    #[test]
-    fn forwards_naming_a_type_get_a_format_finding() {
-        let bullets = ["Forwards [`tokio::task::JoinHandle`]'s return values on failure."];
         assert_eq!(
-            checked(&subject(&bullets, "    handle.await?;\n    Ok(())")),
+            checked(&subject(
+                &[],
+                &["[`sqlx::query::QueryScalar::fetch_one`]'s errors."],
+                body
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn call_bullets_naming_a_type_get_a_format_finding() {
+        assert_eq!(
+            checked(&subject(
+                &[],
+                &["[`tokio::task::JoinHandle`]'s errors."],
+                "    handle.await?;\n    Ok(())"
+            )),
             [
-                "7:1: \"Forwards [`tokio::task::JoinHandle`]\" names a type, not a function; name \
+                "7:1: \"[`tokio::task::JoinHandle`]'s errors\" names a type, not a function; name \
                  the function whose errors are forwarded, or write \"* \
-                 [`tokio::task::JoinHandle`] if ...\" for an error the fn returns"
+                 [`tokio::task::JoinHandle`] if ...\" under `## Returned directly` for an error \
+                 the fn returns"
             ]
         );
     }
 
     #[test]
-    fn sections_without_the_canonical_intro_get_a_format_finding() {
-        let bullets = ["Forwards [`load`]'s return values on failure."];
-        let canonical = subject(&bullets, "    load()?;\n    Ok(())");
-        assert_eq!(intro_findings(&canonical), Vec::<String>::new());
-        let message = "start the `# Errors` section with \"Returns an error if:\" followed by one \
-                       bullet per error";
-        let without_intro = canonical.replace("/// Returns an error if:\n///\n", "");
-        assert_eq!(intro_findings(&without_intro), [format!("5:1: {message}")]);
-        let prose_only = "/// Encodes.\n///\n/// # Errors\n///\n/// Returns [`Error::Zstd`] if \
-                          zstd fails.\nfn subject() -> Result<(), Error> {\n    \
-                          Err(Error::Zstd)\n}\n";
-        assert_eq!(intro_findings(prose_only), [format!("5:1: {message}")]);
-        assert_eq!(checked(prose_only), Vec::<String>::new());
-    }
-
-    #[test]
-    fn sections_stating_that_the_fn_never_fails_are_accepted_only_for_infallible_bodies() {
-        let message = "start the `# Errors` section with \"Returns an error if:\" followed by one \
-                       bullet per error";
+    fn sections_without_subsections_get_one_section_finding() {
+        let intro_and_bullets =
+            "/// Loads.\n///\n/// # Errors\n///\n/// Returns an error if:\n///\n/// * [`E::A`] if \
+             a.\n/// * Forwards [`load`]'s return values on failure.\nfn subject() -> Result<(), \
+             E> {\n    if a {\n        return Err(E::A);\n    }\n    load()?;\n    Ok(())\n}\n";
+        assert_eq!(
+            all_findings(intro_and_bullets),
+            [
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 its errors under `## Returned directly` and `## Forwarded from calls`",
+                "7:1: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`",
+                "8:1: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`",
+                "11:16: `subject` returns [`E::A`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`E::A`] if ...\"",
+                "13:11: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\""
+            ]
+        );
+        let bullets_only =
+            "/// Loads.\n///\n/// # Errors\n///\n/// * Forwards [`store`]'s return values on \
+             failure.\nfn subject() -> Result<(), E> {\n    store()?;\n    Ok(())\n}\n";
+        assert_eq!(
+            all_findings(bullets_only),
+            [
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 its errors under `## Returned directly` and `## Forwarded from calls`",
+                "5:1: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`",
+                "7:12: `subject` forwards errors from `store`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`store`]'s errors.\""
+            ]
+        );
         let infallible = "/// Beats.\n///\n/// # Errors\n///\n/// This method does not currently \
                           return an error.\nasync fn subject(&self) -> Result<(), Error> {\n    \
                           self.registry.update().await;\n    Ok(())\n}\n";
         assert_eq!(all_findings(infallible), Vec::<String>::new());
-        for fallible_body in ["    load()?;\n    Ok(())", "    handle.await?;\n    Ok(())"] {
-            let fallible = format!(
-                "/// Beats.\n///\n/// # Errors\n///\n/// This method does not currently return an \
-                 error.\nfn subject() -> Result<(), Error> {{\n{fallible_body}\n}}\n"
-            );
-            assert_eq!(intro_findings(&fallible), [format!("5:1: {message}")]);
-        }
-        let bulleted = subject(&[], "    Ok(())")
-            .replace("/// Returns an error if:\n///\n", "/// * Never fails.\n");
-        assert_eq!(intro_findings(&bulleted).len(), 1);
+        let fallible = infallible.replace("self.registry.update().await;", "load()?;");
+        assert_eq!(
+            all_findings(&fallible),
+            [
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 its errors under `## Returned directly` and `## Forwarded from calls`",
+                "7:11: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\"",
+            ]
+        );
+        let opaque_only =
+            "/// Forwards.\n///\n/// # Errors\n///\n/// Forwards errors that are received as \
+             values.\nfn subject(r: Result<(), E>) -> Result<(), E> {\n    r?;\n    Ok(())\n}\n";
+        assert_eq!(
+            all_findings(opaque_only),
+            [
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 the errors of the values it forwards under `## Forwarded from values`"
+            ]
+        );
+        let returned_deref = "/// Returns.\n///\n/// # Errors\n///\n/// Returns what it \
+                              holds.\nfn subject(s: S) -> Result<(), E> {\n    *s.boxed\n}\n";
+        assert_eq!(
+            all_findings(returned_deref),
+            [
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 the errors of the values it forwards under `## Forwarded from values`"
+            ]
+        );
+        let nested_only = "/// Maps.\n///\n/// # Errors\n///\n/// This method does not currently \
+                           return an error.\nfn subject(xs: X) -> Result<(), E> {\n    \
+                           xs.for_each(|x| { let _ = x?; Ok(()) });\n    Ok(())\n}\n";
+        assert_eq!(all_findings(nested_only), Vec::<String>::new());
+        let literal = "/// Does things.\n///\n/// # Errors\n///\n/// Fails with a unit error if \
+                       `a` is set.\nfn subject() -> Result<(), ()> {\n    if a {\n        return \
+                       Err(());\n    }\n    Ok(())\n}\n";
+        assert_eq!(
+            all_findings(literal),
+            [
+                "5:1: `subject` can fail, but its `# Errors` section has no subsection; document \
+                 its errors under `## Returned directly` and `## Forwarded from calls`"
+            ]
+        );
+        let misspelled = "/// Loads.\n///\n/// # Errors:\n///\n/// * [`E::A`] if a.\nfn subject() \
+                          -> Result<(), E> {\n    Err(E::A)\n}\n";
+        assert_eq!(
+            all_findings(misspelled),
+            ["3:1: write the header as `# Errors`, without the colon"]
+        );
+        assert_eq!(
+            all_findings(&misspelled.replace("/// # Errors:", "/// ## Errors :")),
+            ["3:1: write the header as `## Errors`, without the colon"]
+        );
     }
 
     #[test]
-    fn trait_fns_without_a_body_get_only_bullet_format_findings() {
-        let source_text = concat!(
-            "trait Store {\n",
-            "    /// Loads.\n",
-            "    ///\n",
-            "    /// # Errors\n",
-            "    ///\n",
-            "    /// Implementations document their errors.\n",
-            "    fn load(&self) -> Result<(), E>;\n",
-            "\n",
-            "    /// Saves.\n",
-            "    ///\n",
-            "    /// # Errors\n",
-            "    ///\n",
-            "    /// * Forwards [`sqlx::Error`] on DB failure.\n",
-            "    fn save(&self) -> Result<(), E>;\n",
-            "}\n",
+    fn forwarded_from_values_content_is_ignored_and_its_presence_is_not_checked() {
+        let with_values = |body: &str| {
+            subject(&[], &["[`load`]'s errors."], body).replace(
+                "fn subject",
+                "///\n/// ## Forwarded from values\n///\n/// * Forwards anything [`Error::X`] \
+                 if\n/// * The pending result's errors.\nfn subject",
+            )
+        };
+        assert_eq!(
+            all_findings(&with_values("    load()?;\n    pending?;\n    Ok(())")),
+            Vec::<String>::new()
         );
         assert_eq!(
-            all_findings(source_text),
+            all_findings(&with_values("    load()?;\n    Ok(())")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn contexts_in_fns_with_an_imported_anyhow_result_need_no_as_clause() {
+        let context_fn = |prefix: &str, direct: &[&str], calls: &[&str]| {
+            format!(
+                "{prefix}{}",
+                subject(direct, calls, "    connect().context(\"c\")?;\n    Ok(())")
+                    .replace("Result<(), Error>", "Result<()>")
+            )
+        };
+        let import = "use anyhow::Result;\n";
+        assert_eq!(
+            checked(&context_fn(import, &[], &["[`connect`]'s errors."])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&context_fn(
+                import,
+                &["[`anyhow::Error`] if connecting fails."],
+                &[]
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&context_fn(import, &[], &[])),
             [
-                "13:5: this Forwards bullet names no function; write \"* Forwards \
-                 [`path::to::func`]'s return values on failure.\""
+                "6:27: `subject` forwards errors from `connect`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`connect`]'s errors.\", or \"* [`anyhow::Error`] if \
+                 ...\" under `Returned directly` if it is an `Option`"
+            ]
+        );
+        let wrapping = "    connect().context(\"c\")?;\n    Ok(())";
+        for prefix in ["", "type Result<T> = anyhow::Result<T>;\n"] {
+            assert_eq!(
+                checked(&context_fn(prefix, &[], &["[`connect`]'s errors."])),
+                [format!(
+                    "{}:1: `subject` wraps errors from `connect` in an [`anyhow::Error`], but its \
+                     bullet has no `as` clause; write \"* [`connect`]'s errors, as \
+                     [`anyhow::Error`].\"",
+                    7 + prefix.lines().count()
+                )],
+                "`{prefix}` `{wrapping}`"
+            );
+            assert_eq!(
+                checked(&context_fn(
+                    prefix,
+                    &[],
+                    &["[`connect`]'s errors, as [`anyhow::Error`]."]
+                )),
+                Vec::<String>::new(),
+                "`{prefix}`"
+            );
+        }
+        let own_type = subject(&["[`anyhow::Error`] if anything fails."], &[], "    Ok(())")
+            .replace("Result<(), Error>", "anyhow::Result<()>");
+        assert_eq!(checked(&own_type), Vec::<String>::new());
+        let enum_conversion = format!(
+            "enum Error {{ Db(DbError) }}\nimpl From<DbError> for Error {{\n    fn from(error: \
+             DbError) -> Self {{ Self::Db(error) }}\n}}\n{}",
+            subject(
+                &["[`DbError::Corrupted`] if the DB is corrupted."],
+                &[],
+                "    Err(DbError::Corrupted)?;\n    Ok(())"
+            )
+            .replace("Result<(), Error>", "anyhow::Result<()>")
+        );
+        assert_eq!(checked(&enum_conversion), Vec::<String>::new());
+    }
+
+    #[test]
+    fn trait_declarations_accept_only_returned_directly_or_the_sentence() {
+        let declaration = |doc: &str| {
+            format!(
+                "trait Store {{\n    /// Loads.\n    ///\n{doc}    fn load(&self) -> Result<(), \
+                 DbError>;\n}}\n"
+            )
+        };
+        assert_eq!(
+            all_findings(&declaration(&errors_doc(
+                "    ",
+                &[
+                    "[`DbError::Sql`] if a DB operation fails.",
+                    "[`DbError::JobNotFound`] if no job has the given ID."
+                ],
+                &[]
+            ))),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            all_findings(&declaration(&errors_doc(
+                "    ",
+                &[
+                    "[`DbError::Sql`] or [`DbError::Io`] if it fails.",
+                    "[`sqlx::query`]'s errors."
+                ],
+                &[]
+            ))),
+            [
+                "8:5: a bullet documents one error; write a bullet for each of [`DbError::Sql`] \
+                 and [`DbError::Io`]",
+                "9:5: a trait method declaration's contract lists errors, not forwarded calls; \
+                 replace \"[`sqlx::query`]'s errors\" with the errors it returns",
+            ]
+        );
+        let prose_first = errors_doc("    ", &["[`DbError::Sql`] if a DB operation fails."], &[])
+            .replace(
+                "    /// # Errors\n",
+                "    /// # Errors\n    ///\n    /// Every implementation returns these.\n",
+            );
+        assert_eq!(
+            all_findings(&declaration(&prose_first)),
+            [
+                "6:5: a trait method declaration's `# Errors` section is either only a `## \
+                 Returned directly` subsection or exactly \"Implementations document their \
+                 errors.\"; remove the prose before the subsections"
+            ]
+        );
+        let sentence = format!("    /// # Errors\n    ///\n    /// {IMPLEMENTATIONS_SENTENCE}\n");
+        assert_eq!(all_findings(&declaration(&sentence)), Vec::<String>::new());
+        let both = format!(
+            "{sentence}{}",
+            errors_doc("    ", &["[`DbError::Sql`] if a DB operation fails."], &[])
+                .replace("    /// # Errors\n", "")
+        );
+        assert_eq!(
+            all_findings(&declaration(&both)),
+            [
+                "6:5: a trait method declaration's `# Errors` section is either only a `## \
+                 Returned directly` subsection or exactly \"Implementations document their \
+                 errors.\", not both; remove one"
+            ]
+        );
+        assert_eq!(
+            all_findings(&declaration(&errors_doc(
+                "    ",
+                &[],
+                &["[`sqlx::query`]'s errors."]
+            ))),
+            [
+                "6:5: a trait method declaration's contract has only a `## Returned directly` \
+                 subsection; remove `## Forwarded from calls`"
+            ]
+        );
+        let contract_forms = "a trait method declaration's `# Errors` section is either only a \
+                              `## Returned directly` subsection or exactly \"Implementations \
+                              document their errors.\"";
+        for prose in [
+            "Implementations must document their error conditions.",
+            "Returns an [`anyhow::Error`] on failure.",
+        ] {
+            let doc = format!("    /// # Errors\n    ///\n    /// {prose}\n");
+            assert_eq!(
+                all_findings(&declaration(&doc)),
+                [format!("6:5: {contract_forms}")],
+                "`{prose}`"
+            );
+        }
+    }
+
+    #[test]
+    fn trait_declarations_with_unlinked_or_stray_bullets_get_generic_findings() {
+        let declaration = |doc: &str| {
+            format!(
+                "trait Store {{\n    /// Loads.\n    ///\n{doc}    fn load(&self) -> Result<(), \
+                 DbError>;\n}}\n"
+            )
+        };
+        let contract_forms = "a trait method declaration's `# Errors` section is either only a \
+                              `## Returned directly` subsection or exactly \"Implementations \
+                              document their errors.\"";
+        let forwards = errors_doc(
+            "    ",
+            &["Forwards [`sqlx::query`]'s return values on failure."],
+            &[],
+        );
+        assert_eq!(
+            all_findings(&declaration(&forwards)),
+            [
+                "8:5: start the bullet with a link to the error it documents, such as \"* \
+                 [`Error::NotFound`] if ...\""
+            ]
+        );
+        let intro_and_bullets = "    /// # Errors\n    ///\n    /// Returns an error if:\n    \
+                                 ///\n    /// * [`DbError::Sql`] if a DB operation fails.\n";
+        assert_eq!(
+            all_findings(&declaration(intro_and_bullets)),
+            [
+                format!("6:5: {contract_forms}"),
+                "8:5: this bullet is outside the subsections and documents nothing; move it to \
+                 `## Returned directly` or `## Forwarded from calls`"
+                    .to_owned(),
+            ]
+        );
+        let intro_before_subsection =
+            "    /// # Errors\n    ///\n    /// Returns an error if:\n    ///\n    /// ## \
+             Returned directly\n    ///\n    /// * [`DbError::Sql`] if a DB operation fails.\n";
+        assert_eq!(
+            all_findings(&declaration(intro_before_subsection)),
+            [format!(
+                "6:5: {contract_forms}; remove the prose before the subsections"
+            )]
+        );
+    }
+
+    #[test]
+    fn trait_fns_with_a_body_are_checked_like_fns() {
+        let default_body =
+            "trait Store {\n    /// Loads.\n    ///\n    /// # Errors\n    ///\n    /// \
+             Implementations document their errors.\n    fn load(&self) -> Result<(), DbError> \
+             {\n        fetch()?;\n        Ok(())\n    }\n}\n";
+        assert_eq!(
+            all_findings(default_body),
+            [
+                "6:5: `load` can fail, but its `# Errors` section has no subsection; document its \
+                 errors under `## Returned directly` and `## Forwarded from calls`",
+                "8:16: `load` forwards errors from `fetch`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`fetch`]'s errors.\"",
+            ]
+        );
+        let opaque_future = "/// Loads.\n///\n/// # Errors\n///\n/// Implementations document \
+                             their errors.\n///\n/// ## Forwarded from calls\n///\n/// * Forwards \
+                             [`load`]'s return values.\nfn subject() -> impl Future<Output = \
+                             Result<(), E>> {\n    ready(Ok(()))\n}\n";
+        assert_eq!(
+            all_findings(opaque_future),
+            ["9:1: this bullet names no function; write \"* [`path::to::func`]'s errors.\""]
+        );
+    }
+
+    #[test]
+    fn same_name_self_calls_in_trait_impls_forward_the_inherent_fn_or_nothing() {
+        let trait_impl = |inherent: &str, calls: &[&str], call: &str| {
+            let signature = "    fn submit(&self) -> Result<(), Error> {\n";
+            format!(
+                "{inherent}impl Submitter for Client {{\n{}{signature}        Ok({call}?)\n    \
+                 }}\n}}\n",
+                errors_doc("    ", &[], calls)
+            )
+        };
+        let inherent = concat!(
+            "impl Client {\n",
+            "    fn submit(&self) -> Result<(), Error> {\n",
+            "        Err(Error::Failed)\n",
+            "    }\n",
+            "}\n",
+        );
+        let bullet = "[`Client::submit`]'s errors.";
+        for call in [
+            "Self::submit(self)",
+            "Client::submit(self)",
+            "self.submit()",
+        ] {
+            for calls in [&[bullet][..], &["[`Self::submit`]'s errors."], &[]] {
+                assert_eq!(
+                    all_findings(&trait_impl("", calls, call)),
+                    Vec::<String>::new(),
+                    "`{call}` with bullets `{calls:?}`"
+                );
+            }
+            assert_eq!(
+                checked(&trait_impl("", &["[`Other::submit`]'s errors."], call)),
+                [
+                    "6:5: \"[`Other::submit`]'s errors\" names a function whose errors `submit` \
+                     never forwards"
+                ],
+                "`{call}`"
+            );
+            assert_eq!(
+                checked(&trait_impl(inherent, &[bullet], call)),
+                Vec::<String>::new(),
+                "`{call}`"
+            );
+        }
+        assert_eq!(
+            checked(&trait_impl(inherent, &[], "Self::submit(self)")),
+            [
+                "9:30: `submit` forwards errors from `Self::submit`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`Self::submit`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            checked(&trait_impl(inherent, &[], "self.submit()")),
+            [
+                "9:25: `submit` forwards errors from `submit`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`submit`]'s errors.\""
+            ]
+        );
+        assert_eq!(
+            checked(&trait_impl("", &[bullet], "Submitter::submit(self)")),
+            [
+                "6:5: \"[`Client::submit`]'s errors\" names a function whose errors `submit` \
+                 never forwards"
             ]
         );
     }
 
     #[test]
+    fn same_name_self_calls_in_trait_impls_compose_with_error_adaptors_and_in_place_closures() {
+        let trait_impl = |calls: &[&str], call: &str| {
+            let signature = "    fn submit(&self) -> Result<(), Error> {\n";
+            format!(
+                "impl Submitter for Client {{\n{}{signature}        Ok({call}?)\n    }}\n}}\n",
+                errors_doc("    ", &[], calls)
+            )
+        };
+        for call in [
+            "self.submit().map_err(Into::into)",
+            "std::thread::scope(|_| Self::submit(self))",
+            "(|| self.submit())()",
+        ] {
+            for calls in [
+                &["[`Client::submit`]'s errors."][..],
+                &["[`Self::submit`]'s errors."],
+                &[],
+            ] {
+                assert_eq!(
+                    all_findings(&trait_impl(calls, call)),
+                    Vec::<String>::new(),
+                    "`{call}` with bullets `{calls:?}`"
+                );
+            }
+            assert_eq!(
+                checked(&trait_impl(&["[`Other::submit`]'s errors."], call)),
+                [
+                    "6:5: \"[`Other::submit`]'s errors\" names a function whose errors `submit` \
+                     never forwards"
+                ],
+                "`{call}`"
+            );
+        }
+        for (call, target, column, described) in [
+            (
+                "Self::submit(self).context(\"c\")",
+                "anyhow::Error",
+                43,
+                "wraps errors from `Self::submit` in an [`anyhow::Error`]",
+            ),
+            (
+                "std::thread::scope(|_| self.submit().map_err(Error::Wrap))",
+                "Error::Wrap",
+                70,
+                "maps errors from `Self::submit` into [`Error::Wrap`]",
+            ),
+        ] {
+            for callee in ["Client::submit", "Self::submit"] {
+                let bullet = format!("[`{callee}`]'s errors, as [`{target}`].");
+                assert_eq!(
+                    checked(&trait_impl(&[&bullet], call)),
+                    Vec::<String>::new(),
+                    "`{call}` with bullet `{bullet}`"
+                );
+            }
+            assert_eq!(
+                checked(&trait_impl(&[], call)),
+                [format!(
+                    "4:{column}: `submit` {described}, but `Forwarded from calls` has no bullet \
+                     for it; add \"* [`Self::submit`]'s errors, as [`{target}`].\""
+                )],
+                "`{call}`"
+            );
+        }
+    }
+
+    #[test]
     fn errors_a_helper_builds_are_never_documented_by_forwarding_the_helper() {
-        let source_text = |bullets: &[&str]| {
+        let source_text = |direct: &[&str], calls: &[&str]| {
             format!(
                 "fn transport_error(message: &str) -> Error {{\n    \
                  Error::Transport(message.to_owned())\n}}\n{}",
                 subject(
-                    bullets,
+                    direct,
+                    calls,
                     "    if closed() {\n        return Err(transport_error(\"closed\"));\n    \
                      }\n    Ok(())"
                 )
             )
         };
         assert_eq!(
-            checked(&source_text(&[])),
+            checked(&source_text(&[], &[])),
             [
-                "12:16: `subject` returns [`Error::Transport`] directly, but `# Errors` has no \
-                 bullet for it; add \"* [`Error::Transport`] if ...\""
+                "9:16: `subject` returns [`Error::Transport`] directly, but `Returned directly` \
+                 has no bullet for it; add \"* [`Error::Transport`] if ...\""
             ]
         );
         assert_eq!(
-            checked(&source_text(&[
-                "[`Error::Transport`] if the channel is closed."
-            ])),
+            checked(&source_text(
+                &["[`Error::Transport`] if the channel is closed."],
+                &[]
+            )),
             Vec::<String>::new()
         );
         assert_eq!(
-            checked(&source_text(&[
-                "Forwards [`transport_error`]'s return values on failure."
-            ])),
+            checked(&source_text(&[], &["[`transport_error`]'s errors."])),
             [
-                "10:1: \"Forwards [`transport_error`]\" names a function whose errors `subject` \
+                "10:1: \"[`transport_error`]'s errors\" names a function whose errors `subject` \
                  never forwards",
-                "13:16: `subject` returns [`Error::Transport`] directly, but `# Errors` has no \
-                 bullet for it; add \"* [`Error::Transport`] if ...\""
+                "13:16: `subject` returns [`Error::Transport`] directly, but `Returned directly` \
+                 has no bullet for it; add \"* [`Error::Transport`] if ...\""
             ]
         );
     }
 
     #[test]
     fn unresolved_error_building_helpers_need_a_bullet_for_their_error_type() {
-        let in_file = |bullets: &[&str]| {
+        let in_file = |direct: &[&str]| {
             format!(
                 "fn transport_error(message: &str) -> Error {{\n    build(message)\n}}\n{}",
                 subject(
-                    bullets,
+                    direct,
+                    &[],
                     "    if closed() {\n        return Err(transport_error(\"closed\"));\n    \
                      }\n    Ok(())"
                 )
@@ -1626,9 +4599,9 @@ mod tests {
         assert_eq!(
             checked(&in_file(&[])),
             [
-                "12:16: `subject` returns the [`Error`] that `transport_error` builds, but `# \
-                 Errors` has no bullet for it; add a bullet for the variant `transport_error` \
-                 builds, or \"* [`Error`] if ...\""
+                "9:16: `subject` returns the [`Error`] that `transport_error` builds, but \
+                 `Returned directly` has no bullet for it; add a bullet for the variant \
+                 `transport_error` builds, or \"* [`Error`] if ...\""
             ]
         );
         assert_eq!(
@@ -1642,15 +4615,16 @@ mod tests {
                 &["[`Status::Internal`] if the channel is closed."]
             )),
             [
-                "13:16: `subject` returns the [`Error`] that `transport_error` builds, but `# \
-                 Errors` has no bullet for it; add a bullet for the variant `transport_error` \
-                 builds, or \"* [`Error`] if ...\""
+                "13:16: `subject` returns the [`Error`] that `transport_error` builds, but \
+                 `Returned directly` has no bullet for it; add a bullet for the variant \
+                 `transport_error` builds, or \"* [`Error`] if ...\""
             ]
         );
 
-        let elsewhere = |bullets: &[&str]| {
+        let elsewhere = |direct: &[&str]| {
             subject(
-                bullets,
+                direct,
+                &[],
                 "    if closed() {\n        return Err(errors::transport(\"closed\"));\n    \
                  }\n    Ok(())",
             )
@@ -1658,8 +4632,9 @@ mod tests {
         assert_eq!(
             checked(&elsewhere(&[])),
             [
-                "9:16: `subject` returns an error that `errors::transport` builds, but `# Errors` \
-                 has no bullet for it; add a bullet for the variant `errors::transport` builds"
+                "6:16: `subject` returns an error that `errors::transport` builds, but `Returned \
+                 directly` has no bullet for it; add a bullet for the variant `errors::transport` \
+                 builds"
             ]
         );
         assert_eq!(
@@ -1669,274 +4644,118 @@ mod tests {
     }
 
     #[test]
-    fn same_name_self_calls_in_trait_impls_forward_the_inherent_fn_or_nothing() {
-        let trait_impl = |inherent: &str, bullet: &str, call: &str| {
-            let head = concat!(
-                "impl Submitter for Client {\n",
-                "    /// # Errors\n",
-                "    ///\n",
-                "    /// Returns an error if:\n",
-            );
-            let signature = "    fn submit(&self) -> Result<(), Error> {\n";
-            format!("{inherent}{head}{bullet}{signature}        Ok({call}?)\n    }}\n}}\n")
-        };
-        let inherent = concat!(
-            "impl Client {\n",
-            "    fn submit(&self) -> Result<(), Error> {\n",
-            "        Err(Error::Failed)\n",
-            "    }\n",
-            "}\n",
-        );
-        let forwards_bullet = |path: &str| {
-            format!("    ///\n    /// * Forwards [`{path}`]'s return values on failure.\n")
-        };
-        let bullet = forwards_bullet("Client::submit");
-        for call in [
-            "Self::submit(self)",
-            "Client::submit(self)",
-            "self.submit()",
+    fn unresolved_helpers_building_ok_or_errors_need_a_bullet_for_their_error_type() {
+        for body in [
+            "    let v = x.ok_or_else(|| errors::transport(\"closed\"))?;\n    Ok(())",
+            "    let v = x.ok_or_else(|| {\n        log();\n        \
+             errors::transport(\"closed\")\n    })?;\n    Ok(())",
+            "    let v = x.ok_or(errors::transport(\"closed\"))?;\n    Ok(())",
         ] {
-            for optional_bullet in [bullet.as_str(), &forwards_bullet("Self::submit"), ""] {
-                assert_eq!(
-                    all_findings(&trait_impl("", optional_bullet, call)),
-                    Vec::<String>::new(),
-                    "`{call}` with bullet `{optional_bullet}`"
-                );
-            }
             assert_eq!(
-                checked(&trait_impl("", &forwards_bullet("Other::submit"), call)),
+                checked(&subject(&[], &[], body)),
                 [
-                    "6:5: \"Forwards [`Other::submit`]\" names a function whose errors `submit` \
-                     never forwards"
+                    "5:15: `subject` returns the [`Error`] that `errors::transport` builds, but \
+                     `Returned directly` has no bullet for it; add a bullet for the variant \
+                     `errors::transport` builds, or \"* [`Error`] if ...\""
                 ],
-                "`{call}`"
+                "`{body}`"
             );
             assert_eq!(
-                checked(&trait_impl(inherent, &bullet, call)),
+                checked(&subject(
+                    &["[`Error`] if the channel is closed."],
+                    &[],
+                    body
+                )),
                 Vec::<String>::new(),
-                "`{call}`"
+                "`{body}`"
             );
         }
-        assert_eq!(
-            checked(&trait_impl(inherent, "", "Self::submit(self)")),
-            [
-                "11:30: `submit` forwards errors from `Self::submit`, but `# Errors` does not \
-                 list it; add \"* Forwards [`Self::submit`]'s return values on failure.\""
-            ]
-        );
-        assert_eq!(
-            checked(&trait_impl(inherent, "", "self.submit()")),
-            [
-                "11:25: `submit` forwards errors from `submit`, but `# Errors` does not list it; \
-                 add \"* Forwards [`submit`]'s return values on failure.\""
-            ]
-        );
-        assert_eq!(
-            checked(&trait_impl("", &bullet, "Submitter::submit(self)")),
-            [
-                "6:5: \"Forwards [`Client::submit`]\" names a function whose errors `submit` \
-                 never forwards"
-            ]
-        );
     }
 
     #[test]
-    fn documented_forwards_through_adaptor_closures_are_clean() {
-        let source_text = concat!(
-            "use anyhow::Context;\n",
-            "\n",
-            "/// Creates the directories.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * Forwards [`std::fs::create_dir_all`]'s return values on failure.\n",
-            "fn create(a: &std::path::Path, b: &std::path::Path) -> anyhow::Result<()> {\n",
-            "    let create_directory = |directory: &std::path::Path| {\n",
-            "        std::fs::create_dir_all(directory)\n",
-            "            .context(\"failed to create the directory\")\n",
-            "    };\n",
-            "    create_directory(a)?;\n",
-            "    create_directory(b)\n",
-            "}\n",
+    fn documented_calls_through_adaptor_closures_and_thread_scopes_are_clean() {
+        let source_text = |calls: &str, body: &str| {
+            format!(
+                "use anyhow::Context;\n\n/// Creates.\n///\n{}fn create(a: &std::path::Path, b: \
+                 &std::path::Path, command: &mut std::process::Command) -> anyhow::Result<()> \
+                 {{\n{body}\n}}\n",
+                errors_doc("", &[], &[calls])
+            )
+        };
+        assert_eq!(
+            checked(&source_text(
+                "[`std::fs::create_dir_all`]'s errors.",
+                "    let create_directory = |directory: &std::path::Path| {\n        \
+                 std::fs::create_dir_all(directory)\n            .context(\"failed to create the \
+                 directory\")\n    };\n    create_directory(a)?;\n    create_directory(b)"
+            )),
+            Vec::<String>::new()
         );
-        assert_eq!(checked(source_text), Vec::<String>::new());
-    }
-
-    #[test]
-    fn documented_forwards_through_thread_scopes_are_clean() {
-        let source_text = concat!(
-            "use anyhow::Context;\n",
-            "\n",
-            "/// Runs the command in a thread scope.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * Forwards [`std::process::Command::spawn`]'s return values on failure.\n",
-            "fn run(command: &mut std::process::Command) -> anyhow::Result<()> {\n",
-            "    std::thread::scope(|_scope| {\n",
-            "        let child = command.spawn().context(\"failed to spawn\")?;\n",
-            "        drop(child);\n",
-            "        let result: anyhow::Result<()> = Ok(());\n",
-            "        result.context(\"failed to run\")\n",
-            "    })\n",
-            "}\n",
+        assert_eq!(
+            checked(&source_text(
+                "[`std::process::Command::spawn`]'s errors.",
+                "    std::thread::scope(|_scope| {\n        let child = \
+                 command.spawn().context(\"failed to spawn\")?;\n        drop(child);\n        \
+                 let result: anyhow::Result<()> = Ok(());\n        result.context(\"failed to \
+                 run\")\n    })"
+            )),
+            Vec::<String>::new()
         );
-        assert_eq!(checked(source_text), Vec::<String>::new());
     }
 
     #[test]
     fn in_place_closure_question_marks_need_bullets() {
-        let source_text = subject(
-            &["Forwards [`store`]'s return values on failure."],
-            "    std::thread::scope(|_scope| {\n        load()?;\n        store()\n    })",
-        );
         assert_eq!(
-            checked(&source_text),
+            checked(&subject(
+                &[],
+                &["[`store`]'s errors."],
+                "    std::thread::scope(|_scope| {\n        load()?;\n        store()\n    })"
+            )),
             [
-                "10:15: `subject` forwards errors from `load`, but `# Errors` does not list it; \
-                 add \"* Forwards [`load`]'s return values on failure.\""
+                "10:15: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\""
             ]
         );
     }
 
     #[test]
-    fn returns_from_closures_called_on_the_spot_convert_at_the_call_site() {
-        let source_text = concat!(
+    fn closures_called_on_the_spot_convert_at_the_call_site() {
+        let conversion = concat!(
             "enum Outer { Inner(Inner) }\n",
             "impl From<Inner> for Outer {\n",
             "    fn from(inner: Inner) -> Self { Self::Inner(inner) }\n",
             "}\n",
-            "/// Checks.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * [`Outer::Inner`] if `x` is set.\n",
-            "fn subject(x: bool) -> Result<(), Outer> {\n",
-            "    (|| -> Result<(), Inner> {\n",
-            "        if x { return Err(Inner::A); }\n",
-            "        Ok(())\n",
-            "    })()?;\n",
-            "    Ok(())\n",
-            "}\n",
         );
-        assert_eq!(checked(source_text), Vec::<String>::new());
-    }
-
-    #[test]
-    fn wraps_in_in_place_closures_convert_at_the_call_site() {
-        let source_text = concat!(
-            "enum Outer { Inner(Inner) }\n",
-            "impl From<Inner> for Outer {\n",
-            "    fn from(inner: Inner) -> Self { Self::Inner(inner) }\n",
-            "}\n",
-            "/// Checks.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * [`Outer::Inner`] if loading fails.\n",
-            "fn wrapped_match() -> Result<(), Outer> {\n",
-            "    std::thread::scope(|_| -> Result<(), Inner> {\n",
-            "        match load() {\n",
-            "            Ok(()) => Ok(()),\n",
-            "            Err(error) => Err(Inner::Wrap(error)),\n",
-            "        }\n",
-            "    })?;\n",
-            "    Ok(())\n",
-            "}\n",
-            "/// Checks.\n",
-            "///\n",
-            "/// # Errors\n",
-            "///\n",
-            "/// Returns an error if:\n",
-            "///\n",
-            "/// * [`Outer::Inner`] if loading fails.\n",
-            "fn wrapped_if_let() -> Result<(), Outer> {\n",
-            "    (|| -> Result<(), Inner> {\n",
-            "        if let Err(error) = load() { return Err(Inner::Wrap(error)); }\n",
-            "        Ok(())\n",
-            "    })()?;\n",
-            "    Ok(())\n",
-            "}\n",
+        let returned = format!(
+            "{conversion}{}",
+            subject(
+                &["[`Outer::Inner`] if `x` is set."],
+                &[],
+                "    (|| -> Result<(), Inner> {\n        if x { return Err(Inner::A); }\n        \
+                 Ok(())\n    })()?;\n    Ok(())"
+            )
+            .replace("Result<(), Error>", "Result<(), Outer>")
         );
-        assert_eq!(checked(source_text), Vec::<String>::new());
-    }
-
-    #[test]
-    fn same_name_self_calls_in_trait_impls_compose_with_error_adaptors_and_in_place_closures() {
-        let trait_impl = |bullet: &str, call: &str| {
-            let head = concat!(
-                "impl Submitter for Client {\n",
-                "    /// # Errors\n",
-                "    ///\n",
-                "    /// Returns an error if:\n",
-            );
-            let signature = "    fn submit(&self) -> Result<(), Error> {\n";
-            format!("{head}{bullet}{signature}        Ok({call}?)\n    }}\n}}\n")
-        };
-        let bullet_of = |text: &str| format!("    ///\n    /// * {text}\n");
-        let forwards_bullet =
-            |path: &str| bullet_of(&format!("Forwards [`{path}`]'s return values on failure."));
-        for call in [
-            "self.submit().map_err(Into::into)",
-            "std::thread::scope(|_| Self::submit(self))",
-            "(|| self.submit())()",
-        ] {
-            for optional_bullet in [
-                forwards_bullet("Client::submit"),
-                forwards_bullet("Self::submit"),
-                String::new(),
+        assert_eq!(checked(&returned), Vec::<String>::new());
+        for target in ["Inner::Wrap", "Outer::Inner"] {
+            for body in [
+                "    std::thread::scope(|_| -> Result<(), Inner> {\n        match load() \
+                 {\n            Ok(()) => Ok(()),\n            Err(error) => \
+                 Err(Inner::Wrap(error)),\n        }\n    })?;\n    Ok(())",
+                "    (|| -> Result<(), Inner> {\n        if let Err(error) = load() { return \
+                 Err(Inner::Wrap(error)); }\n        Ok(())\n    })()?;\n    Ok(())",
             ] {
-                assert_eq!(
-                    all_findings(&trait_impl(&optional_bullet, call)),
-                    Vec::<String>::new(),
-                    "`{call}` with bullet `{optional_bullet}`"
+                let source_text = format!(
+                    "{conversion}{}",
+                    subject(
+                        &[],
+                        &[&format!("[`load`]'s errors, as [`{target}`].")],
+                        body
+                    )
+                    .replace("Result<(), Error>", "Result<(), Outer>")
                 );
+                assert_eq!(checked(&source_text), Vec::<String>::new(), "`{body}`");
             }
-            assert_eq!(
-                checked(&trait_impl(&forwards_bullet("Other::submit"), call)),
-                [
-                    "6:5: \"Forwards [`Other::submit`]\" names a function whose errors `submit` \
-                     never forwards"
-                ],
-                "`{call}`"
-            );
-        }
-        for (call, error, column) in [
-            ("Self::submit(self).context(\"c\")", "anyhow::Error", 43),
-            (
-                "std::thread::scope(|_| self.submit().map_err(Error::Wrap))",
-                "Error::Wrap",
-                70,
-            ),
-        ] {
-            for bullet in [
-                forwards_bullet("Client::submit"),
-                forwards_bullet("Self::submit"),
-                bullet_of(&format!("[`{error}`] if submitting fails.")),
-            ] {
-                assert_eq!(
-                    checked(&trait_impl(&bullet, call)),
-                    Vec::<String>::new(),
-                    "`{call}` with bullet `{bullet}`"
-                );
-            }
-            assert_eq!(
-                checked(&trait_impl("", call)),
-                [format!(
-                    "6:{column}: `submit` maps errors from `Self::submit` into [`{error}`], but \
-                     `# Errors` documents neither; add \"* Forwards [`Self::submit`]'s return \
-                     values on failure.\" or \"* [`{error}`] if ...\""
-                )],
-                "`{call}`"
-            );
         }
     }
 
@@ -1951,10 +4770,11 @@ mod tests {
             "        tracing::warn!(\"first attempt failed\");\n",
             "    }\n",
         );
-        let store_bullet = "Forwards [`store`]'s return values on failure.";
-        let other_bullet = "Forwards [`other`]'s return values on failure.";
+        let store_bullet = "[`store`]'s errors.";
+        let other_bullet = "[`other`]'s errors.";
         assert_eq!(
             checked(&subject(
+                &[],
                 &[store_bullet],
                 &format!("{handled_closure}    inner(2)?;\n    Ok(())")
             )),
@@ -1962,16 +4782,18 @@ mod tests {
         );
         assert_eq!(
             checked(&subject(
+                &[],
                 &[other_bullet],
                 &format!("{handled_closure}    inner(2)?;\n    other()")
             )),
             [
-                "16:13: `subject` forwards errors from `store`, but `# Errors` does not list it; \
-                 add \"* Forwards [`store`]'s return values on failure.\""
+                "16:13: `subject` forwards errors from `store`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`store`]'s errors.\""
             ]
         );
         assert_eq!(
             checked(&subject(
+                &[],
                 &[other_bullet],
                 &format!("{handled_closure}    other()")
             )),
@@ -1980,8 +4802,7 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_idioms_keep_their_forward_bullets() {
-        let bullets = ["Forwards [`load`]'s return values on failure."];
+    fn forwarding_idioms_keep_their_call_bullets() {
         for body in [
             "    match load() {\n        Err(Error::A) => Ok(()),\n        other => other,\n    }",
             "    load().or_else(|e| {\n        if e.is_a() { Ok(()) } else { Err(e) }\n    \
@@ -1990,7 +4811,7 @@ mod tests {
             "    let r = load();\n    let s = r;\n    s?;\n    Ok(())",
         ] {
             assert_eq!(
-                checked(&subject(&bullets, body)),
+                checked(&subject(&[], &["[`load`]'s errors."], body)),
                 Vec::<String>::new(),
                 "`{body}`"
             );
@@ -2002,11 +4823,12 @@ mod tests {
         assert_eq!(
             checked(&subject(
                 &[],
+                &[],
                 "    async { load().await?; Ok(()) }.await?;\n    Ok(())"
             )),
             [
-                "8:25: `subject` forwards errors from `load`, but `# Errors` does not list it; \
-                 add \"* Forwards [`load`]'s return values on failure.\""
+                "5:25: `subject` forwards errors from `load`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`load`]'s errors.\""
             ]
         );
         for (body, column) in [
@@ -2020,18 +4842,15 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                checked(&subject(&[], body)),
+                checked(&subject(&[], &[], body)),
                 [format!(
-                    "8:{column}: `subject` forwards errors from `load`, but `# Errors` does not \
-                     list it; add \"* Forwards [`load`]'s return values on failure.\""
+                    "5:{column}: `subject` forwards errors from `load`, but `Forwarded from \
+                     calls` has no bullet for it; add \"* [`load`]'s errors.\""
                 )],
                 "`{body}`"
             );
             assert_eq!(
-                all_findings(&subject(
-                    &["Forwards [`load`]'s return values on failure."],
-                    body
-                )),
+                all_findings(&subject(&[], &["[`load`]'s errors."], body)),
                 Vec::<String>::new(),
                 "`{body}`"
             );
@@ -2039,20 +4858,31 @@ mod tests {
     }
 
     #[test]
-    fn err_bindings_under_anyhow_contexts_keep_the_forward_of_the_matched_call() {
-        for body in [
-            "    if let Err(e) = load() {\n        return Err(e.context(\"x\"));\n    }\n    \
-             Ok(())",
-            "    match load() {\n        Err(e) => Err(e).with_context(|| \"x\"),\n        Ok(v) \
-             => Ok(v),\n    }",
-            "    match load() {\n        Err(e @ Error::A(_)) => return Err(e),\n        _ => \
-             {}\n    }\n    Ok(())",
+    fn err_bindings_under_anyhow_contexts_need_an_as_clause_outside_anyhow_fns() {
+        for (body, bullet) in [
+            (
+                "    if let Err(e) = load() {\n        return Err(e.context(\"x\"));\n    }\n    \
+                 Ok(())",
+                "[`load`]'s errors, as [`anyhow::Error`].",
+            ),
+            (
+                "    match load() {\n        Err(e) => Err(e).with_context(|| \"x\"),\n        \
+                 Ok(v) => Ok(v),\n    }",
+                "[`load`]'s errors, as [`anyhow::Error`].",
+            ),
+            (
+                "    match load() {\n        Err(e @ Error::A(_)) => return Err(e),\n        _ => \
+                 {}\n    }\n    Ok(())",
+                "[`load`]'s errors.",
+            ),
+            (
+                "    match load() {\n        Err(e) => Err(e.into()),\n        Ok(v) => \
+                 Ok(v),\n    }",
+                "[`load`]'s errors, as [`Error`].",
+            ),
         ] {
             assert_eq!(
-                all_findings(&subject(
-                    &["Forwards [`load`]'s return values on failure."],
-                    body
-                )),
+                all_findings(&subject(&[], &[bullet], body)),
                 Vec::<String>::new(),
                 "`{body}`"
             );
@@ -2060,34 +4890,35 @@ mod tests {
     }
 
     #[test]
-    fn relaxations_beside_opaque_sites_are_unchanged() {
+    fn opaque_sites_keep_type_heads_and_bullets_beside_unresolved_mappers() {
         assert_eq!(
             checked(&subject(
                 &["[`tokio::task::JoinError`] if the task panics."],
+                &[],
                 "    handle.await?;\n    Ok(())"
             )),
             Vec::<String>::new()
         );
         assert_eq!(
             checked(&subject(
-                &[
-                    "[`Error::A`] if a.",
-                    "Forwards [`send`]'s return values on failure.",
-                ],
+                &["[`Error::A`] if a."],
+                &["[`send`]'s errors, as [`Status`]."],
                 "    send().map_err(to_status)?;\n    Ok(())"
             )),
             Vec::<String>::new()
         );
         assert_eq!(
             checked(&subject(
-                &["Forwards [`foo`]'s return values on failure."],
+                &[],
+                &["[`foo`]'s errors."],
                 "    let r = Wrapper { inner: foo() };\n    r.inner?;\n    Ok(())"
             )),
             Vec::<String>::new()
         );
         assert_eq!(
             checked(&subject(
-                &["[`Error::Archive`] if the archive is missing."],
+                &["[`Error::A`] if a."],
+                &["[`load`]'s errors, as [`Error::Archive`]."],
                 "    match load() {\n        Err(e) => Err(e.in_archive(1)),\n        Ok(v) => \
                  Ok(v),\n    }"
             )),
@@ -2095,18 +4926,20 @@ mod tests {
         );
         assert_eq!(
             checked(&subject(
-                &["Forwards [`mentioned`]'s return values on failure."],
+                &[],
+                &["[`mentioned`]'s errors."],
                 "    let f = mentioned;\n    cursor.map(|r| {\n        r?;\n        Ok(())\n    \
                  });\n    Ok(())"
             )),
             [
-                "7:1: \"Forwards [`mentioned`]\" names a function whose errors `subject` never \
+                "7:1: \"[`mentioned`]'s errors\" names a function whose errors `subject` never \
                  forwards"
             ]
         );
         assert_eq!(
             checked(&subject(
                 &["[`Error::A`] if a."],
+                &[],
                 "    Err(self.err.clone())"
             )),
             Vec::<String>::new()
@@ -2114,7 +4947,8 @@ mod tests {
         let cloned_field_into = format!(
             "{}fn other() {{\n    helper();\n}}\n",
             subject(
-                &["Forwards [`helper`]'s return values on failure."],
+                &[],
+                &["[`helper`]'s errors."],
                 "    Err(self.err.clone().into())"
             )
         );
@@ -2126,83 +4960,77 @@ mod tests {
         let tail_awaited = format!(
             "{}fn other() {{\n    helper();\n}}\n",
             subject(
-                &["Forwards [`helper`]'s return values on failure."],
+                &[],
+                &["[`helper`]'s errors."],
                 "    async {\n        pending?;\n        Ok(())\n    }\n    .await"
             )
         );
         assert_eq!(
             checked(&tail_awaited),
             [
-                "7:1: \"Forwards [`helper`]\" names a function whose errors `subject` never \
+                "7:1: \"[`helper`]'s errors\" names a function whose errors `subject` never \
                  forwards"
             ]
         );
         assert_eq!(
             checked(&subject(
                 &["[`Error::A`] if a."],
+                &[],
                 "    async {\n        pending.map_err(to_error)?;\n        Ok(())\n    }\n    \
                  .await"
             )),
             [
-                "7:1: [`Error::A`] is documented, but `subject` never returns it directly; if a \
-                 callee returns it, write \"* Forwards [`callee`]'s return values on failure.\" \
-                 instead, or remove the bullet"
+                "7:1: [`Error::A`] is documented under `Returned directly`, but `subject` never \
+                 returns it directly; remove the bullet, or document the call that returns it \
+                 under `Forwarded from calls`"
             ]
         );
     }
 
     #[test]
     fn forwarding_idioms_and_literal_errors_affect_reverse_checks() {
-        let stale_helper =
-            "7:1: \"Forwards [`helper`]\" names a function whose errors `subject` never forwards";
         assert_eq!(
             checked(&subject(
-                &["Forwards [`helper`]'s return values on failure."],
+                &[],
+                &["[`helper`]'s errors."],
                 "    let t = quote::quote! { let v = #f(input)?; };\n    helper;\n    Ok(())"
             )),
-            [stale_helper]
+            [
+                "7:1: \"[`helper`]'s errors\" names a function whose errors `subject` never \
+                 forwards"
+            ]
         );
         assert_eq!(
             checked(&subject(
                 &[],
+                &[],
                 "    let r: Result<u8, Error> = read();\n    r?;\n    Ok(())"
             )),
             [
-                "9:6: `subject` forwards errors from `read`, but `# Errors` does not list it; add \
-                 \"* Forwards [`read`]'s return values on failure.\""
+                "6:6: `subject` forwards errors from `read`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`read`]'s errors.\""
             ]
         );
+        let stale = [
+            "7:1: [`Error::A`] is documented under `Returned directly`, but `subject` never \
+             returns it directly; remove the bullet, or document the call that returns it under \
+             `Forwarded from calls`",
+        ];
         assert_eq!(
             checked(&subject(
                 &["[`Error::A`] if a."],
+                &[],
                 "    x.ok_or_else(|| 0)?;\n    Ok(())"
             )),
-            [
-                "7:1: [`Error::A`] is documented, but `subject` never returns it directly; if a \
-                 callee returns it, write \"* Forwards [`callee`]'s return values on failure.\" \
-                 instead, or remove the bullet"
-            ]
+            stale
         );
         assert_eq!(
             checked(&subject(
                 &["[`Error::A`] if a."],
+                &[],
                 "    Err(\"boom\".to_owned())"
             )),
-            [
-                "7:1: [`Error::A`] is documented, but `subject` never returns it directly; if a \
-                 callee returns it, write \"* Forwards [`callee`]'s return values on failure.\" \
-                 instead, or remove the bullet"
-            ]
-        );
-        let bullet_less = "/// Does things.\n///\n/// # Errors\n///\n/// Fails with a unit error \
-                           if `a` is set.\nfn subject() -> Result<(), ()> {\n    if a {\n        \
-                           return Err(());\n    }\n    Ok(())\n}\n";
-        assert_eq!(
-            all_findings(bullet_less),
-            [
-                "5:1: start the `# Errors` section with \"Returns an error if:\" followed by one \
-                 bullet per error"
-            ]
+            stale
         );
     }
 
@@ -2210,6 +5038,7 @@ mod tests {
     fn for_loop_bindings_hide_an_outer_call_binding() {
         assert_eq!(
             checked(&subject(
+                &[],
                 &[],
                 "    let r = open();\n    drop(r);\n    for r in rx {\n        r?;\n    }\n    \
                  Ok(())"
@@ -2224,62 +5053,34 @@ mod tests {
             (
                 "Err(e) => {\n            if eof {\n                return Err(e);\n            \
                  }\n            Ok(())\n        }",
-                "8:11",
+                "5:11",
             ),
-            ("Err(e) => if eof { Err(e) } else { Ok(()) },", "8:11"),
+            ("Err(e) => if eof { Err(e) } else { Ok(()) },", "5:11"),
             (
                 "Err(e) => match e.hint {\n            Some(_) => Ok(()),\n            None => \
                  Err(e),\n        },",
-                "8:11",
+                "5:11",
             ),
             (
                 "Err(e) => {\n            if eof {\n                Err(e)?;\n            \
                  }\n            Ok(())\n        }",
-                "12:23",
+                "9:23",
             ),
         ] {
             let body =
                 format!("    match parse() {{\n        Ok(p) => Ok(p),\n        {arm}\n    }}");
             assert_eq!(
-                checked(&subject(&[], &body)),
+                checked(&subject(&[], &[], &body)),
                 [format!(
-                    "{position}: `subject` forwards errors from `parse`, but `# Errors` does not \
-                     list it; add \"* Forwards [`parse`]'s return values on failure.\""
+                    "{position}: `subject` forwards errors from `parse`, but `Forwarded from \
+                     calls` has no bullet for it; add \"* [`parse`]'s errors.\""
                 )],
                 "`{arm}`"
             );
             assert_eq!(
-                checked(&subject(
-                    &["Forwards [`parse`]'s return values on failure."],
-                    &body
-                )),
+                checked(&subject(&[], &["[`parse`]'s errors."], &body)),
                 Vec::<String>::new(),
                 "`{arm}`"
-            );
-        }
-    }
-
-    #[test]
-    fn unresolved_helpers_building_ok_or_errors_need_a_bullet_for_their_error_type() {
-        for body in [
-            "    let v = x.ok_or_else(|| errors::transport(\"closed\"))?;\n    Ok(())",
-            "    let v = x.ok_or_else(|| {\n        log();\n        \
-             errors::transport(\"closed\")\n    })?;\n    Ok(())",
-            "    let v = x.ok_or(errors::transport(\"closed\"))?;\n    Ok(())",
-        ] {
-            assert_eq!(
-                checked(&subject(&[], body)),
-                [
-                    "8:15: `subject` returns the [`Error`] that `errors::transport` builds, but \
-                     `# Errors` has no bullet for it; add a bullet for the variant \
-                     `errors::transport` builds, or \"* [`Error`] if ...\""
-                ],
-                "`{body}`"
-            );
-            assert_eq!(
-                checked(&subject(&["[`Error`] if the channel is closed."], body)),
-                Vec::<String>::new(),
-                "`{body}`"
             );
         }
     }

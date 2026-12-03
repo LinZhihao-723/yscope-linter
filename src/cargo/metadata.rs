@@ -40,11 +40,15 @@ impl Workspace {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
-    /// * [`Error::RunCargo`] if cargo can't be started.
     /// * [`Error::CargoMetadataFailed`] if `cargo metadata` exits with a failure.
-    /// * Forwards [`Self::from_json`]'s return values on failure.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::from_json`]'s errors.
+    /// * [`std::process::Command::output`]'s errors, as [`Error::RunCargo`], when cargo can't be
+    ///   started.
     pub fn load(manifest_path: Option<&Path>) -> Result<Self, Error> {
         let program = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
         let mut command = Command::new(&program);
@@ -91,7 +95,7 @@ impl Workspace {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Returned directly
     ///
     /// * [`Error::PackageNotFound`] if `selection` names a package that isn't a member.
     pub fn select(&self, selection: &PackageSelection) -> Result<Vec<&Package>, Error> {
@@ -128,10 +132,10 @@ impl Workspace {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
+    /// ## Forwarded from calls
     ///
-    /// * [`Error::InvalidCargoMetadata`] if `json` doesn't have the shape that cargo documents for
-    ///   `cargo metadata --format-version 1`.
+    /// * [`serde_json::from_slice`]'s errors, as [`Error::InvalidCargoMetadata`], when `json`
+    ///   doesn't have the shape that cargo documents for `cargo metadata --format-version 1`.
     fn from_json(json: &[u8]) -> Result<Self, Error> {
         serde_json::from_slice(json).map_err(|source| Error::InvalidCargoMetadata { source })
     }

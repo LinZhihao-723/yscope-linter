@@ -3,7 +3,8 @@
 
 use std::fmt;
 
-/// A `::`-separated path of identifiers.
+/// A `::`-separated path of identifiers. The last segment of a macro's path ends with `!`, so a
+/// macro and a fn of the same name are different symbols.
 ///
 /// Doc text and `syn` paths are normalized the same way, so a symbol is spelled the same on both
 /// sides.
@@ -18,7 +19,7 @@ impl SymbolPath {
     /// The text is normalized as follows:
     ///
     /// * A rustdoc disambiguator such as `struct@` or `fn@` is dropped.
-    /// * A trailing `()` or `!` is dropped.
+    /// * A trailing `()` is dropped. A trailing `!` stays on the last segment.
     /// * `<T as Trait>::f` becomes `Trait::f`.
     /// * Generic arguments are dropped, so `Foo::<T>::bar` becomes `Foo::bar`.
     /// * A leading `::`, `crate`, `self` or `super` is dropped.
@@ -34,10 +35,13 @@ impl SymbolPath {
             text = rest;
         }
         let text = text.strip_suffix("()").unwrap_or(text);
-        let text = text.strip_suffix('!').unwrap_or(text);
+        let (text, is_macro) = text
+            .strip_suffix('!')
+            .map_or((text, false), |name| (name, true));
         let text = rewrite_qualified_self(text)?;
         let text = strip_generic_arguments(&text)?;
-        Self::from_segments(text.split("::").map(str::trim))
+        let path = Self::from_segments(text.split("::").map(str::trim))?;
+        Some(if is_macro { path.into_macro() } else { path })
     }
 
     /// Converts a `syn` path. Generic arguments are dropped, and so are a leading `::`, `crate`,
@@ -58,6 +62,16 @@ impl SymbolPath {
                 .into_iter()
                 .chain(segments.iter().map(String::as_str)),
         )
+    }
+
+    /// Converts the path of a macro invocation, as [`Self::from_syn_path`] does, with `!` after its
+    /// last segment.
+    ///
+    /// # Returns
+    ///
+    /// The path, or [`None`] if nothing is left after normalization.
+    pub fn from_macro_path(path: &syn::Path) -> Option<Self> {
+        Self::from_syn_path(path).map(Self::into_macro)
     }
 
     /// # Returns
@@ -138,6 +152,16 @@ impl SymbolPath {
         (1..=self.segments.len()).map(|len| Self {
             segments: self.segments[..len].to_vec(),
         })
+    }
+
+    /// # Returns
+    ///
+    /// The path with `!` after its last segment.
+    fn into_macro(mut self) -> Self {
+        if let Some(last) = self.segments.last_mut() {
+            last.push('!');
+        }
+        self
     }
 
     /// Builds a path from raw segments, dropping a leading empty segment (from `::`) and any
@@ -285,7 +309,8 @@ mod tests {
                 "YamlConfig::from_yaml_file",
             ),
             ("<Server>::run", "Server::run"),
-            ("anyhow::bail!", "anyhow::bail"),
+            ("anyhow::bail!", "anyhow::bail!"),
+            ("write!()", "write!"),
             ("fn@spawn", "spawn"),
             ("r#type::new", "type::new"),
         ];
