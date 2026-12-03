@@ -1262,18 +1262,18 @@ bindings of these names meanwhile, so `r?` on a parameter `r` isn't taken as a f
 walk's own visit too, and so do the names that a `for` pattern, a `match` arm or an `if let` binds
 while their bodies are visited. The walk's own visit of the closure still counts it as a nested
 scope, so the closure's callees are nested callees too, and a closure in any other position stays
-nested. An async block that the fn awaits directly, `async { .. }.await`, is handled the same way
-by `classify_in_place_async`, and so is the async block of `timeout(d, async { .. }).await??`.
-An in-place scope bound with `let`, `let r = async { .. }.await;`, `let r = (|| ..)();` or
+nested. An async block that the fn awaits directly, `async { .. }.await`, is handled the same way by
+`classify_in_place_async`, and so is the async block of `timeout(d, async { .. }).await??`. An
+in-place scope bound with `let`, `let r = async { .. }.await;`, `let r = (|| ..)();` or
 `let r = inner(1);` of a `let` closure `inner`, is run in place too when its value leaves the fn
 later. `visit_block` looks ahead in the statements after the `let` with `binding_exit_site`: the
 first `r?` gives its `Try` site, and a `return r` or a tail `r` gives `return_site`, each under the
-error adaptors other than `.map_err(..)` (`peel_forwarding_adaptors`) and outside nested scopes.
-A later binding of `r` hides it from the look-ahead: `BindingExitFinder` stops at a `let` that
-binds `r` again, after its initializer, and skips the `if let`, `while let` and `for` bodies and
-the `match` arms whose patterns bind `r`, except that a `let` that passes `r` on under those
-adaptors (`passes_binding_on`), such as `let r = r.context(..);`, continues it. It records the site
-in `in_place_let_sites` by the `let`'s position, and `visit_local` classifies the initializer there,
+error adaptors other than `.map_err(..)` (`peel_forwarding_adaptors`) and outside nested scopes. A
+later binding of `r` hides it from the look-ahead: `BindingExitFinder` stops at a `let` that binds
+`r` again, after its initializer, and skips the `if let`, `while let` and `for` bodies and the
+`match` arms whose patterns bind `r`, except that a `let` that passes `r` on under those adaptors
+(`passes_binding_on`), such as `let r = r.context(..);`, continues it. It records the site in
+`in_place_let_sites` by the `let`'s position, and `visit_local` classifies the initializer there,
 records the `let` in `in_place_lets`, and puts `r` in `in_place_bindings`, so that
 `classify_fallible` records nothing for `r`, under the same adaptors, such as `r.context(..)`.
 `bind_local` puts the `r` of a `let` that passes it on in `in_place_bindings` too. A binding whose
@@ -1281,16 +1281,23 @@ value doesn't leave, such as one only logged, keeps the scope nested, and so doe
 leaves only through `r.map_err(f)`, which maps the scope's errors: `r.map_err(f)?` is then
 classified like the inline `async { .. }.await.map_err(f)?`. A `let` closure's call whose value
 leaves under `.context(..)` or `.with_context(..)` (`has_context_adaptor`), also through a `let`
-that passes it on, keeps the closure nested too, and `r` stays a call binding of its
-`tail_callee`, like the inline `inner(1).context(..)?`. Visiting a body twice records nothing twice
-that matters: the comparison dedups obligations by `ObligationKey`, the
-facts other than `obligations` are sets, `forwarded_sites` is checked before an anyhow macro is
-recorded, the opaque sites are merged by position, and the bindings are recomputed. They come out
-the same unless the closure shadows a binding it used earlier: a tail closure is visited a second
-time after the walk has seen its `let`s, so the earlier use resolves to the shadowing binding (see
-[Known limits](#known-limits)). An in-place closure at the tail of another one in a return position
-is visited twice per visit of the outer one, so the visits grow exponentially with the nesting
-depth of in-place closures in return positions. Real code nests one or two.
+that passes it on, keeps the closure nested too, and `r` stays a call binding of its `tail_callee`,
+like the inline `inner(1).context(..)?`. A plain block bound to a name that can't be assigned again
+(`binds_plain_block`: an unlabeled or `unsafe` block, no `mut`, no `ref`, no `else`), as in
+`let r = { .. load(key) };`, takes the same look-ahead with the context rejection of a `let`
+closure's call, so its `?` sites and `return`s, which the walk's own visit already records at the
+fn's depth, stay the fn's, and `classify_in_place_binding` classifies its tail at the exit through
+`classify_block_value`, with the block's `let`s bound again. It is checked outside the let chain of
+`visit_stmts`, since `&&` ends a `let` in a chain, so a `let mut` in-place scope keeps its
+look-ahead. Visiting a body twice records nothing twice that matters: the comparison dedups
+obligations by `ObligationKey`, the facts other than `obligations` are sets, `forwarded_sites` is
+checked before an anyhow macro is recorded, the opaque sites are merged by position, and the
+bindings are recomputed. They come out the same unless the closure shadows a binding it used
+earlier: a tail closure is visited a second time after the walk has seen its `let`s, so the earlier
+use resolves to the shadowing binding (see [Known limits](#known-limits)). An in-place closure at
+the tail of another one in a return position is visited twice per visit of the outer one, so the
+visits grow exponentially with the nesting depth of in-place closures in return positions. Real code
+nests one or two.
 
 The closures and async blocks passed to a call whose error leaves the fn, and the closure or async
 block that a traced spawned task runs, are unwrapped the same way (see [Closures passed to
@@ -1434,6 +1441,30 @@ the statement:
   without a callee, such as `internal(..)` after
   `let internal = |reason| Err(Error::Internal { reason });`, returns its `value_errors` as `Direct`
   errors at the call's site.
+* A type's constructor fn path (`let to_error = DecodeError::new;`, `constructor_path_binding`): a
+  path without a qualified self type that `is_type_constructor_path` accepts, the test that
+  `classify_constructor` uses for `T::ctor(..)`, other than a conversion fn (`is_conversion_fn`), is
+  a `ClosureBinding` of kind `ClosureBindingKind::ConstructorPath`, checked before
+  `fn_path_binding`. It has no closure position, so `called_let_closure` never unwraps it; its
+  `error_set` is `classify_constructor`'s for an argument-less call; and its callees are
+  `path_callee`'s. So it builds, maps and forwards as `|e| DecodeError::new(e)` does. `task_source`
+  gives a `TaskSource::Call` of its callee, since it has no scope for a `TaskSource::Scope`, and
+  `with_passed_scopes` passes it as no scope. A plain name bound to such a binding clones it.
+  `facts.closure_names` doesn't get it.
+* A value that is always `Ok(..)` (`is_always_ok`: an `Ok(..)` call, a block whose tail is one, or
+  an `if` with an `else` or a `match` whose every branch is one or diverges, with at least one that
+  is), bound to a name that can't be assigned again (`is_immutable_ident`) without an `else`, goes
+  in `in_place_bindings`, so its uses record nothing, as the uses of an in-place scope's binding do.
+* An operator expression (`is_operator_expr`: a binary one, or `-x` or `!x` of anything but a
+  literal) bound the same way goes in `operator_bindings`, for [Error
+  expressions](#error-expressions).
+* The result of a traced task (`joined_task`), as in `let r = handle.await.expect(..);` or
+  `let r = handle.await?;`, read before `take_bindings` so that `let h = h.await.unwrap();` still
+  sees the handle, is bound by `bind_task_result`, after the spawn bindings: a scope in
+  `scope_result_bindings` (`ScopeResult`, with the result's adaptor), whose name `joined_task` then
+  reads as the task's result, so aliases and an adaptor at the use compose; a call in
+  `call_bindings`, with the result's adaptor composed over the call's own, so `match r { .. }` and
+  aliases work as for any call binding; an unknown task nothing.
 * A spawn (`let handle = tokio::spawn(..);`), also behind future wrappers
   (`let handle = Box::pin(tokio::spawn(..));`, `peel_future_wrappers`), keeps a `SpawnedTask`: the
   `TaskSource` of what it runs, as `task_source` finds it, when `spawn_task_arg` traces the call
@@ -1506,6 +1537,13 @@ the statement:
   binding, and an `Err(e) => e` arm keeps it as an `err_binding_calls` entry of the name. An
   earlier arm without a guard that takes every error (`catches_every_error`: `Err(_)`, `Err(..)`,
   `Err(e)` or `Err(e @ _)`) leaves only `Ok` values to the kept arm, so the `match` keeps nothing.
+* The `Ok(r)` of a `match` arm, an `if let` or a `while let` on a timeout (`timed_out_result`): when
+  the scrutinee runs a future under a timeout (`timed_out_future`), and the future, after its
+  wrappers and references, is no task handle, which a timeout's `Ok` would hold the join result of,
+  and `task_source` traces it, `pattern_bound_names` attaches the source to the name
+  (`BoundName::task_result`), and `with_bound_names` binds it with `bind_task_result` after hiding
+  the earlier bindings. So `classify_match_value`, `visit_expr_match`, `visit_expr_if`, the `if` of
+  `classify_fallible_value` and `visit_expr_while` all see it. A `let`'s pattern ignores it.
 * A `let Err(e) = call() else { .. };` puts `e` in `err_binding_calls` with the call's callee. An
   entry records whether it comes from an `Err(e)` arm of a `match` or an `if let` on the call
   (`ErrBinding::is_arm`), the only binding a [pass-through
@@ -1580,6 +1618,14 @@ An `Err(arg)` in a return position then records:
   as a `Forwarded from calls` target. A factory whose body is a conversion
   (`let too_large = || Outer::from(Error::TooLarge);`) converts its errors as the conversion written
   in place does (`factory_conversion`).
+* `Direct` of the fn's own error type (`builds_own_error`) for an `arg` that is an operator
+  expression or an `operator_bindings` name, at a site that isn't a `?`, outside nested scopes and
+  scopes being unwrapped, and with no `exit_adaptor`: no conversion follows, so the compiler fixes
+  the value's type to the fn's error type. It is checked after the helper calls, before
+  `classify_error`, which reads an operator as a value. The position goes in `forwarded_sites` and
+  loses an opaque site recorded there, since the walk's own visit of a tail
+  `async { Err(a + b) }.await` records the nested `Err(..)` as a site first. A fn without a named
+  error type keeps the site.
 * An error-shaped site in `opaque_sites` for a value branch, converted or not (`Err(error)`,
   `Err(error.into())`). An unresolved helper, or a variable bound to one, is a
   `HelperError { helper, error_type }` instead, which attributes the error to its helper, so it is
@@ -1827,8 +1873,12 @@ takes `expr` as a future that the fn runs if `is_future` is set or it peels a `.
 decides whether a wrapper method is a wrapper:
 
 * The error adaptors are peeled first: `.map_err(..)`, `.context(..)`, `.with_context(..)` and the
-  `PASS_THROUGH_METHODS`, after `.await` and parentheses. So a closure binding `|d|
-  create_dir_all(d).context(..)` gives `create_dir_all`, not `context`.
+  `PASS_THROUGH_METHODS`, after `.await` and parentheses. A context method is an adaptor only with
+  exactly one argument, as anyhow's are (`is_context_call`, through `is_error_adaptor_call`
+  everywhere an adaptor is peeled or read, and `runs_passed_scopes`): `self.context()` and
+  `x.context(a, b)` are ordinary method calls, so a same-file `fn context(&self)` resolves like any
+  other method. So a closure binding `|d| create_dir_all(d).context(..)` gives `create_dir_all`, not
+  `context`.
 * Future wrappers are transparent. For a wrapper whose future isn't a closure or an async block of
   the body (`wrapped_future`), it gives the callee of the wrapped future, taken as a future, or of
   a callable parameter it wraps, and none for any other value, so its callers fall back to
@@ -2037,23 +2087,31 @@ that isn't callable, or a closure or an async block outside `scope_index`, such 
 `unwrap_scope`, and the task's errors with it.
 
 `traced_join` reads the join failure of an expression `X.await` (`JoinFailure::TaskJoin`, head
-`tokio::task::JoinError`) or `X.join()` (`JoinFailure::ThreadPanic`, head `std::thread::Result`),
-where `X`, also as the value of a closure that runs in place, is a traced spawn call or a variable
-whose `SpawnedTask` is traced, also behind `&` or `&mut` (`(&mut handle).await`). An awaited `X` is
+`tokio::task::JoinError`) or `X.join()` (`JoinFailure::ThreadPanic`, head `std::thread::Result`), or
+of a timeout's result that runs `X` under `?`, `.expect(..)` or `.unwrap()` (`TaskJoin`), as the
+second `?` of `timeout(d, X).await???` has it, where `X`, also as the value of a closure that runs
+in place, is a traced spawn call or a variable whose `SpawnedTask` is traced, also behind `&` or
+`&mut` (`(&mut handle).await`). `timed_out_future` finds the timeout's future: it peels parentheses,
+`.await`, future wrappers and the adaptors that keep the `Ok` value (`.map_err(..)`, `.inspect(..)`,
+`.inspect_err(..)`, a one-argument context), steps into the last argument of `block_on(..)` or the
+only one of `recv.block_on(..)`, and takes the second argument of `timeout` or `timeout_at`. It
+peels no `.map(..)`, `?`, `.expect(..)` or `.unwrap()`, so each `?` level is counted once.
+`classify_inner_try` tries it before its looser `chain_root` lookup, which peels every method, so
+`block_on(timeout(d, f))??` is traced, and nothing that passed before changes. An awaited `X` is
 taken after peeling future wrappers (`peel_future_wrappers`), and so is the awaited spawn of
-`is_awaited_spawn`, so `Box::pin(tokio::spawn(run())).await??` is traced.
-`classify_fallible` checks it first, after peeling every error adaptor but the `.await`
-(`peel_join_adaptors`): `record_join_failure` records a `Direct` error of the head, at the `?` or at
-the start of the expression, mapped by the outermost adaptor (`bound_adaptor`): unchanged,
-`Converted` for a conversion, `Mapping::Into` for built errors, `Converted { target: None }` for an
-unknown mapper, and `context_mapping` for a context. No `From` conversion of the file respells the
-head. Then `joined_task` reads the task's result, a traced join under `?`, `.expect(..)` or
-`.unwrap()` after peeling adaptors, as the outer `?` of `handle.await.map_err(Error::Join)??` or a
-tail `handle.join().expect(..)` has it, and `classify_task` classifies it by its source, mapped by
-the outermost adaptor of the result: a scope is unwrapped, a call is the bound forward of its
-`CallBinding`, and an unknown source is an opaque site described as "the error that the task itself
-returns". The spawn call itself never reaches `callee_of` in these paths, so the spawn fn is never a
-callee.
+`is_awaited_spawn`, so `Box::pin(tokio::spawn(run())).await??` is traced. `classify_fallible` checks
+it first, after peeling every error adaptor but the `.await` (`peel_join_adaptors`):
+`record_join_failure` records a `Direct` error of the head, at the `?` or at the start of the
+expression, mapped by the outermost adaptor (`bound_adaptor`): unchanged, `Converted` for a
+conversion, `Mapping::Into` for built errors, `Converted { target: None }` for an unknown mapper,
+and `context_mapping` for a context. No `From` conversion of the file respells the head. Then
+`joined_task` reads the task's result, a traced join under `?`, `.expect(..)` or `.unwrap()` after
+peeling adaptors, as the outer `?` of `handle.await.map_err(Error::Join)??` or a tail
+`handle.join().expect(..)` has it, or a name in `scope_result_bindings` (see [Bindings](#bindings)),
+and `classify_task` classifies it by its source, mapped by the outermost adaptor of the result: a
+scope is unwrapped, a call is the bound forward of its `CallBinding`, and an unknown source is an
+opaque site described as "the error that the task itself returns". The spawn call itself never
+reaches `callee_of` in these paths, so the spawn fn is never a callee.
 
 #### Future wrappers
 
@@ -2248,9 +2306,12 @@ cases:
 
 The sites that the scan attributes record none: a call under an unresolved mapper is an
 `EitherUnknown`, an `Err(..)` of a helper whose errors are all unknown is a `HelperError`, a traced
-task's join error is a `Direct` error, a literal or a message built in place (`Err(())`,
-`Err(format!(..))`, `Err("..".to_owned())`) has no error to name, and a `.clone()` of an error built
-in place is the error.
+task's join error is a `Direct` error, also under a timeout, and its result, also bound with `let`
+or by the `Ok(r)` of a timeout, is what the task runs, a literal or a message built in place
+(`Err(())`, `Err(format!(..))`, `Err("..".to_owned())`) has no error to name, an operator expression
+returned in `Err(..)` is a `Direct` error of the fn's own type, a binding of a value that is always
+`Ok(..)` or of a plain block is in `in_place_bindings`, and a `.clone()` of an error built in place
+is the error.
 
 The sites are kept in a `BTreeMap` by position. A position visited again keeps the record of the
 shallower depth, so the site of an in-place closure or an awaited async block is at the fn's depth,
@@ -3060,6 +3121,9 @@ fn or comment it belonged to, and the anchor spans cover the rest.
 * `body.rs` tests each opaque-site kind at the fn's depth and in each nested scope kind, the sites
   that aren't opaque, the scopes that return an `Option`, the bindings that patterns hide, the
   in-place closures and awaited async blocks visited once at the fn's depth, and the descriptions.
+  The traced sources each have a table test with their negatives: timed-out task handles, context
+  arity, plain blocks and always-`Ok` values bound with `let`, constructor fn paths bound with
+  `let`, operator errors, the `Ok(r)` of a timeout, and bound task results.
   `errors_doc_opaque/check.rs` tests the site findings, and `suppression.rs` every accepted and
   rejected form for a rule confirmed per statement. `tests/cli.rs` covers the confirmations end to
   end: one statement at a time, independent of `errors-doc`, unused after a rewrite, the rejected
@@ -3224,9 +3288,28 @@ Matching:
 * A call bullet for a task fn whose handle the fn receives, or for the future of a `select!` arm or
   of `tokio::join!(..)`, is stale, since the body forwards no call of it: its errors reach the fn as
   a value, and go under `Forwarded from values`. Spawned tasks are traced only through a
-  one-argument spawn call or a `let` binding of one, in the same fn; a `match` on the handle, a task
-  result bound before it leaves (`let r = handle.await?; r?`), and a multi-argument spawn such as
+  one-argument spawn call or a `let` binding of one, in the same fn; a `match` on the handle, a
+  `match` on a bound result of a task that runs a scope (`scope_result_bindings` holds no call
+  binding for `match`), a binding of a timeout's result that still holds the join result
+  (`let joined = timeout(d, h).await?;`), and a multi-argument spawn such as
   `Retry::spawn(strategy, || ..)` aren't. A custom one-argument `spawn` is traced as a task.
+* Two timeout recognizers coexist: the strict `timed_out_future`, for joins and `Ok(r)` patterns,
+  and the loose `chain_root` lookup of `classify_inner_try`, kept as its fallback so that nothing
+  that passed before changes. They differ for forms such as `timeout(d, f).await.map(g)??`.
+* The `Ok(r)` of a timeout is read only directly on the timeout in a `match`, `if let` or
+  `while let`: not a nested pattern (`Ok(Ok(v))`), a `let`-`else`, a `.map(..)` on the scrutinee, or
+  a binding of the timeout's result.
+* `builds_own_error` is conservative: an operator `Err(..)` in a closure, a task, a `let` closure
+  called by name or the async block of a timeout matched with `Ok(r)` stays opaque, although its
+  type may be fixed there too, and its only spelling is the fn's error type, so a variant head
+  doesn't document it, while the method form `Err(a.add(b))` accepts any head of the type.
+* A constructor fn bound with `let` is recognized by spelling (`is_type_constructor_path`), so
+  `let load = Config::load; Err(load(x))` is read as building a `Config`.
+* `.context(x)` with one argument is read as anyhow's, whatever the receiver's type: arity is the
+  only test.
+* Plain blocks, always-`Ok` values and operator expressions are followed only through a `let`
+  without `mut`; `in_place_bindings` isn't cleared by `record_assignment`, so a reassignment of an
+  in-place binding isn't seen.
 * Closures and async blocks inside macro bodies aren't in `scope_index`, so they aren't unwrapped
   when passed to a call, such as one in a `select!` arm. A `let` closure passed or called by name is
   visited with the bindings in effect at the call, and a shadowed binding that names the closure

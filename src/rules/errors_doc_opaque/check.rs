@@ -1172,4 +1172,432 @@ mod tests {
         );
         assert_eq!(checked_with(&source_text, true), Vec::<String>::new());
     }
+
+    #[test]
+    fn context_calls_with_other_arities_are_no_sites() {
+        let source_text = concat!(
+            "impl Job {\n",
+            "    fn context(&self) -> Context {\n",
+            "        Context::job(self.id)\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    async fn hit(&self) -> Result<(), Error> {\n",
+            "        self.hooks.hit(|| self.context()).await?;\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn untraced_timed_out_handles_stay_sites() {
+        let source_text = concat!(
+            "/// Waits for the task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`timeout`]'s errors.\n",
+            "pub async fn wait(d: Duration, h: JoinHandle<anyhow::Result<()>>) -> \
+             anyhow::Result<()> {\n",
+            "    timeout(d, h).await???;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:25: `timeout(..).await??` forwards the error inside the value of \
+                 `timeout(..)`, which `errors-doc` can't attribute; confirm that `# Errors` \
+                 documents its errors with `// yscope-linter: allow(errors-doc-opaque): <reason>` \
+                 on its statement, or name its source, such as with `.map_err(..)`",
+                "9:26: `timeout(..).await???` forwards the error inside the value of \
+                 `timeout(..).await?`, which `errors-doc` can't attribute; confirm that `# \
+                 Errors` documents its errors with `// yscope-linter: allow(errors-doc-opaque): \
+                 <reason>` on its statement, or name its source, such as with `.map_err(..)`",
+            ]
+        );
+    }
+
+    #[test]
+    fn let_bound_join_results_of_traced_tasks_are_no_sites() {
+        let source_text = concat!(
+            "/// Loads the record in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_in_task() -> Result<Record, Error> {\n",
+            "    let failure = tokio::spawn(async move { load().await });\n",
+            "    let r = failure.await.expect(\"no panic\");\n",
+            "    r\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn let_bound_join_results_of_untraced_handles_stay_sites() {
+        let source_text = concat!(
+            "/// Waits for the task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub async fn wait(handle: JoinHandle<Result<Record, Error>>) -> Result<Record, \
+             Error> {\n",
+            "    check()?;\n",
+            "    let r = handle.await.expect(\"no panic\");\n",
+            "    r\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:5: `r` returns `r`, bound from `handle.await.expect(..)`, which `errors-doc` \
+                 can't attribute; confirm that `# Errors` documents its errors with `// \
+                 yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its \
+                 source, such as with `.map_err(..)`",
+            ]
+        );
+    }
+
+    #[test]
+    fn ok_bindings_of_traced_timeouts_are_no_sites() {
+        let source_text = concat!(
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_in_time(d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = match timeout(d, async { load().await }).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(record)\n",
+            "}\n",
+            "\n",
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_or_fail(d: Duration) -> anyhow::Result<Record> {\n",
+            "    if let Ok(r) = timeout(d, load()).await {\n",
+            "        return r;\n",
+            "    }\n",
+            "    bail!(\"timed out\")\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ok_bindings_of_untraced_futures_and_task_handles_stay_sites() {
+        let source_text = concat!(
+            "/// Waits for the reply.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the reply times out.\n",
+            "pub async fn wait(&mut self, d: Duration) -> anyhow::Result<Reply> {\n",
+            "    let reply = match timeout(d, &mut self.reply).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(reply)\n",
+            "}\n",
+            "\n",
+            "/// Waits for the task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the wait times out.\n",
+            "pub async fn wait_spawned(d: Duration) -> anyhow::Result<Reply> {\n",
+            "    let reply = match timeout(d, tokio::spawn(work())).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(reply)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:19: `r?` forwards a value bound by a pattern of `timeout(..).await`, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+                "25:19: `r?` forwards a value bound by a pattern of `timeout(..).await`, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+            ]
+        );
+    }
+
+    #[test]
+    fn bindings_of_values_that_are_always_ok_are_no_sites() {
+        let source_text = concat!(
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn count(items: &[u8], wide: bool) -> Result<usize, Outer> {\n",
+            "    check(items)?;\n",
+            "    let len: Result<usize, Inner> = Ok(items.len());\n",
+            "    let width: Result<usize, Inner> = if wide { Ok(2) } else { Ok(1) };\n",
+            "    let depth: Result<usize, Inner> = match items.first() {\n",
+            "        Some(_) => Ok(1),\n",
+            "        None => { Ok(0) }\n",
+            "    };\n",
+            "    Ok(len? * width? + depth?)\n",
+            "}\n",
+            "\n",
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn count_all(items: &[u8]) -> Result<usize, Outer> {\n",
+            "    check(items)?;\n",
+            "    let len = Ok(items.len());\n",
+            "    len\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bindings_of_values_that_may_be_errors_stay_sites() {
+        let source_text = concat!(
+            "/// Loads the size.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn size(cached: bool) -> Result<u8, Outer> {\n",
+            "    let r = if cached { Ok(1) } else { load(2) };\n",
+            "    Ok(r?)\n",
+            "}\n",
+            "\n",
+            "/// Runs the steps.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn run_steps(steps: &[Step]) -> Result<(), Error> {\n",
+            "    check(steps)?;\n",
+            "    let mut result = Ok(());\n",
+            "    for step in steps {\n",
+            "        if let Err(error) = step.run() {\n",
+            "            result = Err(error);\n",
+            "        }\n",
+            "    }\n",
+            "    result\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:9: `r?` forwards `r`, bound from an `if`, which `errors-doc` can't attribute; \
+                 confirm that `# Errors` documents its errors with `// yscope-linter: \
+                 allow(errors-doc-opaque): <reason>` on its statement, or name its source, such \
+                 as with `.map_err(..)`",
+                "28:5: `result` returns an error whose source can't be traced, which `errors-doc` \
+                 can't attribute; confirm that `# Errors` documents its errors with `// \
+                 yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name its \
+                 source, such as with `.map_err(..)`",
+            ]
+        );
+    }
+
+    #[test]
+    fn forwarded_from_values_of_an_always_ok_binding_is_unneeded() {
+        let confirmed =
+            format!("    let r: Result<u8, Inner> = Ok(1);\n    r?; {ALLOW}\n    Ok(())\n");
+        assert_eq!(
+            finished(&values_subject(true, &confirmed)),
+            [
+                "9:1: `subject` has no opaque site at its own depth, so `## Forwarded from \
+                 values` documents no error that leaves it; remove the subsection",
+                "15:9: LNT003 this suppression of errors-doc-opaque covers no finding on line 15; \
+                 remove it",
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_blocks_bound_with_let_are_no_sites() {
+        let source_text = concat!(
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::A`], as [`Outer`], if the list is closed.\n",
+            "pub fn count(closed: bool) -> Result<u8, Outer> {\n",
+            "    let r: Result<_, Inner> = {\n",
+            "        if closed {\n",
+            "            return Err(Inner::A.into());\n",
+            "        }\n",
+            "        Ok(1)\n",
+            "    };\n",
+            "    Ok(r?)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn mutable_bindings_of_plain_blocks_stay_sites() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn load_record(id: u64) -> Result<Record, Outer> {\n",
+            "    let mut loaded = { load(id) };\n",
+            "    if loaded.is_err() {\n",
+            "        loaded = reload(id);\n",
+            "    }\n",
+            "    Ok(loaded?)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "13:14: `loaded?` forwards an error whose source can't be traced, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+            ]
+        );
+    }
+
+    #[test]
+    fn constructor_paths_bound_with_let_are_no_sites() {
+        let source_text = concat!(
+            "/// Decodes the wire value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`DecodeError`] if the wire value is empty.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`decode`]'s errors, as [`DecodeError`].\n",
+            "pub fn from_wire(wire: &Wire) -> Result<Outcome, DecodeError> {\n",
+            "    let to_decode_error = DecodeError::new;\n",
+            "    if wire.is_empty() {\n",
+            "        return Err(to_decode_error(\"empty\"));\n",
+            "    }\n",
+            "    decode(wire).map_err(to_decode_error)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn operator_errors_in_return_positions_are_no_sites() {
+        let source_text = concat!(
+            "/// Reserves the usage.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Usage`] if the total is over the limit.\n",
+            "pub fn reserve(reserved: Usage, usage: Usage, limit: Usage) -> Result<(), Usage> {\n",
+            "    let total = reserved + usage;\n",
+            "    if total > limit {\n",
+            "        return Err(total);\n",
+            "    }\n",
+            "    if usage.is_negative() {\n",
+            "        return Err(-usage);\n",
+            "    }\n",
+            "    Err(limit - reserved)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn operator_errors_at_question_marks_and_converted_stay_sites() {
+        let source_text = concat!(
+            "/// Reserves the usage.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn reserve(reserved: Usage, usage: Usage) -> Result<(), Error> {\n",
+            "    check(usage)?;\n",
+            "    let total = reserved + usage;\n",
+            "    if total.is_over() {\n",
+            "        Err(reserved + usage)?;\n",
+            "    }\n",
+            "    Err(total.into())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:9: `Err(..)` returns an error whose source can't be traced, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+                "14:5: `Err(total.into())` returns `total`, whose source can't be traced, which \
+                 `errors-doc` can't attribute; confirm that `# Errors` documents its errors with \
+                 `// yscope-linter: allow(errors-doc-opaque): <reason>` on its statement, or name \
+                 its source, such as with `.map_err(..)`",
+            ]
+        );
+    }
 }

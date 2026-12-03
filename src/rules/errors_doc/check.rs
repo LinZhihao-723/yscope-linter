@@ -7261,4 +7261,578 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn context_calls_with_other_arities_are_ordinary_method_calls() {
+        let source_text = concat!(
+            "impl Job {\n",
+            "    fn context(&self) -> Result<Context, Error> {\n",
+            "        Context::load(self.id)\n",
+            "    }\n",
+            "\n",
+            "    /// Reads the context.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Self::context`]'s errors.\n",
+            "    fn read(&self) -> Result<Context, Error> {\n",
+            "        let context = self.context()?;\n",
+            "        Ok(context)\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Traced::context`]'s errors.\n",
+            "fn load_in(id: u64, tracer: &Tracer) -> Result<Record, Error> {\n",
+            "    let record = load(id).context(tracer, \"load\")?;\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn same_file_context_method_in_a_closure_is_no_adaptor() {
+        let source_text = concat!(
+            "impl Job {\n",
+            "    fn context(&self) -> Context {\n",
+            "        Context::job(self.id)\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    async fn hit(&self) -> Result<(), Error> {\n",
+            "        self.hooks.hit(|| self.context()).await?;\n",
+            "        Ok(())\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn one_argument_context_calls_are_still_adaptors() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn load_record(id: u64) -> Result<Record, Error> {\n",
+            "    let record = load(id).context(\"load\")?;\n",
+            "    Ok(record)\n",
+            "}\n",
+            "\n",
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "fn load_lazily(id: u64) -> anyhow::Result<Record> {\n",
+            "    let record = load(id).with_context(|| format!(\"load {id}\"))?;\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `load_record` wraps errors from `load` in an [`anyhow::Error`], but its \
+                 bullet has no `as` clause; write \"* [`load`]'s errors, as [`anyhow::Error`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn timed_out_task_handle_needs_the_join_error_and_the_task_bullets() {
+        let source_text = concat!(
+            "/// Runs the work in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`tokio::task::JoinError`] if the task panics.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`timeout`]'s errors.\n",
+            "/// * [`work`]'s errors.\n",
+            "pub async fn run(d: Duration) -> anyhow::Result<()> {\n",
+            "    let h = tokio::spawn(work());\n",
+            "    timeout(d, h).await???;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn spawn_fn_bullet_of_a_timed_out_task_is_stale() {
+        let source_text = concat!(
+            "/// Runs the work in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`timeout`]'s errors.\n",
+            "/// * [`tokio::spawn`]'s errors.\n",
+            "pub async fn run(d: Duration) -> anyhow::Result<()> {\n",
+            "    timeout(d, tokio::spawn(work())).await???;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: \"[`tokio::spawn`]'s errors\" names a function whose errors `run` never \
+                 forwards",
+                "10:44: `run` returns [`tokio::task::JoinError`] directly, but `Returned \
+                 directly` has no bullet for it; add \"* [`tokio::task::JoinError`] if ...\"",
+                "10:45: `run` forwards errors from `work`, but `Forwarded from calls` has no \
+                 bullet for it; add \"* [`work`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn let_bound_join_result_under_expect_needs_no_other_bullet() {
+        let source_text = concat!(
+            "/// Loads the record in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_in_task() -> Result<Record, Error> {\n",
+            "    let failure = tokio::spawn(async move { load().await });\n",
+            "    let r = failure.await.expect(\"no panic\");\n",
+            "    r\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn let_bound_join_result_needs_the_bullets_of_what_the_task_runs() {
+        let source_text = concat!(
+            "/// Loads the record in a task.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub async fn load_in_task() -> Result<Record, Error> {\n",
+            "    check()?;\n",
+            "    let failure = tokio::spawn(async move { load().await });\n",
+            "    let r = failure.await.unwrap();\n",
+            "    r\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:45: `load_in_task` forwards errors from `load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn ok_bindings_of_a_timeout_need_the_bullets_of_what_the_future_runs() {
+        let source_text = concat!(
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_in_time(d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = match timeout(d, async { load().await }).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(record)\n",
+            "}\n",
+            "\n",
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub async fn load_or_fail(d: Duration) -> anyhow::Result<Record> {\n",
+            "    if let Ok(r) = timeout(d, load()).await {\n",
+            "        return r;\n",
+            "    }\n",
+            "    bail!(\"timed out\")\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ok_binding_of_a_timed_out_async_block_needs_its_callee_bullet() {
+        let source_text = concat!(
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "pub async fn load_in_time(d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = match timeout(d, async { load().await }).await {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "10:19: `load_in_time` forwards errors from `load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn timeouts_run_by_block_on_are_traced_in_matches_and_at_question_marks() {
+        let source_text = concat!(
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`anyhow::Error`] if the load times out.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn load_blocking(rt: &Runtime, d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = match rt.block_on(timeout(d, async { load().await })) {\n",
+            "        Ok(r) => r?,\n",
+            "        Err(_) => bail!(\"timed out\"),\n",
+            "    };\n",
+            "    Ok(record)\n",
+            "}\n",
+            "\n",
+            "/// Loads the record within the deadline.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`timeout`]'s errors.\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn load_or_time_out(rt: &Runtime, d: Duration) -> anyhow::Result<Record> {\n",
+            "    let record = rt.block_on(timeout(d, async { load().await }))??;\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bindings_of_values_that_are_always_ok_need_no_bullet() {
+        let source_text = concat!(
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn count(items: &[u8], wide: bool) -> Result<usize, Outer> {\n",
+            "    check(items)?;\n",
+            "    let len: Result<usize, Inner> = Ok(items.len());\n",
+            "    let width: Result<usize, Inner> = if wide { Ok(2) } else { Ok(1) };\n",
+            "    let depth: Result<usize, Inner> = match items.first() {\n",
+            "        Some(_) => Ok(1),\n",
+            "        None => { Ok(0) }\n",
+            "    };\n",
+            "    Ok(len? * width? + depth?)\n",
+            "}\n",
+            "\n",
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn count_all(items: &[u8]) -> Result<usize, Outer> {\n",
+            "    check(items)?;\n",
+            "    let len = Ok(items.len());\n",
+            "    len\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn plain_block_bound_with_let_returns_its_errors_in_place() {
+        let source_text = concat!(
+            "/// Counts the items.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::A`], as [`Outer`], if the list is closed.\n",
+            "pub fn count(closed: bool) -> Result<u8, Outer> {\n",
+            "    let r: Result<_, Inner> = {\n",
+            "        if closed {\n",
+            "            return Err(Inner::A.into());\n",
+            "        }\n",
+            "        Ok(1)\n",
+            "    };\n",
+            "    Ok(r?)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn plain_blocks_bound_with_let_need_the_bullets_of_their_tails() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn load_record(id: u64) -> Result<Record, Outer> {\n",
+            "    check(id)?;\n",
+            "    let loaded = {\n",
+            "        let key = Key::new(id);\n",
+            "        load(key)\n",
+            "    };\n",
+            "    let record = loaded?;\n",
+            "    let size: Result<u64, Inner> = { Err(Inner::B) };\n",
+            "    record.resize(size?);\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "14:24: `load_record` forwards errors from `load`, but `Forwarded from calls` has \
+                 no bullet for it; add \"* [`load`]'s errors.\"",
+                "15:38: `load_record` returns [`Inner::B`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Inner::B`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn mutable_bindings_of_plain_blocks_keep_their_tail_bullets_stale() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors.\n",
+            "pub fn load_record(id: u64) -> Result<Record, Outer> {\n",
+            "    let mut loaded = { load(id) };\n",
+            "    if loaded.is_err() {\n",
+            "        loaded = reload(id);\n",
+            "    }\n",
+            "    Ok(loaded?)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: \"[`load`]'s errors\" names a function whose errors `load_record` never \
+                 forwards from a call; remove the bullet, or, if a value that `load_record` \
+                 forwards carries them, move the bullet under `Forwarded from values`",
+            ]
+        );
+    }
+
+    #[test]
+    fn constructor_path_bound_with_let_builds_its_type() {
+        let source_text = concat!(
+            "/// Decodes the wire value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`DecodeError`] if the wire value is empty.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`decode`]'s errors, as [`DecodeError`].\n",
+            "pub fn from_wire(wire: &Wire) -> Result<Outcome, DecodeError> {\n",
+            "    let to_decode_error = DecodeError::new;\n",
+            "    if wire.is_empty() {\n",
+            "        return Err(to_decode_error(\"empty\"));\n",
+            "    }\n",
+            "    decode(wire).map_err(to_decode_error)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn constructor_path_bound_with_let_checks_the_head_and_the_as_clause() {
+        let source_text = concat!(
+            "/// Decodes the wire value.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`decode`]'s errors, as [`OtherError`].\n",
+            "pub fn from_wire(wire: &Wire) -> Result<Outcome, DecodeError> {\n",
+            "    let to_decode_error = DecodeError::new;\n",
+            "    if wire.is_empty() {\n",
+            "        return Err(to_decode_error(\"empty\"));\n",
+            "    }\n",
+            "    decode(wire).map_err(to_decode_error)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `from_wire` maps errors from `decode` into [`DecodeError`], but its bullet \
+                 says \", as [`OtherError`]\"; write \"* [`decode`]'s errors, as \
+                 [`DecodeError`].\"",
+                "11:16: `from_wire` returns [`DecodeError`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`DecodeError`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn constructor_path_bound_with_let_called_at_a_question_mark_forwards_it() {
+        let source_text = concat!(
+            "/// Loads the record.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Store::load`]'s errors.\n",
+            "pub fn load_record(id: u64) -> Result<Record, Error> {\n",
+            "    let fetch = Store::load;\n",
+            "    let record = fetch(id)?;\n",
+            "    Ok(record)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn self_qualified_fn_path_bound_with_let_is_still_reported() {
+        let source_text = concat!(
+            "impl Store {\n",
+            "    /// Fetches two records.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Self::load`]'s errors.\n",
+            "    fn fetch_pair(&self, a: u64, b: u64) -> Result<(Record, Record), Error> {\n",
+            "        let fetch = Self::load;\n",
+            "        Ok((fetch(self, a)?, fetch(self, b)?))\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:13: `fetch_pair` calls `Self::load` through `fetch`, a `let` binding that \
+                 `errors-doc` doesn't follow; call `Self::load` directly",
+                "11:30: `fetch_pair` calls `Self::load` through `fetch`, a `let` binding that \
+                 `errors-doc` doesn't follow; call `Self::load` directly",
+            ]
+        );
+    }
+
+    #[test]
+    fn operator_errors_in_return_positions_are_documented_by_the_fns_error_type() {
+        let source_text = concat!(
+            "/// Reserves the usage.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Usage`] if the total is over the limit.\n",
+            "pub fn reserve(reserved: Usage, usage: Usage, limit: Usage) -> Result<(), Usage> {\n",
+            "    let total = reserved + usage;\n",
+            "    if total > limit {\n",
+            "        return Err(total);\n",
+            "    }\n",
+            "    if usage.is_negative() {\n",
+            "        return Err(-usage);\n",
+            "    }\n",
+            "    Err(limit - reserved)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn operator_error_needs_the_head_of_the_fns_error_type() {
+        let source_text = concat!(
+            "/// Reserves the usage.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`check`]'s errors.\n",
+            "pub fn reserve(reserved: Usage, usage: Usage) -> Result<(), Usage> {\n",
+            "    check(usage)?;\n",
+            "    let total = reserved + usage;\n",
+            "    Err(total)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:5: `reserve` returns [`Usage`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Usage`] if ...\"",
+            ]
+        );
+    }
 }

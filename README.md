@@ -402,6 +402,47 @@ its name or code.
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]
+> [#36](https://github.com/y-scope/yscope-linter/issues/36) traces more error sources instead of
+> reporting opaque sites. A run that passed before may fail:
+>
+> * A traced task handle under a timeout, as in `timeout(d, handle).await???` or
+>   `timeout(d, tokio::spawn(work())).await???`, returns the join error at the second `?` and
+>   forwards what the task runs at the third. So it requires ``[`tokio::task::JoinError`]`` under
+>   `## Returned directly` and the task's bullets, such as ``[`work`]'s errors.``, and a bullet for
+>   the spawn fn, such as ``[`tokio::spawn`]'s errors.``, is reported as stale.
+> * `.context(..)` and `.with_context(..)` are anyhow's adaptors only with exactly one argument. A
+>   call with none or several, such as `self.context()?` of a same-file `fn context(&self)`,
+>   forwards the method and requires its bullet, and a ``, as [`anyhow::Error`]`` bullet that it
+>   needed is reported as stale.
+> * A plain block bound with `let` without `mut` runs in place, so a tail call of the block, as in
+>   `let r = { load(key) }; r?`, requires its bullet, and a tail `Err(Inner::B)` its head, where the
+>   binding was an opaque site.
+> * A binding of a value that is always `Ok(..)`, as in `let len = Ok(items.len()); len?`, is no
+>   opaque site. An `allow(errors-doc-opaque)` that confirmed it is now reported as unused
+>   (`LNT003`), a `## Forwarded from values` that only it needed as unneeded, and a fn left with no
+>   error source may have its `# Errors` section reported.
+> * A type's constructor fn bound with `let`, as in `let to_error = DecodeError::new;`, is followed
+>   as `|e| DecodeError::new(e)` is: `Err(to_error(e))` requires the ``[`DecodeError`]`` head,
+>   `.map_err(to_error)` requires the ``as [`DecodeError`]`` clause, and `to_error(e)?` requires
+>   ``[`DecodeError::new`]'s errors.``, where each call was reported as unfollowed.
+> * An operator expression that `Err(..)` returns without `?`, as in `return Err(total);` after
+>   `let total = reserved + usage;` or a tail `Err(-usage)`, builds the fn's error type, so it
+>   requires a head that names that type, such as ``[`Usage`]``, where it was an opaque site.
+> * The `Ok(r)` of a `match` or an `if let` on a timeout, as in
+>   `match timeout(d, async { load().await }).await { Ok(r) => r?, .. }`, and a `let` of a traced
+>   task's result, as in `let r = handle.await.expect(..); r`, also under `?`, forward what the
+>   future or the task runs, so they require its bullets, where they were opaque sites.
+>
+> To migrate: add the heads and bullets the findings name; remove the spawn-fn and anyhow bullets
+> reported as stale, the `allow(errors-doc-opaque)` comments reported as unused, and the
+> `## Forwarded from values` subsections reported as unneeded; and drop workarounds such as a
+> closure written only to call a constructor. See
+> [What builds an error](docs/rules/errors-doc.md#what-builds-an-error),
+> [What forwards](docs/rules/errors-doc.md#what-forwards),
+> [Spawned tasks](docs/rules/errors-doc.md#spawned-tasks) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
 > `errors-doc-opaque` (`DOC005`) is new and runs by default, and `errors-doc` names more sources
 > with it. A run that passed before may fail:
 >
