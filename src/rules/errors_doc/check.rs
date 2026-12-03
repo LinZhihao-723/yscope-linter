@@ -168,16 +168,21 @@ impl FnCheck<'_, '_> {
     /// `Returned directly`, whose bullets are paired by their heads:
     ///
     /// * A `Direct` error needs a bullet whose `as` clause names what it is converted into, as
-    ///   [`Self::direct_requirement`] describes.
+    ///   [`Self::mapping_requirement`] describes.
     /// * A `HelperError` needs a bullet for an error of its type, or for any error if the type is
     ///   unknown.
-    /// * A bullet that names no such error, isn't mentioned by the body and doesn't name the fn's
-    ///   own error type is stale.
+    /// * A bullet that names no such error and doesn't name the fn's own error type is stale,
+    ///   unless the body writes what it names somewhere that may be an error of the fn, as
+    ///   [`Self::head_mention`] decides. A bullet that names only data of an error the fn builds is
+    ///   told so.
     /// * A bullet that names an error the body maps a call's error into, or a function the body
     ///   forwards, documents the call, and is reported for removal beside the call's bullet.
     /// * A well-formed bullet that names an error a `Direct` error is mapped into, and pairs with
     ///   no error, is reported with the bullet that replaces it, as [`Self::mapped_target_finding`]
     ///   describes.
+    /// * A well-formed bullet that pairs with nothing and whose `as` clause names a `Direct` error
+    ///   is reported once for each such error, which is then documented, as
+    ///   [`Self::report_inner_first_bullets`] describes.
     ///
     /// `Forwarded from calls`, whose bullets are paired by their callees:
     ///
@@ -217,6 +222,7 @@ impl FnCheck<'_, '_> {
         let obligations = unique_obligations(&self.facts.obligations);
         let coverage = self.coverage(&obligations);
         let mut state = CheckState::default();
+        self.report_inner_first_bullets(&obligations, &coverage, &mut state);
         for (obligation_index, obligation) in obligations.iter().enumerate() {
             self.check_obligation(obligation_index, obligation, &coverage, &mut state);
         }
@@ -336,6 +342,72 @@ impl FnCheck<'_, '_> {
             .collect()
     }
 
+    /// Reports the well-formed direct bullets whose `as` clause names a `Direct` error, such as
+    /// ``[`Inner::X`], as [`Outer::V`]`` for `Err(Outer::V(Inner::X))`, while their head pairs with
+    /// no error, mapped error or callee, and documents no `HelperError`. Each such bullet gets a
+    /// finding for each error its `as` clause names, which asks for the error's outermost
+    /// constructor as the head, and is recorded as reported in `state`. The errors are recorded as
+    /// respelled, so that they aren't also missing.
+    fn report_inner_first_bullets(
+        &self,
+        obligations: &[&Obligation],
+        coverage: &Coverage,
+        state: &mut CheckState,
+    ) {
+        let helper_bullets: HashSet<usize> = obligations
+            .iter()
+            .filter_map(|obligation| match &obligation.kind {
+                ObligationKind::HelperError { error_type, .. } => {
+                    Some(self.bullets_of_error_type(error_type.as_ref()))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for (bullet_index, bullet) in self.section.direct_bullets.iter().enumerate() {
+            let Some(as_targets) = &bullet.as_targets else {
+                continue;
+            };
+            if bullet.status != BulletStatus::Placed
+                || coverage.directs.paired_docs.contains(&bullet_index)
+                || coverage.mapped.paired_docs.contains(&bullet_index)
+                || coverage.callee_heads.paired_docs.contains(&bullet_index)
+                || helper_bullets.contains(&bullet_index)
+            {
+                continue;
+            }
+            for (obligation_index, obligation) in obligations.iter().enumerate() {
+                let ObligationKind::Direct { error, mapping } = &obligation.kind else {
+                    continue;
+                };
+                let is_named = as_targets.iter().any(|target| {
+                    error
+                        .paths()
+                        .iter()
+                        .any(|path| self.paths_match(path, target))
+                });
+                if !is_named {
+                    continue;
+                }
+                let requirement = self.mapping_requirement(mapping);
+                state.findings.push(Finding {
+                    position: bullet.position,
+                    message: format!(
+                        "{}, but its bullet names [`{}`] and {}; name the error by its outermost \
+                         constructor, as \"{}\"{}",
+                        self.describe_direct(error, mapping, &requirement, true),
+                        bullet.head,
+                        describe_as_clause(Some(as_targets)),
+                        direct_suggestion(error.primary(), &requirement),
+                        placeholder_hint(&requirement)
+                    ),
+                });
+                state.reported_directs.insert(bullet_index);
+                state.respelled_directs.insert(obligation_index);
+            }
+        }
+    }
+
     /// Checks one obligation against the bullets it is paired with, records the bullets that
     /// document it in `state`, and records a finding or a mismatch if none does.
     fn check_obligation(
@@ -358,6 +430,9 @@ impl FnCheck<'_, '_> {
                 let bullets = error_bullets(0);
                 state.paired_directs.extend(&bullets);
                 if bullets.is_empty() {
+                    if state.respelled_directs.contains(&obligation_index) {
+                        return;
+                    }
                     let finding = self
                         .mapped_target_finding(error, mapping, coverage, state)
                         .unwrap_or_else(|| self.missing_direct_finding(obligation, error, mapping));
@@ -367,7 +442,7 @@ impl FnCheck<'_, '_> {
                 let documenting: Vec<usize> = bullets
                     .iter()
                     .copied()
-                    .filter(|bullet_index| self.documents_direct(*bullet_index, error, mapping))
+                    .filter(|bullet_index| self.documents_direct(*bullet_index, mapping))
                     .collect();
                 if documenting.is_empty() {
                     state.mismatches.push(Mismatch {
@@ -492,15 +567,14 @@ impl FnCheck<'_, '_> {
 
     /// # Returns
     ///
-    /// Whether the direct bullet at `bullet_index` documents the `Direct` error `error`, mapped by
-    /// `mapping`: it is well formed and its `as` clause fits, or it isn't, and documents what it
-    /// names.
-    fn documents_direct(&self, bullet_index: usize, error: &Spellings, mapping: &Mapping) -> bool {
+    /// Whether the direct bullet at `bullet_index` documents a `Direct` error mapped by `mapping`:
+    /// it is well formed and its `as` clause fits, or it isn't, and documents what it names.
+    fn documents_direct(&self, bullet_index: usize, mapping: &Mapping) -> bool {
         let bullet = &self.section.direct_bullets[bullet_index];
         bullet.status != BulletStatus::Placed
             || self.satisfies(
                 bullet.as_targets.as_ref(),
-                &self.direct_requirement(error, mapping, &bullet.head),
+                &self.mapping_requirement(mapping),
             )
     }
 
@@ -649,38 +723,6 @@ impl FnCheck<'_, '_> {
         ResolvedPath {
             path,
             target: self.resolver.resolve(path, is_rooted),
-        }
-    }
-
-    /// Decides what the `as` clause of the bullet with `head` must say for the `Direct` error
-    /// `error`, mapped by `mapping`:
-    ///
-    /// * An error mapped explicitly into errors needs them, as [`Self::mapping_requirement`]
-    ///   describes.
-    /// * An error wrapped in a variant, such as `Outer::V(Inner::X)`, is documented by the wrapper
-    ///   as it is mapped, or by another spelling with ``as [`Outer::V`]``.
-    /// * An error converted explicitly needs its target, or any target if the scan can't name it.
-    /// * Any other error needs no `as` clause.
-    ///
-    /// # Returns
-    ///
-    /// The requirement.
-    fn direct_requirement(
-        &self,
-        error: &Spellings,
-        mapping: &Mapping,
-        head: &SymbolPath,
-    ) -> AsRequirement {
-        match error.wrapper() {
-            Some(wrapper)
-                if !matches!(mapping, Mapping::Into { .. })
-                    && !self.fn_item.scope.matches_exactly(wrapper, head) =>
-            {
-                AsRequirement::Targets {
-                    targets: vec![vec![wrapper.clone()]],
-                }
-            }
-            _ => self.mapping_requirement(mapping),
         }
     }
 
@@ -951,7 +993,7 @@ impl FnCheck<'_, '_> {
         })?;
         state.reported_directs.insert(bullet_index);
         let bullet = &self.section.direct_bullets[bullet_index];
-        let requirement = self.direct_requirement(error, mapping, error.primary());
+        let requirement = self.mapping_requirement(mapping);
         Some(Finding {
             position: bullet.position,
             message: format!(
@@ -993,7 +1035,7 @@ impl FnCheck<'_, '_> {
                 };
                 state.reported_directs.insert(bullet_index);
                 let bullet = &self.section.direct_bullets[bullet_index];
-                let requirement = self.direct_requirement(error, mapping, &bullet.head);
+                let requirement = self.mapping_requirement(mapping);
                 let suggested_head = match (&requirement, error.converted_from()) {
                     (AsRequirement::Absent, Some(_)) => error.primary(),
                     _ => &bullet.head,
@@ -1095,7 +1137,7 @@ impl FnCheck<'_, '_> {
                         ObligationKind::Direct { error, mapping } => Some(self.describe_direct(
                             error,
                             mapping,
-                            &self.direct_requirement(error, mapping, &bullet.head),
+                            &self.mapping_requirement(mapping),
                             true,
                         )),
                         _ => None,
@@ -1153,8 +1195,10 @@ impl FnCheck<'_, '_> {
     ///   in the wrong subsection.
     /// * A direct bullet that pairs with no error and doesn't name the fn's own error type, as
     ///   [`Self::names_own_error_type`] decides: if its head is an error that the body maps a
-    ///   call's error into, the call's bullet documents it; otherwise, unless the body mentions it,
-    ///   it is stale.
+    ///   call's error into, the call's bullet documents it; otherwise, it is stale, unless the body
+    ///   writes what it names somewhere that may be an error of the fn, as [`Self::head_mention`]
+    ///   decides. If the body writes it only as data of errors that the fn builds, the finding
+    ///   names the error whose head it is.
     /// * A call bullet that pairs with no callee and whose callee [`Self::is_stale_forward`] finds
     ///   stale. A bullet that names a `let` closure is told so.
     ///
@@ -1187,8 +1231,21 @@ impl FnCheck<'_, '_> {
                 findings.push(self.mapped_head_finding(bullet, &mapped_call));
                 continue;
             }
-            if self.is_mentioned(&bullet.head) {
-                continue;
+            match self.head_mention(obligations, &bullet.head) {
+                HeadMention::MayBeError => continue,
+                HeadMention::ErrorData(error) => {
+                    findings.push(Finding {
+                        position: bullet.position,
+                        message: format!(
+                            "[`{}`] names data of [`{}`], which is the head of the error that \
+                             `{fn_name}` builds; remove the bullet",
+                            bullet.head,
+                            error.primary()
+                        ),
+                    });
+                    continue;
+                }
+                HeadMention::Unmentioned => {}
             }
             let advice = if self.facts.has_own_depth_opaque_site() {
                 format!(
@@ -1432,14 +1489,62 @@ impl FnCheck<'_, '_> {
         )
     }
 
+    /// Finds where the body writes the path that `documented` names, matched as a mention.
+    ///
+    /// A path written as data of a constructor, as [`BodyFacts::data_mentions`] holds it, is no
+    /// error of the fn when one of the constructors around it is an error that the fn builds for
+    /// one of `obligations`, as [`ObligationKind::built_errors`] lists them: the error is the
+    /// constructor's value, and the path is part of it. A path written anywhere else may still be
+    /// an error of the fn, such as an `Err` that the body assigns and returns later, a `break`
+    /// value, or an error that the body hands to a call, a carrier or a macro, or builds in a
+    /// closure.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'obligation` - The lifetime of the obligations.
+    ///
     /// # Returns
     ///
-    /// Whether some path the body mentions matches `documented` as a mention.
-    fn is_mentioned(&self, documented: &SymbolPath) -> bool {
-        self.facts
+    /// * [`HeadMention::MayBeError`] if some matching path may be an error of the fn.
+    /// * [`HeadMention::ErrorData`] if every matching path is data of an error that the fn builds,
+    ///   with the first error, in obligation order, whose spellings hold the outermost such
+    ///   constructor of the first matching path.
+    /// * [`HeadMention::Unmentioned`] if no path matches.
+    fn head_mention<'obligation>(
+        &self,
+        obligations: &[&'obligation Obligation],
+        documented: &SymbolPath,
+    ) -> HeadMention<'obligation> {
+        let scope = &self.fn_item.scope;
+        if self
+            .facts
             .mentions
             .iter()
-            .any(|mention| self.fn_item.scope.matches_mention(documented, mention))
+            .any(|mention| scope.matches_mention(documented, mention))
+        {
+            return HeadMention::MayBeError;
+        }
+        let built_errors: Vec<&Spellings> = obligations
+            .iter()
+            .flat_map(|obligation| obligation.kind.built_errors())
+            .collect();
+        let built_error_of = |constructor: &SymbolPath| {
+            built_errors
+                .iter()
+                .copied()
+                .find(|error| error.paths().contains(constructor))
+        };
+        let mut first_error = None;
+        for data_mention in &self.facts.data_mentions {
+            if !scope.matches_mention(documented, &data_mention.path) {
+                continue;
+            }
+            let Some(error) = data_mention.constructors.iter().find_map(built_error_of) else {
+                return HeadMention::MayBeError;
+            };
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(HeadMention::Unmentioned, HeadMention::ErrorData)
     }
 
     /// # Returns
@@ -1584,7 +1689,7 @@ impl FnCheck<'_, '_> {
         error: &Spellings,
         mapping: &Mapping,
     ) -> Finding {
-        let requirement = self.direct_requirement(error, mapping, error.primary());
+        let requirement = self.mapping_requirement(mapping);
         Finding {
             position: obligation.position,
             message: format!(
@@ -1692,8 +1797,8 @@ impl FnCheck<'_, '_> {
     ) -> String {
         let fn_name = &self.fn_item.name;
         let error_path = error.primary();
-        let how = match (requirement, error.wrapper(), mapping) {
-            (AsRequirement::Absent, ..) if is_mismatch => error.converted_from().map_or_else(
+        let how = match (requirement, mapping) {
+            (AsRequirement::Absent, _) if is_mismatch => error.converted_from().map_or_else(
                 || " without converting it".to_owned(),
                 |converted_from| {
                     format!(
@@ -1702,20 +1807,14 @@ impl FnCheck<'_, '_> {
                     )
                 },
             ),
-            (AsRequirement::Absent, ..) => String::new(),
-            (_, _, Mapping::Into { errors }) => {
+            (AsRequirement::Absent, _) => String::new(),
+            (_, Mapping::Into { errors }) => {
                 format!(
                     ", mapped into {}",
                     join_links(&mapped_primaries(errors), " or ")
                 )
             }
-            (AsRequirement::Targets { .. }, Some(wrapper), _)
-                if !self.fn_item.scope.matches_exactly(wrapper, error_path) =>
-            {
-                format!(", wrapped in [`{wrapper}`]")
-            }
             (
-                _,
                 _,
                 Mapping::Converted {
                     target: Some(target),
@@ -1810,6 +1909,23 @@ impl FnCheck<'_, '_> {
     }
 }
 
+/// Where the body writes the path that a `Returned directly` head names, as
+/// [`FnCheck::head_mention`] finds it.
+///
+/// # Type Parameters
+///
+/// * `'obligation` - The lifetime of the obligations whose errors the body builds.
+enum HeadMention<'obligation> {
+    /// Somewhere its value may be an error of the fn.
+    MayBeError,
+
+    /// Only as data of errors that the fn builds, with the first of those errors.
+    ErrorData(&'obligation Spellings),
+
+    /// Nowhere.
+    Unmentioned,
+}
+
 /// What the `as` clause of a bullet must say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AsRequirement {
@@ -1838,6 +1954,10 @@ struct CheckState {
 
     /// The direct bullets that have a finding.
     reported_directs: HashSet<usize>,
+
+    /// The obligations of the `Direct` errors that a bullet names only in its `as` clause, which
+    /// has a finding that asks for the error as its head.
+    respelled_directs: HashSet<usize>,
 
     /// The call bullets that document an obligation.
     documenting_calls: HashSet<usize>,
@@ -2135,12 +2255,12 @@ fn join_links(paths: &[SymbolPath], separator: &str) -> String {
 
 /// # Returns
 ///
-/// The spellings of each target that a mapper maps errors into, as [`Spellings::target_paths`]
-/// gives them, once each.
+/// The spellings of each target that a mapper maps errors into, as [`Spellings::paths`] gives them,
+/// once each.
 fn mapped_targets(errors: &[Spellings]) -> Vec<Vec<SymbolPath>> {
     let mut targets: Vec<Vec<SymbolPath>> = Vec::new();
     for error in errors {
-        let target = error.target_paths().to_vec();
+        let target = error.paths().to_vec();
         if !targets.contains(&target) {
             targets.push(target);
         }
@@ -2337,6 +2457,19 @@ mod tests {
 
     const NO_SUBSECTIONS_MESSAGE: &str = "has no subsection";
 
+    /// The two bullets of a `load` fn that returns `Err(Outer::State(Inner::Missing))`: the error,
+    /// on line 7, and data of it, on line 8.
+    const STATE_BULLETS: [&str; 2] = [
+        "[`Outer::State`] if the state is missing.",
+        "[`Inner::Missing`] if the state is missing.",
+    ];
+
+    /// The finding of the second of [`STATE_BULLETS`] in a `load` fn that builds
+    /// `Outer::State(Inner::Missing)`.
+    const INNER_MISSING_DATA: &str = "8:1: [`Inner::Missing`] names data of [`Outer::State`], \
+                                      which is the head of the error that `load` builds; remove \
+                                      the bullet";
+
     /// Checks `source_text` as a file that no other file declares.
     ///
     /// # Returns
@@ -2414,6 +2547,24 @@ mod tests {
     fn subject(direct: &[&str], calls: &[&str], body: &str) -> String {
         format!(
             "/// Does things.\n///\n{}fn subject() -> Result<(), Error> {{\n{body}\n}}\n",
+            errors_doc("", direct, calls)
+        )
+    }
+
+    /// # Returns
+    ///
+    /// A fn `load(params) -> return_type` whose `# Errors` section has `direct` bullets under
+    /// `Returned directly` and `calls` bullets under `Forwarded from calls`, and whose body is
+    /// `body`. The bullets start on line 7.
+    fn loader(
+        direct: &[&str],
+        calls: &[&str],
+        params: &str,
+        return_type: &str,
+        body: &str,
+    ) -> String {
+        format!(
+            "/// Loads the state.\n///\n{}pub fn load({params}) -> {return_type} {{\n{body}\n}}\n",
             errors_doc("", direct, calls)
         )
     }
@@ -3082,26 +3233,36 @@ mod tests {
     #[test]
     fn wrapped_errors_and_conversions_into_an_unknown_type_name_their_target() {
         let wrapped = "    Err(Outer::V(Inner::X))";
-        for bullet in ["[`Inner::X`], as [`Outer::V`], if x.", "[`Outer::V`] if x."] {
-            assert_eq!(
-                checked(&subject(&[bullet], &[], wrapped)),
-                Vec::<String>::new(),
-                "`{bullet}`"
-            );
-        }
+        assert_eq!(
+            checked(&subject(&["[`Outer::V`] if x."], &[], wrapped)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Inner::X`], as [`Outer::V`], if x."],
+                &[],
+                wrapped
+            )),
+            [
+                "7:1: `subject` returns [`Outer::V`] directly without converting it, but its \
+                 bullet names [`Inner::X`] and says \", as [`Outer::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`Outer::V`] if ...\""
+            ]
+        );
         assert_eq!(
             checked(&subject(&["[`Inner::X`] if x."], &[], wrapped)),
             [
-                "7:1: `subject` returns [`Inner::X`] directly, wrapped in [`Outer::V`], but its \
-                 bullet has no `as` clause; write \"* [`Inner::X`], as [`Outer::V`], if ...\""
+                "7:1: [`Inner::X`] names data of [`Outer::V`], which is the head of the error \
+                 that `subject` builds; remove the bullet",
+                "9:5: `subject` returns [`Outer::V`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::V`] if ...\"",
             ]
         );
         assert_eq!(
             checked(&subject(&[], &[], wrapped)),
             [
-                "5:5: `subject` returns [`Inner::X`] directly, wrapped in [`Outer::V`], but \
-                 `Returned directly` has no bullet for it; add \"* [`Inner::X`], as [`Outer::V`], \
-                 if ...\""
+                "5:5: `subject` returns [`Outer::V`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::V`] if ...\""
             ]
         );
 
@@ -5860,20 +6021,28 @@ mod tests {
             Vec::<String>::new()
         );
         let wrapped = "    retry(|| Err(Outer::V(Inner::X))).map_err(Error::A)?;\n    Ok(())";
-        for head in [
-            "[`Inner::X`], as [`Error::A`], if x.",
-            "[`Outer::V`], as [`Error::A`], if x.",
-        ] {
-            assert_eq!(
-                checked(&subject(
-                    &[head],
-                    &["[`retry`]'s errors, as [`Error::A`]."],
-                    wrapped
-                )),
-                Vec::<String>::new(),
-                "{head}"
-            );
-        }
+        assert_eq!(
+            checked(&subject(
+                &["[`Outer::V`], as [`Error::A`], if x."],
+                &["[`retry`]'s errors, as [`Error::A`]."],
+                wrapped
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            checked(&subject(
+                &["[`Inner::X`], as [`Error::A`], if x."],
+                &["[`retry`]'s errors, as [`Error::A`]."],
+                wrapped
+            )),
+            [
+                "7:1: [`Inner::X`] names data of [`Outer::V`], which is the head of the error \
+                 that `subject` builds; remove the bullet",
+                "13:14: `subject` returns [`Outer::V`] directly, mapped into [`Error::A`], but \
+                 `Returned directly` has no bullet for it; add \"* [`Outer::V`], as [`Error::A`], \
+                 if ...\""
+            ]
+        );
     }
 
     #[test]
@@ -6699,7 +6868,7 @@ mod tests {
             "///\n",
             "/// ## Returned directly\n",
             "///\n",
-            "/// * [`String`] if the task panics.\n",
+            "/// * [`Error::Join`] if the task panics.\n",
             "///\n",
             "/// ## Forwarded from calls\n",
             "///\n",
@@ -6714,8 +6883,18 @@ mod tests {
         assert_eq!(
             checked(source_text),
             [
-                "7:1: [`String`] is what `run` maps [`tokio::task::JoinError`] into; replace the \
-                 bullet with \"* [`tokio::task::JoinError`], as [`Error::Join`], if ...\"",
+                "7:1: [`Error::Join`] is what `run` maps [`tokio::task::JoinError`] into; replace \
+                 the bullet with \"* [`tokio::task::JoinError`], as [`Error::Join`], if ...\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace("[`Error::Join`] if", "[`String`] if")),
+            [
+                "7:1: [`String`] names data of [`Error::Join`], which is the head of the error \
+                 that `run` builds; remove the bullet",
+                "15:49: `run` returns [`tokio::task::JoinError`] directly, mapped into \
+                 [`Error::Join`], but `Returned directly` has no bullet for it; add \"* \
+                 [`tokio::task::JoinError`], as [`Error::Join`], if ...\"",
             ]
         );
     }
@@ -6779,7 +6958,16 @@ mod tests {
             [
                 "7:1: `both` maps errors from `load` into [`Outer::V`], but its bullet has no \
                  `as` clause; write \"* [`load`]'s errors, as [`Outer::V`].\"",
-                "40:1: [`Inner::A`] is what `head` maps `load`'s errors into, which \"* \
+                "40:1: [`Inner::A`] names data of [`Outer::V`], which is the head of the error \
+                 that `head` builds; remove the bullet",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace("[`Inner::A`] if bad.", "[`Outer::V`] if bad.")),
+            [
+                "7:1: `both` maps errors from `load` into [`Outer::V`], but its bullet has no \
+                 `as` clause; write \"* [`load`]'s errors, as [`Outer::V`].\"",
+                "40:1: [`Outer::V`] is what `head` maps `load`'s errors into, which \"* \
                  [`load`]'s errors, as [`Outer::V`].\" documents under `Forwarded from calls`; \
                  remove the bullet",
             ]
@@ -6787,7 +6975,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_returned_directly_keep_their_inner_first_form_around_a_constructor() {
+    fn errors_returned_directly_are_named_by_the_outermost_variant_around_a_constructor() {
         let source_text = concat!(
             "/// Checks.\n",
             "///\n",
@@ -6809,9 +6997,11 @@ mod tests {
         assert_eq!(
             checked(source_text),
             [
-                "13:16: `check` returns [`String`] directly, wrapped in [`WireError::Overflow`], \
-                 but `Returned directly` has no bullet for it; add \"* [`String`], as \
-                 [`WireError::Overflow`], if ...\"",
+                "7:1: `check` returns [`Outer::Wrap`] directly without converting it, but its \
+                 bullet names [`Inner::Leaf`] and says \", as [`Outer::Wrap`]\"; name the error \
+                 by its outermost constructor, as \"* [`Outer::Wrap`] if ...\"",
+                "13:16: `check` returns [`WireError::Overflow`] directly, but `Returned directly` \
+                 has no bullet for it; add \"* [`WireError::Overflow`] if ...\"",
             ]
         );
         assert_eq!(
@@ -6820,9 +7010,8 @@ mod tests {
                 "* [`Outer::Wrap`] if"
             )),
             [
-                "13:16: `check` returns [`String`] directly, wrapped in [`WireError::Overflow`], \
-                 but `Returned directly` has no bullet for it; add \"* [`String`], as \
-                 [`WireError::Overflow`], if ...\"",
+                "13:16: `check` returns [`WireError::Overflow`] directly, but `Returned directly` \
+                 has no bullet for it; add \"* [`WireError::Overflow`] if ...\"",
             ]
         );
     }
@@ -9323,5 +9512,1370 @@ mod tests {
                  of `<type>`, naming what the errors become in place of `[..]`",
             ]
         );
+    }
+
+    #[test]
+    fn variants_with_plain_data_are_documented_by_the_variant() {
+        let source_text = concat!(
+            "/// Appends a payload part.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`WireError::Overflow`] if the part is longer than `u32::MAX` bytes.\n",
+            "pub fn append(n: usize) -> Result<u32, WireError> {\n",
+            "    if n > u32::MAX as usize {\n",
+            "        return Err(WireError::Overflow(String::new()));\n",
+            "    }\n",
+            "    Ok(0)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_string_workaround_bullet_is_a_mismatch() {
+        let source_text = concat!(
+            "/// Appends a payload part.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`String`], as [`WireError::Overflow`], if the part is too long.\n",
+            "pub fn append(n: usize) -> Result<u32, WireError> {\n",
+            "    if n > u32::MAX as usize {\n",
+            "        return Err(WireError::Overflow(String::new()));\n",
+            "    }\n",
+            "    Ok(0)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `append` returns [`WireError::Overflow`] directly without converting it, \
+                 but its bullet names [`String`] and says \", as [`WireError::Overflow`]\"; name \
+                 the error by its outermost constructor, as \"* [`WireError::Overflow`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_direct_site_is_documented_by_the_outer_variant() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`] if x.\n",
+            "pub fn sites(kind: Kind, opt: Option<u32>) -> Result<u32, Outer> {\n",
+            "    if kind.is_a() {\n",
+            "        return Err(Outer::V(Inner::X));\n",
+            "    }\n",
+            "    if kind.is_b() {\n",
+            "        Err(Outer::V(Inner::X))?;\n",
+            "    }\n",
+            "    let a = opt.ok_or(Outer::V(Inner::X))?;\n",
+            "    let b = opt.ok_or_else(|| Outer::V(Inner::X))?;\n",
+            "    let wrapped = || Outer::V(Inner::X);\n",
+            "    if a > b {\n",
+            "        return Err(wrapped());\n",
+            "    }\n",
+            "    match kind {\n",
+            "        Kind::A => Ok(a),\n",
+            "        Kind::B => Err(Outer::V(Inner::X)),\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_inner_first_bullet_is_one_mismatch_for_all_sites() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer::V`], if x.\n",
+            "pub fn sites(kind: Kind, opt: Option<u32>) -> Result<u32, Outer> {\n",
+            "    if kind.is_a() {\n",
+            "        return Err(Outer::V(Inner::X));\n",
+            "    }\n",
+            "    if kind.is_b() {\n",
+            "        Err(Outer::V(Inner::X))?;\n",
+            "    }\n",
+            "    let a = opt.ok_or(Outer::V(Inner::X))?;\n",
+            "    let b = opt.ok_or_else(|| Outer::V(Inner::X))?;\n",
+            "    let wrapped = || Outer::V(Inner::X);\n",
+            "    if a > b {\n",
+            "        return Err(wrapped());\n",
+            "    }\n",
+            "    match kind {\n",
+            "        Kind::A => Ok(a),\n",
+            "        Kind::B => Err(Outer::V(Inner::X)),\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `sites` returns [`Outer::V`] directly without converting it, but its bullet \
+                 names [`Inner::X`] and says \", as [`Outer::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn undocumented_sites_each_ask_for_the_outer_variant_without_as() {
+        let source_text = concat!(
+            "/// Does things.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::A`] if a.\n",
+            "fn everywhere(kind: Kind, opt: Option<u32>, other: Option<u32>) -> Result<(), Outer> \
+             {\n",
+            "    let too_large = || Outer::F(String::new());\n",
+            "    if kind.is_a() {\n",
+            "        return Err(Outer::A(Inner::X));\n",
+            "    }\n",
+            "    if kind.is_b() {\n",
+            "        Err(Outer::B(String::new()))?;\n",
+            "    }\n",
+            "    opt.ok_or(Outer::C(String::new()))?;\n",
+            "    other.ok_or_else(|| Outer::D(String::new()))?;\n",
+            "    if kind.is_f() {\n",
+            "        return Err(too_large());\n",
+            "    }\n",
+            "    match kind {\n",
+            "        Kind::E => Err(Outer::E(String::new())),\n",
+            "        _ => Ok(()),\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "14:9: `everywhere` returns [`Outer::B`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::B`] if ...\"",
+                "16:9: `everywhere` returns [`Outer::C`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::C`] if ...\"",
+                "17:11: `everywhere` returns [`Outer::D`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Outer::D`] if ...\"",
+                "19:16: `everywhere` returns [`Outer::F`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Outer::F`] if ...\"",
+                "22:20: `everywhere` returns [`Outer::E`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Outer::E`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_wrappers_are_named_by_the_outermost_variant() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`A::V`] if x.\n",
+            "pub fn nested() -> Result<u32, A> {\n",
+            "    Err(A::V(B::W(C::X)))\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`C::X`], as [`A::V`], if x.\n",
+            "pub fn nested_old() -> Result<u32, A> {\n",
+            "    Err(A::V(B::W(C::X)))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "18:1: `nested_old` returns [`A::V`] directly without converting it, but its \
+                 bullet names [`C::X`] and says \", as [`A::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`A::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_trailing_conversion_converts_the_outermost_constructor() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`CacheError::Internal`], as [`StorageServerError`], if x.\n",
+            "pub fn evict() -> Result<u32, StorageServerError> {\n",
+            "    Err(CacheError::Internal(InternalError::X).into())\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`CacheError::Internal`], as [`StorageServerError::Cache`], if x.\n",
+            "pub fn evict_variant() -> Result<u32, StorageServerError> {\n",
+            "    Err(CacheError::Internal(InternalError::X).into())\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_inner_first_bullet_under_a_trailing_conversion_keeps_the_conversion() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`InternalError::X`], as [`CacheError::Internal`], if x.\n",
+            "pub fn evict() -> Result<u32, StorageServerError> {\n",
+            "    Err(CacheError::Internal(InternalError::X).into())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `evict` returns [`CacheError::Internal`] directly, converted into \
+                 [`StorageServerError`], but its bullet names [`InternalError::X`] and says \", \
+                 as [`CacheError::Internal`]\"; name the error by its outermost constructor, as \
+                 \"* [`CacheError::Internal`], as [`StorageServerError`], if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_explicit_conversion_of_the_outermost_constructor_needs_its_as_clause() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`CacheError::Internal`] if x.\n",
+            "pub fn evict() -> Result<u32, StorageServerError> {\n",
+            "    Err(CacheError::Internal(InternalError::X).into())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `evict` returns [`CacheError::Internal`] directly, converted into \
+                 [`StorageServerError`], but its bullet has no `as` clause; write \"* \
+                 [`CacheError::Internal`], as [`StorageServerError`], if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn wrapping_in_a_variant_takes_no_as_clause() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`], as [`Outer`], if x.\n",
+            "pub fn tail() -> Result<u32, Outer> {\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `tail` returns [`Outer::V`] directly without converting it, but its bullet \
+                 says \", as [`Outer`]\"; write \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn conversions_and_bindings_in_arguments_are_not_followed() {
+        let source_text = concat!(
+            "/// Converts inside.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`] if x.\n",
+            "fn inside() -> Result<(), Outer> {\n",
+            "    Err(Outer::V(Inner::X.into()))\n",
+            "}\n",
+            "\n",
+            "/// Binds.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`] if x.\n",
+            "fn bound() -> Result<(), Outer> {\n",
+            "    let cause = Inner::X;\n",
+            "    Err(Outer::V(cause))\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_bare_inner_head_leaves_the_outer_variant_missing() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`] if x.\n",
+            "pub fn tail() -> Result<u32, Outer> {\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Inner::X`] names data of [`Outer::V`], which is the head of the error \
+                 that `tail` builds; remove the bullet",
+                "9:5: `tail` returns [`Outer::V`] directly, but `Returned directly` has no bullet \
+                 for it; add \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn same_file_from_conversions_of_a_wrapping_variant_keep_their_handling() {
+        let source_text = concat!(
+            "pub enum Error {\n",
+            "    Cache(#[from] CacheError),\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Cache`] if x.\n",
+            "pub fn converted() -> Result<u32, Error> {\n",
+            "    Err(CacheError::Internal(InternalError::X).into())\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`CacheError::Internal`] if x.\n",
+            "pub fn written() -> Result<u32, Error> {\n",
+            "    Err(CacheError::Internal(InternalError::X).into())\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`InternalError::X`], as [`CacheError::Internal`], if x.\n",
+            "pub fn old() -> Result<u32, Error> {\n",
+            "    Err(CacheError::Internal(InternalError::X).into())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "33:1: `old` returns [`Error::Cache`] directly, converted from \
+                 [`CacheError::Internal`] by a `From` conversion of this file, which needs no \
+                 `as`, but its bullet names [`InternalError::X`] and says \", as \
+                 [`CacheError::Internal`]\"; name the error by its outermost constructor, as \"* \
+                 [`Error::Cache`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_leftover_inner_first_bullet_beside_a_correct_one_is_reported() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`] if x.\n",
+            "/// * [`Inner::Y`], as [`Outer::V`], if y.\n",
+            "pub fn half(c: bool) -> Result<u32, Outer> {\n",
+            "    if c {\n",
+            "        return Err(Outer::V(Inner::X));\n",
+            "    }\n",
+            "    Err(Outer::V(Inner::Y))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: `half` returns [`Outer::V`] directly without converting it, but its bullet \
+                 names [`Inner::Y`] and says \", as [`Outer::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn bullets_may_share_a_head_and_name_the_cause_in_free_text() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`] if the state is missing, with [`Inner::X`] as its cause.\n",
+            "/// * [`Outer::V`] if the state is stale, with [`Inner::Y`] as its cause.\n",
+            "pub fn load(c: bool) -> Result<u32, Outer> {\n",
+            "    if c {\n",
+            "        return Err(Outer::V(Inner::X));\n",
+            "    }\n",
+            "    Err(Outer::V(Inner::Y))\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_bare_inner_head_beside_a_mapper_is_reported_as_data_of_its_target() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::A`] if bad.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Outer::V`].\n",
+            "pub fn head(n: usize) -> Result<u32, Outer> {\n",
+            "    load(n).map_err(|_| Outer::V(Inner::A))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Inner::A`] names data of [`Outer::V`], which is the head of the error \
+                 that `head` builds; remove the bullet",
+            ]
+        );
+    }
+
+    #[test]
+    fn closure_errors_mapped_by_the_call_are_named_by_their_outermost_constructor() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Error::A`], if x.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`retry`]'s errors, as [`Error::A`].\n",
+            "pub fn closure() -> Result<(), Error> {\n",
+            "    retry(|| Err(Outer::V(Inner::X))).map_err(Error::A)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Inner::X`] names data of [`Outer::V`], which is the head of the error \
+                 that `closure` builds; remove the bullet",
+                "13:14: `closure` returns [`Outer::V`] directly, mapped into [`Error::A`], but \
+                 `Returned directly` has no bullet for it; add \"* [`Outer::V`], as [`Error::A`], \
+                 if ...\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "[`Inner::X`], as [`Error::A`], if x.",
+                "[`Outer::V`], as [`Error::A`], if x."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn constructor_calls_and_struct_literals_are_heads_whatever_their_arguments() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Detail`], as [`Outer::V`], if x.\n",
+            "/// * [`Outer::S`] if y.\n",
+            "/// * [`Status`] if z.\n",
+            "pub fn ctor(c: bool, d: bool) -> Result<u32, Outer> {\n",
+            "    if c {\n",
+            "        return Err(Outer::V(Detail::new(1)));\n",
+            "    }\n",
+            "    if d {\n",
+            "        return Err(Status::internal(Inner::X));\n",
+            "    }\n",
+            "    Err(Outer::S { cause: Inner::X })\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `ctor` returns [`Outer::V`] directly without converting it, but its bullet \
+                 names [`Detail`] and says \", as [`Outer::V`]\"; name the error by its outermost \
+                 constructor, as \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn error_factories_build_the_outermost_variant() {
+        let source_text = concat!(
+            "/// Checks.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer::V`], if `opt` is empty.\n",
+            "fn check(opt: Option<u32>) -> Result<u32, Outer> {\n",
+            "    let wrapped = || Outer::V(Inner::X);\n",
+            "    opt.ok_or_else(wrapped)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `check` returns [`Outer::V`] directly without converting it, but its bullet \
+                 names [`Inner::X`] and says \", as [`Outer::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`Outer::V`] if ...\"",
+            ]
+        );
+        assert_eq!(
+            checked(&source_text.replace(
+                "[`Inner::X`], as [`Outer::V`], if `opt` is empty.",
+                "[`Outer::V`] if `opt` is empty."
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn explicit_conversions_paired_inner_heads_join_errors_and_mappers_are_unchanged() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer`], if x.\n",
+            "pub fn from() -> Result<u32, Outer> {\n",
+            "    Err(Outer::from(Inner::X))\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`], as [`Box`], if x.\n",
+            "pub fn boxed() -> Result<u32, Box<dyn std::error::Error>> {\n",
+            "    Err(Box::new(Outer::V(Inner::X)))\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`tokio::task::JoinError`], as [`Outer::V`], if the task panics.\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`work`]'s errors.\n",
+            "pub async fn join() -> Result<u32, Outer> {\n",
+            "    let handle = tokio::spawn(work());\n",
+            "    handle.await.map_err(|_| Outer::V(Inner::X))?\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Outer::V`].\n",
+            "pub fn mapped(n: usize) -> Result<u32, Outer> {\n",
+            "    load(n).map_err(|_| Outer::V(Inner::A))\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`] if x.\n",
+            "/// * [`Inner::X`] if y.\n",
+            "pub fn both(c: bool) -> Result<u32, Outer> {\n",
+            "    if c {\n",
+            "        return Err(Inner::X.into());\n",
+            "    }\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "57:1: `both` returns [`Inner::X`] directly, converted into [`Outer`], but its \
+                 bullet has no `as` clause; write \"* [`Inner::X`], as [`Outer`], if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn builder_helpers_build_the_outermost_variant() {
+        let source_text = concat!(
+            "fn invalid() -> Outer {\n",
+            "    Outer::V(Inner::X)\n",
+            "}\n",
+            "\n",
+            "/// Helps.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::V`] if x.\n",
+            "fn helped() -> Result<(), Outer> {\n",
+            "    Err(invalid())\n",
+            "}\n",
+            "\n",
+            "/// Helps.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer::V`], if x.\n",
+            "fn helped_old() -> Result<(), Outer> {\n",
+            "    Err(invalid())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "22:1: `helped_old` returns [`Outer::V`] directly without converting it, but its \
+                 bullet names [`Inner::X`] and says \", as [`Outer::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn mapper_targets_and_err_arms_are_named_by_the_outermost_variant() {
+        let source_text = concat!(
+            "/// Converts the length.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`u32::try_from`]'s errors, as [`Detail`].\n",
+            "pub fn wire_length(n: usize) -> Result<u32, WireError> {\n",
+            "    u32::try_from(n).map_err(|e| WireError::Overflow(Detail::new(e)))\n",
+            "}\n",
+            "\n",
+            "/// Maps.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`load`]'s errors, as [`Outer::V`].\n",
+            "fn arm() -> Result<u32, Outer> {\n",
+            "    match load() {\n",
+            "        Ok(v) => Ok(v),\n",
+            "        Err(e) => Err(Outer::V(Detail::new(e))),\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `wire_length` maps errors from `u32::try_from` into \
+                 [`WireError::Overflow`], but its bullet says \", as [`Detail`]\"; write \"* \
+                 [`u32::try_from`]'s errors, as [`WireError::Overflow`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inner_first_bullet_naming_two_built_variants_is_reported_for_each() {
+        let source_text = concat!(
+            "/// Picks.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer::A`] or [`Outer::B`], if x.\n",
+            "fn pick(a: bool) -> Result<(), Outer> {\n",
+            "    if a {\n",
+            "        return Err(Outer::A(Inner::X));\n",
+            "    }\n",
+            "    Err(Outer::B(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `pick` returns [`Outer::A`] directly without converting it, but its bullet \
+                 names [`Inner::X`] and says \", as [`Outer::A`] or [`Outer::B`]\"; name the \
+                 error by its outermost constructor, as \"* [`Outer::A`] if ...\"",
+                "7:1: `pick` returns [`Outer::B`] directly without converting it, but its bullet \
+                 names [`Inner::X`] and says \", as [`Outer::A`] or [`Outer::B`]\"; name the \
+                 error by its outermost constructor, as \"* [`Outer::B`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inner_first_bullet_under_forwarded_from_calls_is_only_misplaced() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer::V`], if x.\n",
+            "pub fn subject() -> Result<(), Outer> {\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Inner::X`] documents an error rather than a forwarded call; move it to \
+                 `Returned directly`",
+                "9:5: `subject` returns [`Outer::V`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_malformed_inner_first_bullet_gets_only_its_format_finding() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer::V`] or `Other`, if x.\n",
+            "pub fn subject() -> Result<(), Outer> {\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: name each `as` target with an intra-doc link, such as \", as \
+                 [`Error::Sql`]\"",
+                "9:5: `subject` returns [`Outer::V`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inner_first_bullet_paired_with_another_error_documents_it() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer::V`], if x.\n",
+            "pub fn subject(c: bool) -> Result<(), Outer> {\n",
+            "    if c {\n",
+            "        return Err(Inner::X.into());\n",
+            "    }\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:5: `subject` returns [`Outer::V`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bullet_for_a_helper_error_is_not_inner_first() {
+        let source_text = concat!(
+            "fn db_error() -> db::Error {\n",
+            "    make()\n",
+            "}\n",
+            "\n",
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`db::Error::Io`], as [`Outer::V`], if x.\n",
+            "/// * [`Outer::V`] if y.\n",
+            "pub fn subject(c: bool) -> Result<(), db::Error> {\n",
+            "    if c {\n",
+            "        return Err(db_error());\n",
+            "    }\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_head_paired_with_a_mapped_target_is_not_inner_first() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::A`], as [`Outer::V`], if x.\n",
+            "pub fn subject() -> Result<(), Outer> {\n",
+            "    load().map_err(|_| Error::A)?;\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`Error::A`] is what `subject` maps `load`'s errors into; replace the \
+                 bullet with \"* [`load`]'s errors, as [`Error::A`].\" under `Forwarded from \
+                 calls`",
+                "10:5: `subject` returns [`Outer::V`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_head_naming_a_forwarded_function_is_not_inner_first() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`load`], as [`Outer::V`], if x.\n",
+            "pub fn subject() -> Result<(), Outer> {\n",
+            "    load()?;\n",
+            "    Err(Outer::V(Inner::X))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: [`load`] names a function whose errors `subject` forwards rather than an \
+                 error; replace the bullet with \"* [`load`]'s errors.\" under `Forwarded from \
+                 calls`",
+                "10:5: `subject` returns [`Outer::V`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inner_first_bullet_under_a_conversion_into_an_unknown_type_gets_a_placeholder() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Mid::W`], if x.\n",
+            "pub fn subject() -> DbResult<()> {\n",
+            "    Err(Mid::W(Inner::X).into())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `subject` returns [`Mid::W`] directly, converted into an error type that \
+                 `errors-doc` can't name, but its bullet names [`Inner::X`] and says \", as \
+                 [`Mid::W`]\"; name the error by its outermost constructor, as \"* [`Mid::W`], as \
+                 [..], if ...\", naming what the errors become in place of `[..]`",
+            ]
+        );
+    }
+
+    #[test]
+    fn two_inner_first_bullets_for_one_variant_are_each_reported() {
+        let source_text = concat!(
+            "/// Does.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Inner::X`], as [`Outer::V`], if x.\n",
+            "/// * [`Inner::Y`], as [`Outer::V`], if y.\n",
+            "pub fn subject(c: bool) -> Result<(), Outer> {\n",
+            "    if c {\n",
+            "        return Err(Outer::V(Inner::X));\n",
+            "    }\n",
+            "    Err(Outer::V(Inner::Y))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "7:1: `subject` returns [`Outer::V`] directly without converting it, but its \
+                 bullet names [`Inner::X`] and says \", as [`Outer::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`Outer::V`] if ...\"",
+                "8:1: `subject` returns [`Outer::V`] directly without converting it, but its \
+                 bullet names [`Inner::Y`] and says \", as [`Outer::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inner_head_beside_the_outer_one_is_reported_as_data() {
+        let body =
+            "    if empty {\n        return Err(Outer::State(Inner::Missing));\n    }\n    Ok(())";
+        assert_eq!(
+            checked(&loader(
+                &STATE_BULLETS,
+                &[],
+                "empty: bool",
+                "Result<(), Outer>",
+                body
+            )),
+            [INNER_MISSING_DATA]
+        );
+        assert_eq!(
+            checked(&loader(
+                &STATE_BULLETS[1..],
+                &[],
+                "empty: bool",
+                "Result<(), Outer>",
+                body
+            )),
+            [
+                "7:1: [`Inner::Missing`] names data of [`Outer::State`], which is the head of the \
+                 error that `load` builds; remove the bullet",
+                "10:16: `load` returns [`Outer::State`] directly, but `Returned directly` has no \
+                 bullet for it; add \"* [`Outer::State`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn data_is_reported_at_every_position_that_builds_an_error() {
+        for body in [
+            "    let _ = (empty, x);\n    Err(Outer::State(Inner::Missing))",
+            "    if empty {\n        Err(Outer::State(Inner::Missing))?;\n    }\n    Ok(())",
+            "    match load_it(1) {\n        Ok(_) => Ok(()),\n        Err(_) => \
+             Err(Outer::State(Inner::Missing)),\n    }",
+            "    x.ok_or(Outer::State(Inner::Missing))?;\n    Ok(())",
+            "    x.ok_or_else(|| Outer::State(Inner::Missing))?;\n    Ok(())",
+            "    let make = || Outer::State(Inner::Missing);\n    x.ok_or_else(make)?;\n    Ok(())",
+            "    let make = || Outer::State(Inner::Missing);\n    if empty {\n        return \
+             Err(make());\n    }\n    Ok(())",
+            "    let error = Outer::State(Inner::Missing);\n    if empty {\n        return \
+             Err(error);\n    }\n    Ok(())",
+            "    async { Err(Outer::State(Inner::Missing)) }.await?;\n    Ok(())",
+        ] {
+            assert_eq!(
+                checked(&loader(
+                    &STATE_BULLETS,
+                    &[],
+                    "empty: bool, x: Option<u8>",
+                    "Result<(), Outer>",
+                    body
+                )),
+                [INNER_MISSING_DATA],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_is_named_by_the_outermost_constructor_and_matched_by_prefix() {
+        let source_text = concat!(
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Outer::S`] if s.\n",
+            "/// * [`Inner::Missing`] if s.\n",
+            "pub fn literal() -> Result<(), Outer> {\n",
+            "    Err(Outer::S { cause: Inner::Missing })\n",
+            "}\n",
+            "\n",
+            "/// Loads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Wire::A`] if a.\n",
+            "/// * [`Outer::State`] if b.\n",
+            "/// * [`Inner::Missing`] if c.\n",
+            "/// * [`Inner`] if d.\n",
+            "pub fn deep() -> Result<(), Wire> {\n",
+            "    Err(Wire::A(Outer::State(Inner::Missing)))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: [`Inner::Missing`] names data of [`Outer::S`], which is the head of the \
+                 error that `literal` builds; remove the bullet",
+                "20:1: [`Outer::State`] names data of [`Wire::A`], which is the head of the error \
+                 that `deep` builds; remove the bullet",
+                "21:1: [`Inner::Missing`] names data of [`Wire::A`], which is the head of the \
+                 error that `deep` builds; remove the bullet",
+                "22:1: [`Inner`] names data of [`Wire::A`], which is the head of the error that \
+                 `deep` builds; remove the bullet",
+            ]
+        );
+    }
+
+    #[test]
+    fn data_of_an_error_the_fn_builds_inside_another_constructor_is_reported() {
+        assert_eq!(
+            checked(&loader(
+                &STATE_BULLETS,
+                &[],
+                "empty: bool",
+                "Result<(), Outer>",
+                "    let _w = Wrap::W(Outer::State(Inner::Missing));\n    if empty {\n        \
+                 return Err(Outer::State(Inner::Missing));\n    }\n    Ok(())"
+            )),
+            [INNER_MISSING_DATA]
+        );
+    }
+
+    #[test]
+    fn data_is_read_through_the_value_positions_of_an_error() {
+        for body in [
+            "    Err(Outer::State(Box::new(Inner::Missing)))",
+            "    Err(Outer::State(if empty { Inner::Missing } else { Inner::Other }))",
+            "    Err(Outer::State(Some(Inner::Missing.clone())))",
+            "    Err(Outer::State(match empty { true => &Inner::Missing, false => &Inner::Other \
+             }))",
+            "    Err(Outer::State({ unsafe { Inner::Missing } }))",
+        ] {
+            assert_eq!(
+                checked(&loader(
+                    &STATE_BULLETS,
+                    &[],
+                    "empty: bool",
+                    "Result<(), Outer>",
+                    body
+                )),
+                [INNER_MISSING_DATA],
+                "{body}"
+            );
+        }
+        assert_eq!(
+            checked(&loader(
+                &["[`Outer::State`], as [`Error`], if x.", STATE_BULLETS[1]],
+                &[],
+                "empty: bool",
+                "Result<(), Error>",
+                "    Err(Outer::State(Inner::Missing).into())"
+            )),
+            [INNER_MISSING_DATA]
+        );
+    }
+
+    #[test]
+    fn data_of_a_constructor_fn_or_a_respelled_error_names_the_error() {
+        let source_text = concat!(
+            "/// Reads.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`std::io::Error`] if closed.\n",
+            "/// * [`Inner::Missing`] if closed.\n",
+            "pub fn read() -> std::io::Result<u8> {\n",
+            "    Err(std::io::Error::other(Inner::Missing))\n",
+            "}\n",
+            "\n",
+            "/// Evicts.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Returned directly\n",
+            "///\n",
+            "/// * [`Error::Cache`] if x.\n",
+            "/// * [`InternalError::X`] if x.\n",
+            "pub fn evict() -> Result<u32, Error> {\n",
+            "    Err(CacheError::Internal(InternalError::X).into())\n",
+            "}\n",
+            "\n",
+            "/// Errors.\n",
+            "pub enum Error {\n",
+            "    /// Cache.\n",
+            "    Cache(#[from] CacheError),\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: [`Inner::Missing`] names data of [`std::io::Error`], which is the head of \
+                 the error that `read` builds; remove the bullet",
+                "20:1: [`InternalError::X`] names data of [`Error::Cache`], which is the head of \
+                 the error that `evict` builds; remove the bullet",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_written_where_it_may_be_an_error_keeps_its_head() {
+        for body in [
+            "    stash(Inner::Missing);\n    if empty {\n        return \
+             Err(Outer::State(Inner::Missing));\n    }\n    Ok(())",
+            "    Err(Outer::State(pick(Inner::Missing)))",
+            "    let cause = if empty { Inner::Missing } else { Inner::Other };\n    \
+             Err(Outer::State(cause))",
+            "    Err(Outer::State(xs.iter().map(|_| Inner::Missing).count()))",
+            "    Err(Outer::State(Inner::Missing + 1))",
+        ] {
+            assert_eq!(
+                checked(&loader(
+                    &STATE_BULLETS,
+                    &[],
+                    "empty: bool, xs: &[u8]",
+                    "Result<(), Outer>",
+                    body
+                )),
+                Vec::<String>::new(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_built_in_the_arguments_by_its_own_route_keeps_its_head() {
+        let bullets = ["[`Outer::N`] if n.", "[`Outer::Plain`] if missing."];
+        for (body, calls) in [
+            ("    Err(Outer::N(x.ok_or(Outer::Plain)?))", &[][..]),
+            (
+                "    Err(Outer::N(match x { Some(v) => v, None => return Err(Outer::Plain) }))",
+                &[],
+            ),
+            (
+                "    Err(Outer::N(items.iter().map(|_| \
+                 Err(Outer::Plain)).collect::<Result<Vec<u8>, Outer>>()?[0]))",
+                &[],
+            ),
+            ("    Err(Outer::N({ my_bail!(Outer::Plain); 1 }))", &[]),
+            (
+                "    Err(Outer::N(pick(Outer::Plain)?))",
+                &["[`pick`]'s errors."],
+            ),
+        ] {
+            assert_eq!(
+                checked(&loader(
+                    &bullets,
+                    calls,
+                    "x: Option<u8>, items: &[u8]",
+                    "Result<(), Outer>",
+                    body
+                )),
+                Vec::<String>::new(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_of_a_constructor_that_is_no_error_of_the_fn_keeps_its_head() {
+        for (bullet, body, calls) in [
+            (
+                "[`Inner::Missing`] if c.",
+                "    stash(Outer::State(Inner::Missing));\n    Ok(n)",
+                &[][..],
+            ),
+            (
+                "[`Inner::Missing`] if c.",
+                "    let _p = Poll::Ready(Err::<(), Inner>(Inner::Missing));\n    Ok(n)",
+                &[],
+            ),
+            (
+                "[`Inner::Missing`] if c.",
+                "    let _t = spawn(async move { Err::<(), Outer>(Outer::State(Inner::Missing)) \
+                 });\n    Ok(n)",
+                &[],
+            ),
+            (
+                "[`Outer::Closed`] if c.",
+                "    let mut result = Ok(n);\n    if n == 0 {\n        result = \
+                 Err(Outer::Closed);\n    }\n    result",
+                &[],
+            ),
+            (
+                "[`Outer::Closed`] if c.",
+                "    let result = loop {\n        if n == 0 {\n            break \
+                 Err(Outer::Closed);\n        }\n        break Ok(n);\n    };\n    result",
+                &[],
+            ),
+            (
+                "[`Outer::Closed`] if c.",
+                "    let flow = ControlFlow::Break(Outer::Closed);\n    finish(flow, n)",
+                &["[`finish`]'s errors."],
+            ),
+            (
+                "[`Outer::Closed`] if c.",
+                "    items.iter().map(|_| Err(Outer::Closed)).collect::<Result<Vec<u8>, \
+                 Outer>>()?;\n    Ok(n)",
+                &[],
+            ),
+            (
+                "[`Outer::Closed`] if c.",
+                "    my_bail!(Outer::Closed);\n    Ok(n)",
+                &[],
+            ),
+        ] {
+            assert_eq!(
+                checked(&loader(
+                    &[bullet],
+                    calls,
+                    "n: u8, items: &[u8]",
+                    "Result<u8, Outer>",
+                    body
+                )),
+                Vec::<String>::new(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn unmentioned_and_inner_first_heads_keep_their_findings() {
+        assert_eq!(
+            checked(&loader(
+                &[STATE_BULLETS[0], "[`Inner::Other`] if something else."],
+                &[],
+                "empty: bool",
+                "Result<(), Outer>",
+                "    if empty {\n        return Err(Outer::State(Inner::Missing));\n    }\n    \
+                 Ok(())"
+            )),
+            [
+                "8:1: [`Inner::Other`] is documented under `Returned directly`, but `load` never \
+                 returns it directly; remove the bullet, or document the call that returns it \
+                 under `Forwarded from calls`",
+            ]
+        );
+        assert_eq!(
+            checked(&loader(
+                &["[`Inner::X`], as [`Outer::V`], if x."],
+                &[],
+                "",
+                "Result<u32, Outer>",
+                "    Err(Outer::V(Inner::X))"
+            )),
+            [
+                "7:1: `load` returns [`Outer::V`] directly without converting it, but its bullet \
+                 names [`Inner::X`] and says \", as [`Outer::V`]\"; name the error by its \
+                 outermost constructor, as \"* [`Outer::V`] if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn data_names_the_outermost_built_error_of_its_first_mention() {
+        let bullets = [
+            "[`Outer::V`] if v.",
+            "[`Outer::W`] if w.",
+            "[`Inner::X`] if x.",
+        ];
+        for (body, error) in [
+            (
+                "    if c {\n        return Err(Outer::V(Inner::X));\n    }\n    \
+                 Err(Outer::W(Inner::X))",
+                "Outer::V",
+            ),
+            (
+                "    if c {\n        return Err(Outer::W(Inner::X));\n    }\n    \
+                 Err(Outer::V(Inner::X))",
+                "Outer::W",
+            ),
+            (
+                "    if c {\n        return Err(Outer::V(Outer::W(Inner::X)));\n    }\n    \
+                 Err(Outer::W(Inner::Y))",
+                "Outer::V",
+            ),
+        ] {
+            assert_eq!(
+                checked(&loader(&bullets, &[], "c: bool", "Result<(), Outer>", body)),
+                [format!(
+                    "9:1: [`Inner::X`] names data of [`{error}`], which is the head of the error \
+                     that `load` builds; remove the bullet"
+                )],
+                "{body}"
+            );
+        }
     }
 }

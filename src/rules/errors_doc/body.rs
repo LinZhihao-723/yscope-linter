@@ -48,8 +48,14 @@ pub struct BodyFacts {
     /// depth of the body, in source order with one site per position.
     pub opaque_sites: Vec<OpaqueSite>,
 
-    /// Every path, method name and macro identifier the body mentions, including inside closures.
+    /// Every path, method name and macro identifier the body mentions, including inside closures,
+    /// other than the paths in [`Self::data_mentions`].
     pub mentions: HashSet<SymbolPath>,
+
+    /// The paths that the body writes as data of a constructor, in the value of an argument or a
+    /// field of a variant, a constructor call or a struct literal, including inside closures, in
+    /// source order, one per position, as [`BodyScanner::record_constructor_data`] finds them.
+    pub data_mentions: Vec<DataMention>,
 
     /// The callees whose errors leave a closure or an async block of the body, which would be
     /// obligations if they left the fn, the callees of possibly recursive calls, which trait impl
@@ -89,6 +95,18 @@ impl BodyFacts {
             .iter()
             .any(|opaque_site| opaque_site.nested_scope.is_none())
     }
+}
+
+/// A path that the body writes as data of a constructor, such as `Inner::X` in
+/// `Outer::V(Inner::X)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataMention {
+    /// The path, spelled as [`BodyFacts::mentions`] would hold it if it weren't data.
+    pub path: SymbolPath,
+
+    /// The primary spellings of the constructors whose data holds the path, outermost first, never
+    /// empty, such as `Outer::V` and `Mid::W` for `Inner::X` in `Outer::V(Mid::W(Inner::X))`.
+    pub constructors: Vec<SymbolPath>,
 }
 
 /// An error site whose source the scan can't name, such as `res?` on a variable or `Err(e)` of a
@@ -208,6 +226,21 @@ impl ObligationKind {
 
     /// # Returns
     ///
+    /// The errors that the fn builds for the obligation: the error of a `Direct` and the errors it
+    /// is mapped [`Mapping::Into`], and the errors of an `Either`.
+    pub fn built_errors(&self) -> impl Iterator<Item = &Spellings> {
+        let mapped_errors: &[Spellings] = match self {
+            Self::Direct {
+                mapping: Mapping::Into { errors },
+                ..
+            } => errors,
+            _ => &[],
+        };
+        self.errors().iter().chain(mapped_errors)
+    }
+
+    /// # Returns
+    ///
     /// The callee of any kind but a `Direct` or a `HelperError`, or [`None`] for those, whose
     /// helpers can't fail.
     pub const fn callee(&self) -> Option<&CalleeSpellings> {
@@ -243,8 +276,8 @@ pub enum Mapping {
 
 /// The paths that may document one error or callee.
 ///
-/// * A variant wrapped in another one, such as `CacheError::Internal(InternalError::X)`, is spelled
-///   as the inner variant first and the wrapping one second, which is also its wrapper.
+/// * A variant, also one built around other values, such as
+///   `CacheError::Internal(InternalError::X)`, is spelled as itself.
 /// * A constructor call `T::new_thing(..)` is spelled `T` and `T::NewThing`.
 /// * A method at the end of a builder chain, such as `find(..).with_options(..)`, is spelled as the
 ///   last method first and the earlier calls of the chain after it.
@@ -255,10 +288,6 @@ pub struct Spellings {
     /// The type of the error value, such as `ProtocolError` for
     /// `ProtocolError::MalformedFrame(..)`, if the expression that built it names it.
     error_type: Option<SymbolPath>,
-
-    /// The outermost variant that the error is wrapped in, such as `CacheError::Internal` for
-    /// `CacheError::Internal(InternalError::X)`, if any.
-    wrapper: Option<SymbolPath>,
 
     /// The primary spelling from before a `From` conversion of the file respelled the error, such
     /// as `DbError::Corrupted` for `DbError::Corrupted.into()` respelled as `Error::Db`, if one
@@ -283,26 +312,6 @@ impl Spellings {
 
     /// # Returns
     ///
-    /// The spellings that name the error as a mapper's target: the outermost variant that the error
-    /// is wrapped in and the spellings after it, or every spelling if it isn't wrapped.
-    pub fn target_paths(&self) -> &[SymbolPath] {
-        let wrapper_index = self
-            .wrapper
-            .as_ref()
-            .and_then(|wrapper| self.paths.iter().position(|path| path == wrapper))
-            .unwrap_or_default();
-        &self.paths[wrapper_index..]
-    }
-
-    /// # Returns
-    ///
-    /// The outermost variant that the error is wrapped in, if any.
-    pub const fn wrapper(&self) -> Option<&SymbolPath> {
-        self.wrapper.as_ref()
-    }
-
-    /// # Returns
-    ///
     /// The primary spelling of the error before a `From` conversion of the file respelled it, if
     /// one did.
     pub const fn converted_from(&self) -> Option<&SymbolPath> {
@@ -318,7 +327,6 @@ impl Spellings {
         Self {
             paths: vec![primary],
             error_type,
-            wrapper: None,
             converted_from: None,
         }
     }
@@ -455,7 +463,6 @@ impl CalleeSpellings {
         Spellings {
             paths,
             error_type: None,
-            wrapper: None,
             converted_from: None,
         }
     }
@@ -511,6 +518,8 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         in_place_try_exit_origins: HashMap::new(),
         block_replaced_bindings: Vec::new(),
         fn_path_binding_calls: BTreeMap::new(),
+        data_constructors: HashMap::new(),
+        data_mentions: BTreeMap::new(),
         facts: BodyFacts::default(),
     };
     if let Some(block) = fn_item.block {
@@ -539,6 +548,7 @@ pub fn scan<'ast>(fn_item: &FnItem<'ast>, file_index: &FileIndex<'ast>) -> BodyF
         .map(|recorded_site| recorded_site.opaque_site)
         .collect();
     facts.fn_path_binding_calls = body_scanner.fn_path_binding_calls.into_values().collect();
+    facts.data_mentions = body_scanner.data_mentions.into_values().collect();
     facts
 }
 
@@ -1415,6 +1425,15 @@ struct BodyScanner<'context, 'ast> {
     /// The calls of the names of [`Self::fn_path_bindings`], by the position of the name.
     fn_path_binding_calls: BTreeMap<Position, FnPathBindingCall>,
 
+    /// The constructors whose data holds each path written in a value position of their arguments
+    /// or fields, outermost first, by the position of the path, as
+    /// [`Self::record_constructor_data`] finds them.
+    data_constructors: HashMap<Position, Vec<SymbolPath>>,
+
+    /// The data mentions, by the position of their path, which [`BodyFacts::data_mentions`] holds
+    /// in source order.
+    data_mentions: BTreeMap<Position, DataMention>,
+
     facts: BodyFacts,
 }
 
@@ -2077,7 +2096,6 @@ impl<'ast> BodyScanner<'_, 'ast> {
         let respelled = Spellings {
             paths,
             error_type: Some(own_error_type.clone()),
-            wrapper: error.wrapper,
             converted_from,
         };
         (respelled, true)
@@ -4564,7 +4582,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 syn::Expr::Path(expr_path) => self
                     .symbol(&expr_path.path)
                     .map_or_else(ErrorSet::unknown, |path| {
-                        self.classify_constructor(path, &call.args, mode)
+                        self.classify_constructor(&path, mode)
                     }),
                 _ => ErrorSet::unknown(),
             },
@@ -4586,13 +4604,9 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 }
             }
             syn::Expr::MethodCall(_) => ErrorSet::unknown(),
-            syn::Expr::Struct(expr_struct) => {
-                self.symbol(&expr_struct.path)
-                    .map_or_else(ErrorSet::unknown, |path| {
-                        let error_type = path.parent();
-                        ErrorSet::single(Spellings::of_error(path, error_type))
-                    })
-            }
+            syn::Expr::Struct(expr_struct) => self
+                .struct_literal_spellings(expr_struct)
+                .map_or_else(ErrorSet::unknown, ErrorSet::single),
             syn::Expr::Macro(expr_macro) if is_anyhow_constructor(&expr_macro.mac) => {
                 ErrorSet::single(anyhow_error_spellings())
             }
@@ -4623,58 +4637,214 @@ impl<'ast> BodyScanner<'_, 'ast> {
         blocks::tail(block).map_or_else(ErrorSet::default, |tail| self.classify_error(tail, mode))
     }
 
-    /// Classifies a call to `path` with `args`, an error constructor or a helper:
+    /// Classifies a call to `path`, an error constructor or a helper:
     ///
-    /// * An upper camel case last segment is that tuple variant. If its only argument is itself a
-    ///   variant, the inner variant is the primary spelling and the tuple variant an alternative
-    ///   and its wrapper.
-    /// * `T::ctor` with an upper camel case `T` other than a name of `Self` is the type `T`, with
-    ///   `T::Ctor` in upper camel case and `T::ctor` itself as alternative spellings.
+    /// * A constructor, as [`Self::constructor_spellings`] decides, is the error it spells,
+    ///   whatever its arguments are.
+    /// * `Ok`, `Some` and `Err` are no error.
     /// * Anything else is a helper, resolved as [`Self::resolve_helper`] does with `mode`.
     ///
     /// # Returns
     ///
     /// The errors the call can evaluate to.
-    fn classify_constructor(
-        &self,
-        path: SymbolPath,
-        args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
-        mode: HelperMode,
-    ) -> ErrorSet {
-        if is_upper_camel_case(path.last()) {
-            if matches!(path.last(), "Ok" | "Some" | "Err") {
-                return ErrorSet::default();
-            }
-            let error_type = path.parent();
-            let inner = only_argument(args).map_or_else(ErrorSet::default, |arg| {
-                self.classify_error(arg, HelperMode::Off)
-            });
-            let Some(inner_errors) = inner.into_resolved_errors() else {
-                return ErrorSet::single(Spellings::of_error(path, error_type));
-            };
-            let mut error_set = ErrorSet::default();
-            for mut error in inner_errors {
-                error.push(path.clone());
-                error.error_type.clone_from(&error_type);
-                error.wrapper = Some(path.clone());
-                error_set.union(ErrorSet::single(error));
-            }
-            return error_set;
-        }
-        if self.is_type_constructor_path(&path)
-            && let Some(qualifier) = path.qualifier()
-            && let Some(type_path) = path.parent()
-        {
-            let mut spellings = Spellings::of_error(type_path.clone(), Some(type_path));
-            if let Some(variant_path) =
-                SymbolPath::parse(&format!("{qualifier}::{}", upper_camel_case(path.last())))
-            {
-                spellings.push(variant_path);
-            }
-            spellings.push(path);
+    fn classify_constructor(&self, path: &SymbolPath, mode: HelperMode) -> ErrorSet {
+        if let Some(spellings) = self.constructor_spellings(path) {
             return ErrorSet::single(spellings);
         }
-        self.resolve_helper(&path, mode)
+        if is_transparent_wrapper(path) {
+            return ErrorSet::default();
+        }
+        self.resolve_helper(path, mode)
+    }
+
+    /// Spells a call to `path` if it calls a constructor:
+    ///
+    /// * An upper camel case last segment other than `Ok`, `Some` and `Err` is that tuple variant.
+    /// * `T::ctor` with an upper camel case `T` other than a name of `Self` is the type `T`, with
+    ///   `T::Ctor` in upper camel case and `T::ctor` itself as alternative spellings.
+    ///
+    /// # Returns
+    ///
+    /// The spellings of the value the call builds, or [`None`] if `path` is no constructor.
+    fn constructor_spellings(&self, path: &SymbolPath) -> Option<Spellings> {
+        if is_upper_camel_case(path.last()) {
+            if is_transparent_wrapper(path) {
+                return None;
+            }
+            return Some(Spellings::of_error(path.clone(), path.parent()));
+        }
+        if !self.is_type_constructor_path(path) {
+            return None;
+        }
+        let qualifier = path.qualifier()?;
+        let type_path = path.parent()?;
+        let mut spellings = Spellings::of_error(type_path.clone(), Some(type_path));
+        if let Some(variant_path) =
+            SymbolPath::parse(&format!("{qualifier}::{}", upper_camel_case(path.last())))
+        {
+            spellings.push(variant_path);
+        }
+        spellings.push(path.clone());
+        Some(spellings)
+    }
+
+    /// # Returns
+    ///
+    /// The spellings of the value that `expr_struct` builds, or [`None`] if nothing is left of its
+    /// path.
+    fn struct_literal_spellings(&self, expr_struct: &syn::ExprStruct) -> Option<Spellings> {
+        let path = self.symbol(&expr_struct.path)?;
+        let error_type = path.parent();
+        Some(Spellings::of_error(path, error_type))
+    }
+
+    /// # Returns
+    ///
+    /// The path of `call` and the spellings of the value it builds, if it calls a constructor, as
+    /// [`Self::constructor_spellings`] decides, and isn't a conversion that [`conversion_operand`]
+    /// peels, such as `Box::new(x)`.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'call` - The lifetime of the call.
+    fn constructor_call<'call>(
+        &self,
+        call: &'call syn::ExprCall,
+    ) -> Option<(&'call syn::Path, Spellings)> {
+        if conversion_call_operand(call).is_some() {
+            return None;
+        }
+        let syn::Expr::Path(expr_path) = peel_parens(&call.func) else {
+            return None;
+        };
+        let spellings = self.constructor_spellings(&self.symbol(&expr_path.path)?)?;
+        Some((&expr_path.path, spellings))
+    }
+
+    /// Records the position of each path that `expr` holds as data of `constructors`, the
+    /// constructors whose arguments or fields `expr` is in, outermost first, in
+    /// [`Self::data_constructors`]. Only the positions whose value is `expr`'s value are followed,
+    /// as [`Self::classify_error`] reads them:
+    ///
+    /// * A path is data.
+    /// * A constructor call or a struct literal is data, and its arguments or fields are data of it
+    ///   too.
+    /// * Conversions, references, `Ok`, `Some` and `Err`, an argument-less `.clone()`, and the
+    ///   tails of blocks, `if` branches and `match` arms are followed to their value.
+    /// * Anything else holds no data, such as a helper or a method call, a macro, a closure, an
+    ///   async block, `?`, `return`, an operator, or a block's statements: the value of a path
+    ///   written there may still be an error.
+    fn record_constructor_data(&mut self, expr: &syn::Expr, constructors: &mut Vec<SymbolPath>) {
+        match peel_conversions(expr) {
+            syn::Expr::Reference(expr_reference) => {
+                self.record_constructor_data(&expr_reference.expr, constructors);
+            }
+            syn::Expr::Path(expr_path) => {
+                self.data_constructors
+                    .entry(path_position(&expr_path.path))
+                    .or_insert_with(|| constructors.clone());
+            }
+            syn::Expr::Call(call) => {
+                if let Some((path, spellings)) = self.constructor_call(call) {
+                    self.data_constructors
+                        .entry(path_position(path))
+                        .or_insert_with(|| constructors.clone());
+                    self.record_constructor_args(spellings.primary(), &call.args, constructors);
+                } else if let syn::Expr::Path(expr_path) = peel_parens(&call.func)
+                    && self
+                        .symbol(&expr_path.path)
+                        .is_some_and(|path| is_transparent_wrapper(&path))
+                {
+                    for arg in &call.args {
+                        self.record_constructor_data(arg, constructors);
+                    }
+                }
+            }
+            syn::Expr::Struct(expr_struct) => {
+                if let Some(spellings) = self.struct_literal_spellings(expr_struct) {
+                    self.data_constructors
+                        .entry(path_position(&expr_struct.path))
+                        .or_insert_with(|| constructors.clone());
+                    self.record_constructor_args(
+                        spellings.primary(),
+                        struct_literal_values(expr_struct),
+                        constructors,
+                    );
+                }
+            }
+            syn::Expr::MethodCall(method_call)
+                if method_call.method == "clone" && method_call.args.is_empty() =>
+            {
+                self.record_constructor_data(&method_call.receiver, constructors);
+            }
+            syn::Expr::Block(expr_block) => {
+                self.record_block_constructor_data(&expr_block.block, constructors);
+            }
+            syn::Expr::Unsafe(expr_unsafe) => {
+                self.record_block_constructor_data(&expr_unsafe.block, constructors);
+            }
+            syn::Expr::If(expr_if) => {
+                self.record_block_constructor_data(&expr_if.then_branch, constructors);
+                if let Some((_, else_branch)) = &expr_if.else_branch {
+                    self.record_constructor_data(else_branch, constructors);
+                }
+            }
+            syn::Expr::Match(expr_match) => {
+                for arm in &expr_match.arms {
+                    self.record_constructor_data(&arm.body, constructors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records the paths that `block`'s tail expression holds as data of `constructors`, as
+    /// [`Self::record_constructor_data`] does.
+    fn record_block_constructor_data(
+        &mut self,
+        block: &syn::Block,
+        constructors: &mut Vec<SymbolPath>,
+    ) {
+        if let Some(tail) = blocks::tail(block) {
+            self.record_constructor_data(tail, constructors);
+        }
+    }
+
+    /// Records the paths that `values`, the arguments or fields of the constructor spelled
+    /// `primary`, hold as its data and as data of `constructors`, the constructors around it,
+    /// outermost first, as [`Self::record_constructor_data`] does.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'expr` - The lifetime of the values.
+    fn record_constructor_args<'expr>(
+        &mut self,
+        primary: &SymbolPath,
+        values: impl IntoIterator<Item = &'expr syn::Expr>,
+        constructors: &mut Vec<SymbolPath>,
+    ) {
+        constructors.push(primary.clone());
+        for value in values {
+            self.record_constructor_data(value, constructors);
+        }
+        constructors.pop();
+    }
+
+    /// Records `path`, written at `position`, as a data mention if [`Self::data_constructors`]
+    /// holds the position, and as a mention otherwise.
+    fn record_path_mention(&mut self, path: SymbolPath, position: Position) {
+        match self.data_constructors.get(&position) {
+            Some(constructors) => {
+                let data_mention = DataMention {
+                    path,
+                    constructors: constructors.clone(),
+                };
+                self.data_mentions.entry(position).or_insert(data_mention);
+            }
+            None => {
+                self.facts.mentions.insert(path);
+            }
+        }
     }
 
     /// # Returns
@@ -4935,7 +5105,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
                 {
                     return Mapper::Unknown { description };
                 }
-                self.classify_constructor(path, &syn::punctuated::Punctuated::new(), mode)
+                self.classify_constructor(&path, mode)
                     .into_resolved_errors()
                     .map_or(Mapper::Unknown { description }, |errors| Mapper::Errors {
                         errors,
@@ -6260,11 +6430,7 @@ impl<'ast> BodyScanner<'_, 'ast> {
         }
         Some(ClosureBinding {
             kind: ClosureBindingKind::ConstructorPath,
-            error_set: self.classify_constructor(
-                path,
-                &syn::punctuated::Punctuated::new(),
-                HelperMode::Off,
-            ),
+            error_set: self.classify_constructor(&path, HelperMode::Off),
             tail_callee: self.path_callee(&expr_path.path, false),
             future_tail_callee: self.path_callee(&expr_path.path, true),
         })
@@ -6828,18 +6994,25 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         });
     }
 
-    /// Records the path as a mention.
+    /// Records the path as a mention or a data mention, as [`Self::record_path_mention`] decides.
     fn visit_expr_path(&mut self, expr_path: &'node syn::ExprPath) {
         if let Some(path) = self.symbol(&expr_path.path) {
-            self.facts.mentions.insert(path);
+            self.record_path_mention(path, path_position(&expr_path.path));
         }
         syn::visit::visit_expr_path(self, expr_path);
     }
 
     /// Records a call of a `let` binding of a fn path, as [`Self::fn_path_binding_calls`] holds
-    /// them, and the fn path as a nested callee, and the callable parameters that a spawn call
-    /// hands its task, as [`Self::record_spawned_params`] describes.
+    /// them, and the fn path as a nested callee, the callable parameters that a spawn call hands
+    /// its task, as [`Self::record_spawned_params`] describes, and the data of a constructor call
+    /// that isn't itself data of another constructor, as [`Self::record_constructor_data`]
+    /// describes.
     fn visit_expr_call(&mut self, call: &'node syn::ExprCall) {
+        if let Some((path, spellings)) = self.constructor_call(call)
+            && !self.data_constructors.contains_key(&path_position(path))
+        {
+            self.record_constructor_args(spellings.primary(), &call.args, &mut Vec::new());
+        }
         if let syn::Expr::Path(expr_path) = peel_parens(&call.func)
             && let Some(ident) = expr_path.path.get_ident()
             && let Some(fn_path_binding) = self.fn_path_bindings.get(&ident.to_string())
@@ -6884,9 +7057,20 @@ impl<'node> Visit<'node> for BodyScanner<'_, '_> {
         syn::visit::visit_expr_method_call(self, method_call);
     }
 
+    /// Records the data of the struct literal, unless it is itself data of another constructor, as
+    /// [`Self::record_constructor_data`] describes, and its path as a mention or a data mention, as
+    /// [`Self::record_path_mention`] decides.
     fn visit_expr_struct(&mut self, expr_struct: &'node syn::ExprStruct) {
-        if let Some(path) = self.symbol(&expr_struct.path) {
-            self.facts.mentions.insert(path);
+        if let Some(spellings) = self.struct_literal_spellings(expr_struct) {
+            let position = path_position(&expr_struct.path);
+            if !self.data_constructors.contains_key(&position) {
+                self.record_constructor_args(
+                    spellings.primary(),
+                    struct_literal_values(expr_struct),
+                    &mut Vec::new(),
+                );
+            }
+            self.record_path_mention(spellings.primary().clone(), position);
         }
         syn::visit::visit_expr_struct(self, expr_struct);
     }
@@ -7905,9 +8089,20 @@ fn conversion_operand(expr: &syn::Expr) -> Option<&syn::Expr> {
         {
             Some(&method_call.receiver)
         }
-        syn::Expr::Call(call) if is_conversion_fn(&call.func) => only_argument(&call.args),
+        syn::Expr::Call(call) => conversion_call_operand(call),
         _ => None,
     }
+}
+
+/// # Returns
+///
+/// The converted operand `x` if `call` is `Into::into(x)`, `X::from(x)` or `Box::new(x)`, or
+/// [`None`] otherwise.
+fn conversion_call_operand(call: &syn::ExprCall) -> Option<&syn::Expr> {
+    if !is_conversion_fn(&call.func) {
+        return None;
+    }
+    only_argument(&call.args)
 }
 
 /// # Returns
@@ -8421,6 +8616,31 @@ fn macro_position(mac: &syn::Macro) -> Position {
         || span::start_position(mac.path.span()),
         |segment| span::start_position(segment.ident.span()),
     )
+}
+
+/// # Returns
+///
+/// Whether `path` is `Ok`, `Some` or `Err`, whose value wraps their argument.
+fn is_transparent_wrapper(path: &SymbolPath) -> bool {
+    matches!(path.last(), "Ok" | "Some" | "Err")
+}
+
+/// # Returns
+///
+/// The position of the start of `path`, which keys [`BodyScanner::data_constructors`].
+fn path_position(path: &syn::Path) -> Position {
+    span::start_position(path.span())
+}
+
+/// # Returns
+///
+/// The values of `expr_struct`'s fields, and the base of its `..base` if it has one.
+fn struct_literal_values(expr_struct: &syn::ExprStruct) -> impl Iterator<Item = &syn::Expr> {
+    expr_struct
+        .fields
+        .iter()
+        .map(|field| &field.expr)
+        .chain(expr_struct.rest.as_deref())
 }
 
 /// # Returns
@@ -9087,7 +9307,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_returned_directly_record_explicit_conversions_and_wrappers() {
+    fn errors_returned_directly_record_explicit_conversions_and_outermost_variants() {
         let source_text = subject(
             "if a { return Err(DbError::Corrupted.into()); }\nif b { return Err(Error::A.into()); \
              }\nif c { return Err(Outer::V(Inner::X)); }\nif d { Err(Other::X)?; \
@@ -9098,26 +9318,10 @@ mod tests {
             [
                 "direct DbError::Corrupted as Error",
                 "direct Error::A",
-                "direct Inner::X|Outer::V",
+                "direct Outer::V",
                 "direct Other::X",
                 "direct Other::Y",
             ]
-        );
-        let wrappers: Vec<Option<String>> = facts_of(&source_text)
-            .obligations
-            .iter()
-            .map(|obligation| {
-                obligation
-                    .kind
-                    .errors()
-                    .first()
-                    .and_then(Spellings::wrapper)
-                    .map(ToString::to_string)
-            })
-            .collect();
-        assert_eq!(
-            wrappers,
-            [None, None, Some("Outer::V".to_owned()), None, None]
         );
     }
 
@@ -9363,6 +9567,81 @@ mod tests {
     }
 
     #[test]
+    fn paths_in_value_positions_of_constructors_are_data_mentions() {
+        let facts = facts_of(&subject(
+            "stash(Inner::Y);\nlet _ = Some(Inner::B);\nlet make = || \
+             Outer::State(Inner::G);\nErr(A::V(B::W(C::X), Outer::S { cause: Inner::X, \
+             ..Inner::BASE }, pick(Inner::Z), Error::from(Mid::W(Inner::Q)), \
+             Status::internal(Inner::E), xs.iter().map(|_| Inner::F).count()))",
+        ));
+        let path = |text: &str| SymbolPath::parse(text).expect("valid path");
+        for mention in [
+            "stash",
+            "Inner::Y",
+            "Inner::B",
+            "Outer::State",
+            "A::V",
+            "pick",
+            "Inner::Z",
+            "Error::from",
+            "Inner::F",
+        ] {
+            assert!(
+                facts.mentions.contains(&path(mention)),
+                "mention `{mention}`"
+            );
+        }
+        for data in [
+            "Inner::G",
+            "B::W",
+            "C::X",
+            "Outer::S",
+            "Inner::X",
+            "Inner::BASE",
+            "Mid::W",
+            "Inner::Q",
+            "Inner::E",
+        ] {
+            assert!(!facts.mentions.contains(&path(data)), "data `{data}`");
+        }
+        let data_mentions: Vec<String> = facts
+            .data_mentions
+            .iter()
+            .map(|data_mention| {
+                let constructors: Vec<String> = data_mention
+                    .constructors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                format!("{} [{}]", data_mention.path, constructors.join(", "))
+            })
+            .collect();
+        assert_eq!(
+            data_mentions,
+            [
+                "Inner::G [Outer::State]",
+                "B::W [A::V]",
+                "C::X [A::V, B::W]",
+                "Outer::S [A::V]",
+                "Inner::X [A::V, Outer::S]",
+                "Inner::BASE [A::V, Outer::S]",
+                "Mid::W [A::V]",
+                "Inner::Q [A::V, Mid::W]",
+                "Status::internal [A::V]",
+                "Inner::E [A::V, Status]",
+            ]
+        );
+        let in_place = facts_of(&subject("(|| Err(Outer::State(Inner::G)))()?;\nOk(())"));
+        assert_eq!(
+            in_place.data_mentions,
+            [DataMention {
+                path: path("Inner::G"),
+                constructors: vec![path("Outer::State")],
+            }]
+        );
+    }
+
+    #[test]
     fn patterns_are_not_mentions() {
         let facts = facts_of(&subject("match r { Err(Error::X) => {} _ => {} }\nOk(())"));
         let pattern_path = SymbolPath::parse("Error::X").expect("valid path");
@@ -9395,11 +9674,88 @@ mod tests {
         assert_eq!(
             obligations_of(&source_text),
             [
-                "direct Inner::Leaf|Outer::Wrap",
+                "direct Outer::Wrap",
                 "direct Error|Error::NotFound|Error::not_found",
                 "forward with_options|find"
             ]
         );
+    }
+
+    #[test]
+    fn built_errors_are_spelled_by_their_outermost_constructor() {
+        let sites: [(&str, &[&str]); 13] = [
+            ("if c {{ return Err({}); }}\nOk(())", &[]),
+            ("Err({})", &[]),
+            ("if c {{ Err({})?; }}\nOk(())", &[]),
+            (
+                "match load() {{\nOk(()) => Ok(()),\nErr(_) => Err({}),\n}}",
+                &[],
+            ),
+            ("x.ok_or({})?;\nOk(())", &[]),
+            ("x.ok_or_else(|| {})?;\nOk(())", &[]),
+            ("let make = || {};\nx.ok_or_else(make)?;\nOk(())", &[]),
+            ("let make = || {};\nErr(make())", &[]),
+            ("let error = {};\nErr(error)", &[]),
+            ("{}\nErr(invalid())", &[]),
+            ("retry(|| Err({}))?;\nOk(())", &["forward retry"]),
+            ("async {{ Err({}) }}.await?;\nOk(())", &[]),
+            (
+                "tokio::spawn(async move {{ Err({}) }}).await??;\nOk(())",
+                &["direct tokio::task::JoinError"],
+            ),
+        ];
+        let arguments = [
+            "Inner::X",
+            "B::W(C::X)",
+            "Detail::new(1)",
+            "String::new()",
+            "format!(\"x\")",
+            "cause",
+            "if c { Inner::X } else { Inner::Y }",
+            "match k { Kind::A => Inner::X, _ => Inner::Y }",
+            "Inner::X.into()",
+            "Box::new(Inner::X)",
+        ];
+        for (site, others) in sites {
+            for argument in arguments {
+                let error = format!("Outer::V({argument})");
+                let source_text = if site.starts_with("{}") {
+                    format!(
+                        "fn invalid() -> Outer {{\n{error}\n}}\n{}",
+                        subject(&site.replace("{}", "let cause = Inner::X;"))
+                    )
+                } else {
+                    subject(&format!(
+                        "let cause = Inner::X;\n{}",
+                        site.replace("{}", &error)
+                            .replace("{{", "{")
+                            .replace("}}", "}")
+                    ))
+                };
+                let mut obligations = obligations_of(&source_text);
+                obligations.sort();
+                let mut expected: Vec<String> = others
+                    .iter()
+                    .map(ToString::to_string)
+                    .chain(["direct Outer::V".to_owned()])
+                    .collect();
+                expected.sort();
+                assert_eq!(obligations, expected, "{source_text}");
+            }
+        }
+        for (error, expected) in [
+            ("Self::V(Inner::X)", "direct Self::V"),
+            ("Wrapper(Inner::X)", "direct Wrapper"),
+            ("Outer::S { cause: Inner::X }", "direct Outer::S"),
+            ("Outer::S { cause: Outer::V(Inner::X) }", "direct Outer::S"),
+            ("Mid::W(Inner::X).into()", "direct Mid::W as Error"),
+            ("Into::into(Mid::W(Inner::X))", "direct Mid::W as Error"),
+            ("Error::from(Mid::W(Inner::X))", "direct Mid::W as Error"),
+            ("Box::new(Mid::W(Inner::X))", "direct Mid::W as Error"),
+        ] {
+            let source_text = subject(&format!("Err({error})"));
+            assert_eq!(obligations_of(&source_text), [expected], "{error}");
+        }
     }
 
     #[test]
@@ -9955,7 +10311,7 @@ mod tests {
     }
 
     #[test]
-    fn mapper_targets_start_at_the_outermost_variant() {
+    fn mapper_targets_are_named_by_their_outermost_variant() {
         let targets_of = |source_text: &str| -> Vec<String> {
             facts_of(source_text)
                 .obligations
@@ -9963,7 +10319,7 @@ mod tests {
                 .flat_map(|obligation| obligation.kind.errors())
                 .map(|error| {
                     error
-                        .target_paths()
+                        .paths()
                         .iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
@@ -9996,7 +10352,7 @@ mod tests {
         );
         assert_eq!(
             obligations_of(converted),
-            ["either load Inner::X|Outer::V|Error::Outer"]
+            ["either load Outer::V|Error::Outer"]
         );
         assert_eq!(targets_of(converted), ["Outer::V|Error::Outer"]);
     }
@@ -12601,7 +12957,7 @@ mod tests {
             ),
             (
                 "let wrapped = || Outer::V(Inner::X);\nErr(wrapped())",
-                &["direct Inner::X|Outer::V"],
+                &["direct Outer::V"],
             ),
             (
                 "let pick = || if c { Error::A } else { Error::B };\nErr(pick())",

@@ -1976,3 +1976,95 @@ fn call_bullets_are_matched_by_the_paths_that_the_files_imports_resolve() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout_lines(&output), Vec::<String>::new());
 }
+
+#[test]
+fn errors_the_fn_builds_are_named_by_their_outermost_constructor() {
+    let directory = test_directory("errors_the_fn_builds_are_named_by_their_outermost_constructor");
+    let source_text = concat!(
+        "/// Appends a payload part.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Returned directly\n",
+        "///\n",
+        "/// * [`WireError::Overflow`] if the part is longer than `u32::MAX` bytes.\n",
+        "pub fn append(n: usize) -> Result<u32, WireError> {\n",
+        "    if n > u32::MAX as usize {\n",
+        "        return Err(WireError::Overflow(String::new()));\n",
+        "    }\n",
+        "    Ok(0)\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_lines(&output), Vec::<String>::new());
+
+    write_file(
+        &directory,
+        "a.rs",
+        &source_text.replace(
+            "* [`WireError::Overflow`] if the part is longer than `u32::MAX` bytes.",
+            "* [`String`], as [`WireError::Overflow`], if the part is too long.",
+        ),
+    );
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:7:1: DOC002 errors-doc: `append` returns [`WireError::Overflow`] directly \
+             without converting it, but its bullet names [`String`] and says \", as \
+             [`WireError::Overflow`]\"; name the error by its outermost constructor, as \"* \
+             [`WireError::Overflow`] if ...\"",
+        ]
+    );
+}
+
+#[test]
+fn bullets_naming_data_of_an_error_the_fn_builds_are_reported() {
+    let directory = test_directory("bullets_naming_data_of_an_error_the_fn_builds_are_reported");
+    let source_text = concat!(
+        "/// Loads the state.\n",
+        "///\n",
+        "/// # Errors\n",
+        "///\n",
+        "/// ## Returned directly\n",
+        "///\n",
+        "/// * [`Outer::State`] if the state is missing.\n",
+        "/// * [`Inner::Missing`] if the state is missing.\n",
+        "pub fn load(empty: bool) -> Result<(), Outer> {\n",
+        "    if empty {\n",
+        "        return Err(Outer::State(Inner::Missing));\n",
+        "    }\n",
+        "    Ok(())\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:8:1: DOC002 errors-doc: [`Inner::Missing`] names data of [`Outer::State`], \
+             which is the head of the error that `load` builds; remove the bullet",
+        ]
+    );
+
+    write_file(
+        &directory,
+        "a.rs",
+        &source_text.replace("/// * [`Outer::State`] if the state is missing.\n", ""),
+    );
+    let output = run(&directory, &["a.rs"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:7:1: DOC002 errors-doc: [`Inner::Missing`] names data of [`Outer::State`], \
+             which is the head of the error that `load` builds; remove the bullet",
+            "a.rs:10:16: DOC002 errors-doc: `load` returns [`Outer::State`] directly, but \
+             `Returned directly` has no bullet for it; add \"* [`Outer::State`] if ...\"",
+        ]
+    );
+}
