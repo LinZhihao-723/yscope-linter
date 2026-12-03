@@ -1408,10 +1408,13 @@ the statement:
 
 * A closure (`let to_status = |e| ..;`), also behind the future wrappers that
   `peel_borrowed_future_wrappers` peels (`let c = Box::new(|| load());`), keeps its position, for
-  unwrapping it when it is called or passed by name to a call, and three summaries: the errors its
-  body classifies to, for use as a mapper, the callee of its value, for a call of the closure, and
-  the errors that its value returns directly (`value_errors`), when they all resolve. The callee
-  comes from `callee_of`, which peels the error adaptors (see [Callees](#callees)), so
+  unwrapping it when it is called or passed by name to a call, and four summaries: the errors its
+  body classifies to (`error_set`), with its parameters hidden (`with_bound_names`) and the `let`s
+  around its value bound again (`with_value_bindings`), for use as a mapper and, when they are all
+  built (`ErrorSet::is_built`), as an error factory; the callee of its value, for a call of the
+  closure; the errors that its value returns directly (`value_errors`), when they all resolve; and
+  the explicit conversion that its body is (`conversion`), for a call of it as an error factory.
+  The callee comes from `callee_of`, which peels the error adaptors (see [Callees](#callees)), so
   `let create = |d| create_dir_all(d).context(..);` keeps `create_dir_all`. A call of a closure
   without a callee, such as `internal(..)` after
   `let internal = |reason| Err(Error::Internal { reason });`, returns its `value_errors` as `Direct`
@@ -1425,7 +1428,10 @@ the statement:
 * A query builder keeps the builder's type.
 * An error constructor (`let e = Error::B;`) keeps its errors, so `return Err(e)` returns
   `Error::B`. So does a call of an error-building helper that resolves to errors, such as
-  `let error = invalid(path);`. A call of a helper that doesn't resolve, such as
+  `let error = invalid(path);`. A call of an error factory, such as `let error = too_large();`,
+  keeps its errors and is a call binding too, as a constructor fn's call below is, since the
+  factory's value may be a constructor call that returns a `Result`, as in
+  `let open = || Store::open(p);`. A call of a helper that doesn't resolve, such as
   `let error = self.error_here(kind);`, keeps the helper and its error type in
   `helper_error_bindings`, so `Err(error)` is that helper's `HelperError`, and is a call binding
   too, since the helper may return a `Result`. A call of a constructor fn of a type, such as
@@ -1554,8 +1560,11 @@ An `Err(arg)` in a return position then records:
 * For a helper call given such a name (`Err(classify(e))`, `Err(self.classify(chunk, e).await)`),
   what `record_err_helper_call` records: a pass-through helper forwards the call and returns its
   built errors directly, and any other helper maps the call's error, as described next.
-* The errors of a resolved error-building helper (`Err(invalid(path))`) are `Direct` too. The helper
-  can't fail, so it is never suggested or accepted as a `Forwarded from calls` target.
+* The errors of a resolved error-building helper (`Err(invalid(path))`) or of an error factory
+  (`Err(too_large())`) are `Direct` too. The helper can't fail, so it is never suggested or accepted
+  as a `Forwarded from calls` target. A factory whose body is a conversion
+  (`let too_large = || Outer::from(Error::TooLarge);`) converts its errors as the conversion written
+  in place does (`factory_conversion`).
 * An error-shaped site in `opaque_sites` for a value branch, converted or not (`Err(error)`,
   `Err(error.into())`). An unresolved helper, or a variable bound to one, is a
   `HelperError { helper, error_type }` instead, which attributes the error to its helper, so it is
@@ -1568,9 +1577,12 @@ of an error expression is resolved:
 
 * `Off`, inside a helper's body and a constructor's argument: never.
 * `Builder`, for the argument of an `Err(..)` and of `.ok_or(..)`, the closure value of
-  `.ok_or_else(..)`, and a `let` initializer: `builder_helper` resolves an error-building helper to
-  its errors. Any other helper is unknown, so the call is a `HelperError` of the helper's return
-  type (`helper_error_type`), or of an unknown type when the return type names a type parameter.
+  `.ok_or_else(..)`, and a `let` initializer: a `let` closure binding of that name whose
+  `error_set` is built, an error factory, resolves to those errors, and any other `let` closure
+  binding is unknown, since `qualified_helper` takes its name as shadowed. Otherwise,
+  `builder_helper` resolves an error-building helper to its errors. Any other helper is unknown, so
+  the call is a `HelperError` of the helper's return type (`helper_error_type`), or of an unknown
+  type when the return type names a type parameter.
 * `Mapper`, for the argument of `.map_err(..)`, a helper given an `Err(e)` binding, and the wrapping
   of `Err(E::V(e))`: a `let` closure binding of that name in the current body, or else the
   `helper_fns` with that last segment, narrowed by owner, resolve to the union of `classify_error`
@@ -1657,10 +1669,11 @@ An opaque site below is recorded in `opaque_sites`:
    isn't a call is an opaque site, so a tail `r.into()` never suggests forwarding `into`.
 4. `Err(e)`: as in [Error expressions](#error-expressions). `Ok(..)` and `Some(..)` give nothing.
 5. `.ok_or(e)` and `.ok_or_else(|..| e)`: `Direct` for the errors of the argument or the closure
-   body, and an error-shaped opaque site for an unknown or a value branch. An all-unknown argument
-   or argument-less closure body that `helper_callee` takes as a helper call is a `HelperError`
-   instead (`record_helper_error`), as for `Err(..)`. A literal closure body (`|| 0`) records
-   nothing. The receiver is an `Option` and is not forwarded.
+   body, also for a call of an error factory or a factory named as the argument
+   (`.ok_or_else(too_large)`), and an error-shaped opaque site for an unknown or a value branch. An
+   all-unknown argument or argument-less closure body that `helper_callee` takes as a helper call
+   is a `HelperError` instead (`record_helper_error`), as for `Err(..)`. A literal closure body
+   (`|| 0`) records nothing. The receiver is an `Option` and is not forwarded.
 6. `.map_err(f)` on a receiver whose callee is `c`, as `callee_of` finds it after peeling the
    receiver's adaptors:
    * A conversion mapper (`Into::into`, `From::from`, `X::from`, or a closure whose body is `e`,

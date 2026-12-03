@@ -4793,6 +4793,68 @@ mod tests {
     }
 
     #[test]
+    fn error_factories_build_their_errors_directly() {
+        const TOO_LARGE: &str =
+            "[`JobSubmissionError::DecompressedTooLarge`] if the size is too large.";
+        let check_size = |direct: &[&str]| {
+            format!(
+                "/// Checks the size.\n///\n{}fn check_size(size: u64, max: u64) -> Result<u64, \
+                 JobSubmissionError> {{\n    let too_large = || \
+                 JobSubmissionError::DecompressedTooLarge {{ max_size: max }};\n    if size > max \
+                 {{\n        return Err(too_large());\n    }}\n    let doubled = \
+                 size.checked_mul(2).ok_or_else(|| too_large())?;\n    Ok(doubled)\n}}\n",
+                errors_doc("", direct, &[])
+            )
+        };
+        let double_size = |direct: &[&str]| {
+            format!(
+                "/// Doubles the size.\n///\n{}fn double_size(size: u64, max: u64) -> Result<u64, \
+                 JobSubmissionError> {{\n    let too_large = || \
+                 JobSubmissionError::DecompressedTooLarge {{ max_size: max }};\n    let doubled = \
+                 size.checked_mul(2).ok_or_else(too_large)?;\n    Ok(doubled)\n}}\n",
+                errors_doc("", direct, &[])
+            )
+        };
+        let missing = |fn_name: &str| {
+            format!(
+                "`{fn_name}` returns [`JobSubmissionError::DecompressedTooLarge`] directly, but \
+                 `Returned directly` has no bullet for it; add \"* \
+                 [`JobSubmissionError::DecompressedTooLarge`] if ...\""
+            )
+        };
+        assert_eq!(
+            checked(&check_size(&[
+                "[`JobSubmissionError::Io`] if reading fails."
+            ])),
+            [
+                "7:1: [`JobSubmissionError::Io`] is documented under `Returned directly`, but \
+                 `check_size` never returns it directly; remove the bullet, or document the call \
+                 that returns it under `Forwarded from calls`"
+                    .to_owned(),
+                format!("11:16: {}", missing("check_size")),
+            ]
+        );
+        assert_eq!(
+            checked(&check_size(&[
+                "[`JobSubmissionError`] if the size is too large."
+            ])),
+            [format!("11:16: {}", missing("check_size"))]
+        );
+        assert_eq!(checked(&check_size(&[TOO_LARGE])), Vec::<String>::new());
+        assert_eq!(
+            checked(&double_size(&[])),
+            [format!("6:39: {}", missing("double_size"))]
+        );
+        assert_eq!(
+            checked(&double_size(&[
+                "[`JobSubmissionError`] if the size is too large."
+            ])),
+            [format!("10:39: {}", missing("double_size"))]
+        );
+        assert_eq!(checked(&double_size(&[TOO_LARGE])), Vec::<String>::new());
+    }
+
+    #[test]
     fn documented_calls_through_adaptor_closures_and_thread_scopes_are_clean() {
         let source_text = |calls: &str, body: &str| {
             format!(

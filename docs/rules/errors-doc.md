@@ -559,6 +559,12 @@ These build a directly returned error:
   condition.
 * A call of a closure bound with `let` whose value builds one of these, such as `internal(..)` after
   `let internal = |reason| Err(Error::Internal { reason });`.
+* A call of an error factory, which builds its error as the expression written in place does. An
+  error factory is a closure bound with `let`, of any arity, whose value is one of these without the
+  `Err(..)`, such as `too_large()` after `let too_large = || Error::TooLarge { max };`. Its call
+  counts in `Err(..)`, `.ok_or(..)` and `.ok_or_else(|| ..)`, and bound with `let` and returned
+  later, as in `let error = too_large(); .. return Err(error);`, and so does the factory named in
+  `.ok_or_else(too_large)`.
 * A name that a `let` of a `match` arm, an `if let` branch or a closure's body binds to one of
   these, also when the arm's pattern or the closure's parameter binds the same name, such as
   `Some(e) => { let e = Error::Missing; Err(e) }`.
@@ -618,6 +624,72 @@ fn start(host: &str, port: u16) -> anyhow::Result<()> {
     Ok(())
 }
 ```
+
+An error factory's parameters hide the fn's bindings of the same names in its body, so
+`|e| Error::Wrap(e)` after `let e = Error::A;` builds `Error::Wrap` alone. A later `let`, an
+assignment, a pattern or a closure parameter of the factory's name hides the factory, except as
+[Known limits](#known-limits-and-when-to-suppress) describes. A closure whose value is a parameter,
+a literal, or a call of a fn or a method that isn't a constructor call `Type::ctor(..)`, such as
+`|| self.invalid(..)` or `|| invalid(..)`, isn't a factory, and its call is a helper's, as
+[Helpers](#helpers) describes. A factory whose value is a conversion, such as
+`|| Error::TooLarge.into()` or `|| Outer::from(Error::TooLarge)`, converts its error in `Err(..)` as
+the conversion written in place does, as [Conversions](#conversions) describes. A factory that maps
+a call's error, as in `.map_err(|_| too_large())`, or a one-parameter factory named in
+`.map_err(..)`, such as `.map_err(wrap)` after `let wrap = |e| Error::Wrap(e);`, maps it with an
+`as` clause, as [The `as` clause](#the-as-clause) describes.
+
+```rust
+/// Checks the decompressed size.
+///
+/// # Returns
+///
+/// The doubled size on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`JobSubmissionError::Io`] if reading fails.
+fn check_size(size: u64, max_decompressed_size: u64) -> Result<u64, JobSubmissionError> {
+    let too_large = || JobSubmissionError::DecompressedTooLarge {
+        max_size: max_decompressed_size,
+    };
+    if size > max_decompressed_size {
+        return Err(too_large());
+    }
+    let doubled = size.checked_mul(2).ok_or_else(|| too_large())?;
+    Ok(doubled)
+}
+
+/// Doubles the decompressed size.
+///
+/// # Returns
+///
+/// The doubled size on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`JobSubmissionError::DecompressedTooLarge`] if the doubled size overflows.
+fn double_size(size: u64, max_decompressed_size: u64) -> Result<u64, JobSubmissionError> {
+    let too_large = || JobSubmissionError::DecompressedTooLarge {
+        max_size: max_decompressed_size,
+    };
+    let doubled = size.checked_mul(2).ok_or_else(too_large)?;
+    Ok(doubled)
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:11:1: DOC002 errors-doc: [`JobSubmissionError::Io`] is documented under `Returned directly`, but `check_size` never returns it directly; remove the bullet, or document the call that returns it under `Forwarded from calls`
+example.rs:17:16: DOC002 errors-doc: `check_size` returns [`JobSubmissionError::DecompressedTooLarge`] directly, but `Returned directly` has no bullet for it; add "* [`JobSubmissionError::DecompressedTooLarge`] if ..."
+```
+
+The fix is ``* [`JobSubmissionError::DecompressedTooLarge`] if ..`` in place of the `Io` bullet of
+`check_size`. `double_size` is clean: the factory named in `.ok_or_else(too_large)` builds its error
+as `.ok_or_else(|| too_large())` does.
 
 ### Conversions
 
@@ -726,7 +798,8 @@ resolved one level deep when it is an error-building helper:
 * **Location:** it is a free fn of the same file, called by an unqualified name that no parameter,
   local binding or `let` closure shadows, or an inherent fn of the fn's own type called as
   `Self::name(..)` or by the type's own name, such as `Lexer::name(..)` inside `impl Lexer`. A `let`
-  closure, a trait method, a trait impl method and a method called as `self.name(..)` aren't.
+  closure, a trait method, a trait impl method and a method called as `self.name(..)` aren't. A
+  `let` closure whose value is an error is an [error factory](#what-builds-an-error) instead.
 * **Signature:** it isn't `async` or generic over a constant, and returns a type path that names no
   type parameter, not a `Result`, an `Option`, a `Box`, a reference or `impl Trait`.
 * **Body:** each of its tail and `return` values, through blocks, `if` and `match`, is an error it
@@ -2439,7 +2512,7 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
 ## Migrating
 
 A section may get new findings from the rules for closures passed to calls, `let` closures called by
-name, spawned tasks, future wrappers and pass-through helpers:
+name, spawned tasks, future wrappers, pass-through helpers and error factories:
 
 * For a closure or an async block passed to a call in a return position, add a bullet for each call
   and error that leaves the closure, beside the call's bullet, with the call's `as` clause. Where
@@ -2480,6 +2553,15 @@ name, spawned tasks, future wrappers and pass-through helpers:
   method, replace the call's plain bullet and the heads of the helper's errors with one bullet for
   the call with those errors as its `as` targets. For an error-building helper that doesn't qualify,
   keep or add a head that names its return type or a variant of it.
+* For an [error factory](#what-builds-an-error), add a head under `Returned directly` for each error
+  it builds in `Err(..)`, `.ok_or(..)` or `.ok_or_else(..)`, or in a call bound with `let` and
+  returned, and remove the heads now reported as stale. For a factory whose value is a conversion,
+  give the head the `as` clause the finding names, such as ``[`Error::TooLarge`], as [`Outer`]``.
+  For a factory named in `.ok_or_else(..)`, remove the `allow(errors-doc-opaque)` now reported as
+  unused (`LNT003`), and `## Forwarded from values` if nothing else needs it. For a call mapped by
+  a `let` closure whose parameter shares a name with an earlier binding, as in
+  `load().map_err(wrap)?` with `let wrap = |e| Error::Wrap(e);` after `let e = Error::A;`, rewrite
+  its `as` clause to the target the finding names.
 
 ## Known limits and when to suppress
 
@@ -2500,6 +2582,18 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   * A method of an error received as a value, such as `Err(error.in_archive(..))` after
     `if let Some(error) = run.error.take()`.
 * A `break Err(..)` value of a loop is neither checked nor an opaque site.
+* An [error factory](#what-builds-an-error) is read by its value only, through blocks, `if` and
+  `match`. A `return` in its body isn't read, so `|| { if c { return Error::A; } Error::B }` builds
+  only `Error::B`: write the value as an `if` instead. A value that calls an error-building helper
+  or another factory isn't a factory, since helpers are resolved one level deep. A factory's call
+  inside a wrapping variant, as in `Err(Error::Outer(too_large()))`, builds only `Error::Outer`. A
+  closure whose value has a diverging branch, such as `_ => unreachable!()` or `panic!(..)`, isn't a
+  factory, and its call is a helper's, as [Helpers](#helpers) describes, so its errors aren't
+  required under `Returned directly`. Make every branch an error to have them checked. A binding of
+  the factory's name inside the `Err(..)` argument or the `.ok_or_else(|| ..)` closure that calls
+  it, such as a `let`, a `match` arm or an `if let` pattern, as in
+  `Err(match x { Some(f) => f(), None => f() })`, or a `while let` pattern around the call, doesn't
+  hide the factory, so the call is read as building the factory's error. Rename the inner binding.
 * An adaptor applied to an awaited async block, as in `async { load().await }.await.map_err(..)`,
   also behind a [future wrapper](#future-wrappers), is read as building its mapped errors
   directly, so the fn is told to add ``* [`Error::Io`] if ..`` under `Returned directly` instead of
@@ -2580,6 +2674,11 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   aren't targets, so its call's bullet takes exactly the built errors, such as
   ``[`insert`]'s errors, as [`Error::PayloadRejected`].``, although most of `insert`'s errors may
   leave unchanged.
+* A closure written in place in `.map_err(..)` doesn't hide the fn's bindings of its parameters'
+  names, as an [error factory](#what-builds-an-error) does. So `load().map_err(|e| Error::Wrap(e))?`
+  after `let e = Error::A;` maps into `Error::A`, where `load().map_err(wrap)?` with
+  `let wrap = |e| Error::Wrap(e);` maps into `Error::Wrap`. Name the parameter apart from the fn's
+  bindings.
 * Return types are recognized by name only. An alias that doesn't end with `Result` isn't checked.
 * A closure that runs in place, or a `let` closure called by name, keeps its `?` sites and `return`s
   to itself, and their errors aren't required, when its call isn't itself in a return position.

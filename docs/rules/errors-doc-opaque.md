@@ -175,6 +175,9 @@ A site whose source `errors-doc` names is never reported, even inside a closure:
   `.ok_or_else(|| ..)`: `Err(reader.corrupt(..))`, `x.ok_or_else(|| reader.corrupt(..))?`.
 * A call of a `let` closure whose value is an error built in place:
   `let internal = |reason| Err(Error::Internal { reason }); return internal("..");`.
+* A call of an [error factory](errors-doc.md#what-builds-an-error) in `Err(..)`, `.ok_or(..)` or
+  `.ok_or_else(|| ..)`, and a factory named in `.ok_or_else(..)`:
+  `let too_large = || Error::TooLarge { max }; x.ok_or_else(too_large)?`.
 * A literal or a message built in place: `Err(())`, `Err(false)`, `x.ok_or(())?`,
   `Err(format!(..))`, `Err("closed".to_owned())`.
 * The forwarding arms of a `match` or an `if let` on a call, or on a variable bound to one, also
@@ -422,9 +425,10 @@ The rule is new and runs by default. To migrate a workspace:
   branches, or apply `?` in them.
 * A method of an error received as a value, such as `Err(error.in_archive(..))` after
   `if let Some(error) = run.error.take()`, is an opaque site.
-* `.ok_or_else(f)` with a `let` closure `f`, such as `let invalid = || self.invalid(..);`, is an
-  opaque site, while `Err(invalid())` returns the error that the helper builds. Write the closure
-  in place: `.ok_or_else(|| self.invalid(..))`.
+* `.ok_or_else(f)` with a `let` closure `f` that isn't an
+  [error factory](errors-doc.md#what-builds-an-error), such as `let invalid = || self.invalid(..);`,
+  is an opaque site, while `Err(invalid())` returns the error that the helper builds. Write the
+  closure in place: `.ok_or_else(|| self.invalid(..))`.
 * `.context(..)` on an `Option` can't be told apart from `.context(..)` on a `Result`, so
   `x.context("..")?` on a variable or a field is an opaque site even when `x` is an `Option`, such
   as `options.default_database.clone().context("..")?`. Its message names the value the adaptor is
