@@ -72,7 +72,6 @@ fn messages(store: &Store) -> Result<impl Iterator<Item = Result<String, Error>>
 * [Confirming a site](#confirming-a-site)
 * [`Forwarded from values`](#forwarded-from-values)
 * [Diagnostics](#diagnostics)
-* [Migrating](#migrating)
 * [Known limits and when to suppress](#known-limits-and-when-to-suppress)
 
 ## Which fns are checked
@@ -382,45 +381,6 @@ where its value goes)".
 With `--diff` or `FILE:RANGES`, a diagnostic is kept when any line of its fn is selected, from its
 first attribute or doc line to its closing brace, so a change to the fn's body also reports a
 missing or unneeded subsection.
-
-## Migrating
-
-The rule is new and runs by default. To migrate a workspace:
-
-1. Run the linter, and for each opaque site, decide where its errors go.
-2. Where the source can be named, rewrite the site so that `errors-doc` checks it, such as
-   `store.next().map_err(Error::Mongo)?`, and document it under `## Forwarded from calls`.
-3. Otherwise check that the errors are documented where they go, in `# Errors` for a site at the
-   fn's own depth, and confirm the site with `// yscope-linter: allow(errors-doc-opaque): <reason>`
-   above its statement, or at the end of the line of the site.
-4. Replace a set prefix that the rule rejects. In a body-level `allow(DOC)` that should confirm a
-   site, add `DOC005`. In `allow-item(DOC)`, `allow-start(DOC)`, `allow-end(DOC)`, `allow-file(DOC)`
-   and a fn-header `allow(DOC)`, name the set's other rules, such as
-   `allow-file(DOC001, DOC002, DOC003, DOC004, DOC006)`.
-
-5. For each fn with a confirmed site at its own depth, add a `## Forwarded from values`
-   subsection after the other subsections, and describe the sites' errors in it, such as
-   ``* The store's pending error, as [`Error::Pending`].``. Its content isn't read; see
-   [`Forwarded from values`](errors-doc.md#forwarded-from-values).
-6. Move the bullets that `errors-doc` now reports as stale beside an opaque site under
-   `## Forwarded from values`, when their errors leave the fn through the site's value: a join error
-   head such as ``[`tokio::task::JoinError`]`` beside a task handle that the fn receives, and the
-   `Forwarded from calls` bullets of the calls whose results reach the fn as values, such as the
-   futures of `select!` arms and of `tokio::join!(..)`, or a task spawned by another fn whose handle
-   the fn awaits. Or rewrite the site with a mapper, such as `result.map_err(Error::Scan)?`, so that
-   `errors-doc` checks it. A later change may move the bullets of `select!` arms and
-   `tokio::join!(..)` back.
-7. Remove `## Forwarded from values` where the fn has no confirmed site at its own depth, or
-   confirm the sites whose errors it documents.
-
-`errors-doc` traces the sources of more sites than it used to: a task handle run by a timeout, a
-plain block or a value that is always `Ok(..)` bound with `let`, a type's constructor fn bound with
-`let`, an operator expression returned in `Err(..)`, the `Ok(r)` of a timeout, a bound task result,
-a `context()` call that isn't anyhow's, and a callable parameter or a fn of another file named in
-`.ok_or_else(..)`, whose error a [`returned from` bullet](errors-doc.md#builders-the-rule-cant-read)
-documents. The confirmations of those sites are then reported as unused (`LNT003`), and a
-`## Forwarded from values` subsection that only they needed, such as one that said there are none,
-as unneeded: remove both, and add the bullets that `errors-doc` asks for.
 
 ## Known limits and when to suppress
 

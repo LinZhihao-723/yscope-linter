@@ -61,10 +61,6 @@ fn load(path: &str) -> Result<Config, Error> {
 }
 ```
 
-> [!IMPORTANT]
-> The format is the one of
-> [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23).
-
 ## Contents
 
 * [Which fns are checked](#which-fns-are-checked)
@@ -74,7 +70,6 @@ fn load(path: &str) -> Result<Config, Error> {
 * [How calls and errors are matched to bullets](#how-calls-and-errors-are-matched-to-bullets)
 * [The reverse checks](#the-reverse-checks)
 * [Diagnostics](#diagnostics)
-* [Migrating](#migrating)
 * [Known limits and when to suppress](#known-limits-and-when-to-suppress)
 
 ## Which fns are checked
@@ -699,7 +694,8 @@ read as errors, as for the [targets of a mapper](#the-as-clause). So
 inner value with an `as` clause, which is reported, nor by a bare inner value, which is [reported as
 data](#stale-returned-directly-bullets) of the error. The free text after the head may name the
 inner value, as in ``* [`Outer::V`] if the state is missing, with [`Inner::X`] as its cause.``, and
-isn't checked, and several bullets may share a head.
+isn't checked. Sites that differ only in their inner values are one error, and several bullets may
+share its head, one per condition.
 
 ```rust
 /// Appends a payload part.
@@ -1866,7 +1862,7 @@ fn connect_from_env() -> Result<Connection> {
 }
 ```
 
-The rule doesn't report the left-over head as stale, since a head that names an `anyhow` fn's error
+The rule doesn't report such a head as stale, since a head that names an `anyhow` fn's error
 type never is. To keep the `None` as an error that the fn builds, write it as one, as in
 `std::env::var_os("SERVER_URL").ok_or_else(|| anyhow!("SERVER_URL isn't set"))?` or
 `let Some(url) = std::env::var_os("SERVER_URL") else { bail!("..") };`, which the head documents.
@@ -2165,7 +2161,7 @@ fn sync(&self) -> Result<(), Error> {
 
 An `async` closure, or one whose body is an async block, also behind a [future
 wrapper](#future-wrappers), as in `|| Box::pin(async { .. })`, doesn't run its body when it is
-called, so its call forwards only the callee of the closure's value, as before. So does a call that
+called, so its call forwards only the callee of the closure's value. So does a call that
 the rule can't unwrap: a call inside a closure that runs elsewhere, such as
 `std::thread::spawn(move || inner(1))`, an untraced `tokio::spawn(..)` or `.for_each(|x| inner(x))`,
 and a call of a closure that returns an `Option` or is defined in a macro body. A call of a closure
@@ -2527,7 +2523,7 @@ A closure that declares a return type that isn't a `Result`, such as
 for its value call or a `return` value is stale. The same holds for such a `let` closure passed or
 called by name. Rustfmt keeps the form, and clippy, with `-D clippy::all`, `-D clippy::pedantic`
 and `-D clippy::nursery`, accepts it. A closure that declares a `Result`, a type that may be one, as
-above, or `_` keeps its exits, and one that declares an `Option<..>` isn't unwrapped, as before.
+above, or `_` keeps its exits, and one that declares an `Option<..>` isn't unwrapped.
 
 When the value of an unwrapped closure is a call whose return type the rule can't read, the closure
 may or may not fail, and the finding offers both remedies, at the call:
@@ -2878,9 +2874,7 @@ checks](#the-reverse-checks) report a bullet for an error that leaves the fn onl
 site. The errors of a task whose handle the fn receives as a parameter or a field, and those of the
 futures of `select!` arms and of `tokio::join!(..)`, reach the fn as values: the body forwards none
 of these calls, so their callees' bullets are stale, and their errors go under
-`## Forwarded from values`. Attributing the bindings of `select!` arms and the outputs of
-`tokio::join!(..)` to their futures is a later change, which may move those bullets back under
-`## Forwarded from calls`.
+`## Forwarded from values`.
 
 `Ok` and `Some` passed as a callable whose value a method may return, such as the `Ok` of
 `o.map_or_else(|| Err(Error::A), Ok)` or of `call().and_then(Ok)`, build no error, so they are no
@@ -3772,7 +3766,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` forwards errors from `insert` i
 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
-| `` `f` returns the error that `b` builds, but its bullet has no `returned from` clause; write "* [`E`] returned from `b` if ..." `` | A bullet in the old form without the clause, for an error that a [builder the rule can't read](#builders-the-rule-cant-read) builds: the first bullet, in bullet order, that documents nothing else and whose head names the error's type, the fn's error type or a variant of either, or any head when the error's type is unknown. The suggestion and its hints are those of the missing finding. A bullet with a format finding documents the error silently. | Write the suggested bullet. |
+| `` `f` returns the error that `b` builds, but its bullet has no `returned from` clause; write "* [`E`] returned from `b` if ..." `` | A bullet without the clause, for an error that a [builder the rule can't read](#builders-the-rule-cant-read) builds: the first bullet, in bullet order, that documents nothing else and whose head names the error's type, the fn's error type or a variant of either, or any head when the error's type is unknown. The suggestion and its hints are those of the missing finding. A bullet with a format finding documents the error silently. | Write the suggested bullet. |
 | `` `f` returns the error that `b` builds, but its bullet says "returned from `c`"; write "* [`E`] returned from `b` if ..." `` | The first bullet whose clause names a callable that builds no error the fn returns, with a head that fits, while no bullet names `b`. | Name the builder. |
 | `` `f` returns the error that `b` builds, of type [`E`], but its bullet names [`H`]; write "* [`E`] returned from `b` if ..." `` | A bullet that names `b` with a head that names neither `E` nor a variant of it. | Fix the head. |
 | `` `f` returns the error that `b` builds, converted into [`E`], but its bullet has no `as` clause; write "* [`T`] returned from `b`, as [`E`], if ..." `` | A bullet that names `b` without the `as` clause of an explicit conversion, or with one that doesn't fit, as for a head. | Fix the `as` clause. |
@@ -3789,7 +3783,7 @@ example.rs:14:1: DOC002 errors-doc: `insert_row` forwards errors from `insert` i
 | `` the subsections go in the order `## Returned directly`, `## Forwarded from calls`, `## Forwarded from values`; move `## Returned directly` up `` | Subsections out of order. | Reorder them. |
 | `` the section has a second `## Forwarded from calls` subsection; merge them `` | Two subsections of a kind. | Merge them. |
 | `` `## Returned directly` documents nothing; add its bullets or remove the subsection `` | An empty subsection. | Remove it. |
-| `` `## Forwarded from values` documents nothing; describe the errors of the values that `f` forwards `` | An empty `Forwarded from values` subsection in a fn with an [opaque site](#spawned-tasks-and-other-opaque-sites) at its own depth, which [`errors-doc-opaque`](errors-doc-opaque.md) requires the subsection for once the site is confirmed. | Describe the values' errors in it. |
+| `` `## Forwarded from values` documents nothing; describe the errors of the values that `f` forwards `` | An empty `Forwarded from values` subsection in a fn with an [opaque site](#opaque-sites) at its own depth, which [`errors-doc-opaque`](errors-doc-opaque.md) requires the subsection for once the site is confirmed. | Describe the values' errors in it. |
 | `` start the bullet with a link to the error it documents, such as "* [`Error::NotFound`] if ..." `` | A `Returned directly` bullet without a linked head. | Link the error. |
 | `` a bullet documents one error; write a bullet for each of [`E::A`] and [`E::B`] `` | Several heads in one bullet. | Split the bullet. |
 | `` `returned from` names the callable that builds the error; follow it with a parameter in a code span or a link to a function, such as "* [`Error`] returned from `not_found` if ..." `` | `returned from` after a head, followed by neither a link nor a one-segment code span. The head documents what it names. | Name the callable, or reword free text that starts with `returned from`. |
@@ -3894,245 +3888,6 @@ example.rs:9:5: DOC002 errors-doc: `decode_frame` forwards errors from `decode`,
   test code, and the parent file can't be read or parsed. See [Which fns are
   checked](#which-fns-are-checked).
 
-## Migrating
-
-A section may get new findings from the rules for closures passed to calls, `let` closures called by
-name, spawned tasks, future wrappers, pass-through helpers and error factories:
-
-* For a closure or an async block passed to a call in a return position, add a bullet for each call
-  and error that leaves the closure, beside the call's bullet, with the call's `as` clause. Where
-  the [assumption](#closures-passed-to-a-call) doesn't hold, suppress the call's findings with a
-  statement-level `allow(errors-doc)` instead. A confirmed opaque site in such a closure now needs
-  `## Forwarded from values`.
-* For a `let` closure called by name in a return position, or whose error a `match` or an `if let`
-  on the call passes on, add a bullet for each call and error that leaves the closure, as for a
-  closure that runs in place, with the `as` clause of the closure's own adaptor, such as
-  ``[`create_dir_all`]'s errors, as [`anyhow::Error`].`` for `|d| create_dir_all(d).context("..")`
-  outside an `anyhow` fn. Move an `allow(errors-doc)` from the closure's `let` to the call's
-  statement. A confirmed opaque site in such a closure now needs `## Forwarded from values`.
-* For a call of a `let` binding of a fn path, such as `fetch(self, a)` after
-  `let fetch = Self::load;`, call the fn path directly and document its errors.
-* For a traced task, add the join error's head under `Returned directly`, such as
-  ``[`tokio::task::JoinError`], as [`Error::TaskJoin`], if ..``, in place of a head that names the
-  mapping's target, such as ``[`Error::TaskJoin`] if ..``. Move the bullets of the task's calls from
-  `## Forwarded from values` back under `## Forwarded from calls`, and remove a bullet for the spawn
-  fn. Remove the `allow(errors-doc-opaque)` on the `.await` or `.join()` statement, which is now
-  reported as unused, and `## Forwarded from values` if nothing else needs it.
-* For a [future wrapper](#future-wrappers) around an awaited, bound or matched call, replace the
-  wrapper's bullet, such as ``[`Box::pin`]'s errors.``, with a bullet for the wrapped call, with the
-  `as` clause of its adaptor. For an async block that the fn awaits behind a wrapper, or passes to a
-  call behind `Box::new(..)` or a tracing wrapper such as `.instrument(..)`, and for a closure
-  passed to a call, run by a task or bound with `let` and called or passed by name behind
-  `Box::new(..)`, add a bullet for each call and error that leaves the block or the closure, and
-  remove a bullet for `Box::new` or for the closure's name. For a wrapper around a value that isn't
-  a call, a binding of one or a callable parameter, such as `Box::pin(self.fut).await?` or
-  `let f = Box::pin(async { .. }); f.await?`, for the bound awaited value of a wrapped binding, as
-  in `let r = Box::pin(f).await; r?`, and for a closure called in place whose value is a wrapped
-  async block, as in `(|| Box::pin(async { .. }))().await?`, confirm the new opaque site, or await
-  the async block in place. For a task handle awaited behind a wrapper, as in
-  `Box::pin(tokio::spawn(run())).await??`, document the task as a traced one, as above.
-* For a `match` or an `if let` on a binding of a call under an error adaptor, such as
-  `match r.map_err(Error::Io) { .. }`, add a bullet for the call with the adaptor's `as` clause, and
-  remove the `allow(errors-doc-opaque)` on the statement, which is now reported as unused.
-* For a helper that isn't a pass-through helper any more, such as an `async` one or a `self.`
-  method, replace the call's plain bullet and the heads of the helper's errors with one bullet for
-  the call, with the `as` clause that [The `as` clause](#the-as-clause) gives its targets. For an
-  error-building helper that doesn't qualify, keep or add a head that names its return type or a
-  variant of it.
-* For an [error factory](#what-builds-an-error), add a head under `Returned directly` for each error
-  it builds in `Err(..)`, `.ok_or(..)` or `.ok_or_else(..)`, or in a call bound with `let` and
-  returned, and remove the heads now reported as stale. For a factory whose value is a conversion,
-  give the head the `as` clause the finding names, such as ``[`Error::TooLarge`], as [`Outer`]``.
-  For a factory named in `.ok_or_else(..)`, remove the `allow(errors-doc-opaque)` now reported as
-  unused (`LNT003`), and `## Forwarded from values` if nothing else needs it. For a call mapped by
-  a `let` closure whose parameter shares a name with an earlier binding, as in
-  `load().map_err(wrap)?` with `let wrap = |e| Error::Wrap(e);` after `let e = Error::A;`, rewrite
-  its `as` clause to the target the finding names.
-
-A section may also get new findings from the attribution of calls to their callees, from the scope
-of unqualified names and from the `as` targets of variant mappers:
-
-* For a fn path or a callable parameter passed by name to a call, as in `helper(a, b).await?`,
-  `retry(3, grpc_call, is_ok)` or `cell.get_or_try_init(Self::init).await?`, replace the
-  argument's bullet, now reported as stale, with a bullet for the callee, such as
-  ``[`OnceCell::get_or_try_init`]'s errors.``. To keep documenting the argument's errors, pass a
-  closure that calls it, as [Closures passed to a call](#closures-passed-to-a-call) describes.
-* Remove a bullet for a callable parameter that the body only mentions, such as one it stores or
-  passes to a call, unless the fn hands it to a spawn fn by name.
-* For a name that a local binding shadows, or a fn of a nested module, such as the `wrap` of
-  `for wrap in mappers { load().map_err(wrap)?; }` or a helper in `#[cfg(test)] mod tests`, write
-  the callee and `as` clause the findings name: a bullet for the binding's name or the nested fn is
-  stale, and a mapper that the rule now can't resolve needs an `as` clause with any target.
-* For a mapper that builds a tuple variant, such as
-  `.map_err(|e| WireError::Overflow(Detail::new(e)))`, replace an `as` target that names something
-  in the variant's arguments, such as ``[`Detail`]``, ``[`String`]`` or an inner variant, with the
-  variant, ``[`WireError::Overflow`]``, as the finding suggests.
-
-A section may also get new findings from the reading of [closure values](#closure-values):
-
-* Remove the bullets now reported as stale: one for a call that is a closure's value and that the
-  file declares to return something other than a `Result`, such as ``[`hook_context`]'s errors.``
-  for `|| self.hook_context(id)`, also in a closure that the fn doesn't run, such as
-  `.map(|id| make_context(*id))`, and one for the value call of a closure that declares a return
-  type that isn't a `Result`.
-* Remove a statement-level `allow(errors-doc)` written only because a closure's value can't fail,
-  such as the one on `retry_with_backoff(|| self.hook_context(id))`, which is now reported as unused
-  (`LNT003`). The findings of the outer call that it hid are then reported.
-* For a closure whose value calls a fn of another file that can't fail, such as
-  `|| HookContext::job(job_id)` or `|channel| { XClient::new(channel) }`, declare the closure's
-  return type, as in `|| -> HookContext { HookContext::job(job_id) }`, or pass the fn path, as in
-  `ConnectionPool::connect(endpoint, XClient::new)`, in place of an `allow(errors-doc)`. Keep the
-  call's bullet if it can fail.
-
-A section may also get new findings from the matching of call bullets by the full paths that the
-file's `use` items and declared items resolve, as [How calls and errors are matched to
-bullets](#how-calls-and-errors-are-matched-to-bullets) describes:
-
-* Qualify the bullet of a method call on a receiver other than `self`, such as
-  ``[`Store::load`]'s errors.`` for `self.store.load(id)`, and of the last method of a chain.
-* Write ``[`Self::f`]``, or the path of the type or the implemented trait, for `Self::f(..)`, for a
-  path through the type or the trait, and for `self.f()` of a method that the file defines for the
-  fn's own type. Any qualified bullet documents `self.f()` of a method that the file doesn't define.
-* Spell the bullet of a path call as the file names the call, or with the full path that its
-  imports resolve to: ``[`JobState::try_from`]`` or ``[`spider_core::JobState::try_from`]`` under
-  `use spider_core::JobState;`, and ``[`Storage::load`]`` or ``[`crate::storage::Storage::load`]``
-  under `use crate::storage::Storage;`. A bullet that spells another path to a re-exported item is
-  stale, and the finding suggests the file's spelling.
-* Keep a one-segment bullet only for a free fn of the module or one that a `use` item imports, a
-  callable parameter or a local binding, and an unresolved one-segment call. A qualified call needs
-  a qualified bullet even when nothing resolves it, such as ``[`String::from_utf8`]`` or
-  ``[`fs::read`]``.
-* Replace a qualified bullet for a same-file free fn, such as ``[`Cache::load`]`` for `load(id)`,
-  with ``[`load`]`` or a rooted path such as ``[`crate::cache::load`]``.
-
-A section may also get new findings from the error sources that the rule now traces:
-
-* For a traced task handle run by a timeout, as in `timeout(d, handle).await???`, add the join
-  error's head under `Returned directly` and the bullets of what the task runs, remove a bullet for
-  the spawn fn, and remove the `allow(errors-doc-opaque)` now reported as unused (`LNT003`).
-* For `.context()` or `.with_context()` called with no argument or several, such as a same-file
-  `self.context()?`, add a bullet for the method, and remove the ``, as [`anyhow::Error`]`` bullet
-  or the confirmations that it needed.
-* For a plain block bound with `let` and returned later, as in `let r = { .. load(key) }; r?`, add a
-  bullet for its tail call, or a head for its tail `Err(..)`, and remove the confirmation of `r?`.
-* For a binding of a value that is always `Ok(..)`, remove its `allow(errors-doc-opaque)`, now
-  reported as unused, and a `## Forwarded from values` subsection that only said there are none, now
-  reported as unneeded. A fn left with no error source may have its `# Errors` section reported too.
-* For `let f = Type::ctor;`, add the `Type` head for `Err(f(x))`, fix the `as` clause of
-  `.map_err(f)` as the finding names it, add ``[`Type::ctor`]'s errors.`` for `f(x)?`, and remove
-  the workaround that called the constructor in a closure.
-* For an operator expression that `Err(..)` returns, as in
-  `let total = reserved + usage; return Err(total);`, add a head that names the fn's error type,
-  such as ``[`Usage`]``, and remove the confirmation of the site.
-* For the `Ok(r)` of a `match` or an `if let` on a timeout, and for a `let` of a traced task's
-  result, as in `let r = handle.await.expect(..); r`, also under `?`, add the bullets of what the
-  future or the task runs, and remove the confirmation of the site.
-
-A section may also get new findings from naming an error the fn builds by its [outermost
-constructor](#what-builds-an-error):
-
-* Re-spell a bullet that names an inner value with the wrapping variant as its `as` target, now
-  reported at the bullet, by the variant: ``[`Inner::X`], as [`Outer::V`]`` becomes
-  ``[`Outer::V`]``, and ``[`String`], as [`WireError::Overflow`]`` becomes
-  ``[`WireError::Overflow`]``. Under a trailing conversion, ``[`Inner::X`], as [`Mid::W`]`` for
-  `Err(Mid::W(Inner::X).into())` becomes ``[`Mid::W`], as [`E`]``, with the fn's error type or a
-  variant of it as the target, or the converted variant without `as` when the same file declares
-  the `From` conversion, as the finding names it.
-* For a bare inner head without an `as` clause, such as ``[`Inner::X`]`` for
-  `Err(Outer::V(Inner::X))`, add the bullet for the outer variant that the "no bullet" finding at
-  the site names, and remove the old bullet, which is reported as data of the variant.
-* Sites that differ only in their inner values are now one error, reported once. Bullets that now
-  share a head may stay, one per condition, or merge into one bullet with condition sub-bullets.
-  Name the inner value in the free text if it helps, as in
-  ``* [`Outer::V`] if the state is missing, with [`Inner::X`] as its cause.``
-* For an error that a closure passed to a call builds and the call's adaptor maps, add the bullet
-  that the "no bullet" finding at the closure's `Err` names, such as
-  ``[`Outer::V`], as [`Error::A`]``, and remove the old inner-first bullet, which is reported as
-  data of the error, as [Known limits](#known-limits-and-when-to-suppress) describes.
-* Remove a bare `Returned directly` head that names a value inside a mapper's target, such as
-  ``[`Inner::A`]`` beside `load(n).map_err(|_| Outer::V(Inner::A))`, now reported as data of the
-  target, ``[`Outer::V`]``, in place of the finding that named the call's bullet.
-
-A section may also get new findings from documenting each callee with [one
-bullet](#the-as-clause), and from taking no `as` clause in [`anyhow` fns](#anyhow-fns):
-
-* Merge the bullets of a callee into one: the second and later ones are reported for removal,
-  whatever their `as` clauses, such as ``[`load`]'s errors, as [`Error::Db`].`` beside
-  ``[`load`]'s errors.``, or ``[`store::load`]'s errors.`` beside ``[`load`]'s errors.`` under
-  `use store::load;`. When the callee's errors leave the fn in more than one way, unmapped and
-  mapped, or mapped into different errors, its bullet takes no `as` clause, and free text after it
-  may describe the mappings, as in ``* [`load`]'s errors, mapped into [`Error::Db`] when ..``. A
-  callee mapped one way into one target keeps its `as` clause.
-* In an `anyhow` fn, drop every `as` clause, under `Returned directly` and `Forwarded from calls`:
-  ``[`encode`]'s errors, as [`anyhow::Error`].`` becomes ``[`encode`]'s errors.``, merged with the
-  callee's plain bullet if it has one, and ``[`tokio::task::JoinError`], as [`Error::Join`], if ..``
-  becomes ``[`tokio::task::JoinError`] if ..``. A trait method declaration that returns an
-  `anyhow::Result` drops them from its contract too.
-
-A section may also get new findings from reading [constructor closure values](#closure-values) as
-values, from binding the names of `match` arms to the matched call, as [What
-forwards](#what-forwards) describes, and from checking [fns that can't
-fail](#which-fns-are-checked):
-
-* Remove an `allow(errors-doc)` on a closure whose value is a constructor, such as
-  `|| ClientError::QueryJobNotFound(id)`, which is now reported as unused.
-* For an arm whose name binds the matched call and is used under an adaptor, such as
-  `result => result.map_err(Failure::Local)?`, replace the `Returned directly` head for the
-  adaptor's target, such as ``[`Failure::Local`] if ..``, with the call's bullet and its `as`
-  clause, ``[`write`]'s errors, as [`Failure::Local`].``, beside the call's other ways if it has
-  any. Remove an `allow(errors-doc-opaque)` on such a use, which is now reported as unused, and
-  `## Forwarded from values` if nothing else needs it.
-* Remove the `# Errors` section of a fn that returns nothing or never returns, and describe in prose
-  what it does with the errors it handles, if that helps.
-
-A section may also get new findings from taking an `as` clause only for a mapping with [one
-target](#the-as-clause), and from forwarding the call of every context in [`anyhow`
-fns](#contexts-and-anyhow-fns):
-
-* Drop each `as` clause that lists more than one link, such as
-  ``[`insert`]'s errors, as [`Error::Timeout`] or [`Error::PayloadRejected`].``, and name the
-  targets in the free text if it helps, as in
-  ``[`insert`]'s errors, mapped into [`Error::Timeout`] or [`Error::PayloadRejected`].``. Free text
-  must not start with `, as [`. For a conversion or an unresolved mapper, keep one link: the type,
-  ``as [`Error`]``, or one variant. In a trait method declaration's contract, move the targets of a
-  `Returned directly` bullet into its free text.
-* Drop the `as` clause of a mapping with a `return` of another target, with a branch that passes
-  the error on or converts it, or with a branch that calls a mapper the rule can't resolve, such as
-  `|e| if c { Error::NotFound } else { e.into() }`, beside a mapped join error or a closure passed
-  to a mapped call too, as the findings name it.
-* In an `anyhow` fn, add a `Forwarded from calls` bullet for each call under `.context(..)` or
-  `.with_context(..)`, also one that returns an `Option`, such as
-  ``[`std::env::var_os`]'s errors, when `SERVER_URL` isn't set.``, and for the forms that
-  [Contexts and `anyhow` fns](#contexts-and-anyhow-fns) lists. Keep an ``[`anyhow::Error`]`` head
-  only for the errors that the fn builds with `bail!`, `ensure!` or `anyhow!`, and remove one left
-  over by hand, since the rule doesn't report it as stale. For a method call, the finding suggests
-  ``[`<type>::method`]``, to be qualified by the method's type or trait.
-
-A section may also get new findings from naming the [builders the rule can't
-read](#builders-the-rule-cant-read):
-
-* Re-spell the head of an error that a constructor fn of another file builds, such as
-  ``[`ExecutorError`]``, ``[`ExecutorError::IncompatibleVersion`]`` or
-  ``[`ExecutorError::incompatible_version`]`` for `Err(ExecutorError::incompatible_version(..))`,
-  as ``[`ExecutorError`] returned from [`ExecutorError::incompatible_version`] if ..``, and the
-  same for `Status::internal(..)`, `std::io::Error::other(..)`, `anyhow::Error::msg(..)` or
-  `syn::Error::new_spanned(..)` in a building position.
-* Re-spell the head of an error that a fn of another file or a callable parameter builds, such as
-  ``[`Error`] if ..`` for `Err(errors::not_found(id))` or `Err(not_found())`, as
-  ``[`Error`] returned from [`errors::not_found`] if ..`` or
-  ``[`Error`] returned from `not_found` if ..``, with the head that the finding names, the fn's
-  error type where the error is returned without a conversion. A head that named the error's type
-  loosely, such as another type's variant, is now stale.
-* Re-spell the head of such an error that the file's `From` conversion respelled, such as
-  ``[`Error::Db`]`` for `Err(DbError::corrupted(1).into())`, as
-  ``[`DbError`] returned from [`DbError::corrupted`], as [`Error`], if ..``, and without the `as`
-  clause at a `?`.
-* For `.ok_or_else(f)` and `.ok_or_else(&f)` of a callable parameter or a fn of another file,
-  remove the `allow(errors-doc-opaque)` now reported as unused (`LNT003`), and `## Forwarded from
-  values` if nothing else needs it, and add the bullet that the finding names.
-* Reword free text that starts with `returned from` right after a head, such as
-  ``[`Error::Empty`] returned from the cache``, now reported as a clause without a callable.
-
 ## Known limits and when to suppress
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
@@ -4159,13 +3914,13 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   in any module, which leaves it a [helper](#helpers) that the rule may not resolve. A method that
   builds an error, such as `reader.corrupt(..)` or `self.invalid(..)`, a `T::new()` of a type
   parameter `T`, a constructor fn bound with `let`, such as `let f = Type::ctor;`, and a same-file
-  helper or `let` closure whose value calls a builder of another file keep a head without a clause,
-  as before. A callable parameter whose bound's output names a type parameter, such as
+  helper or `let` closure whose value calls a builder of another file keep a head without a clause.
+  A callable parameter whose bound's output names a type parameter, such as
   `F: Fn() -> E`, has no declared type at a `?`, so its head isn't checked there, and in a return
   position the fn's error type `E` is required, which rustdoc can't link. A `returned from` clause
   in a trait method declaration's contract isn't compared with anything.
-* An old bullet without a `returned from` clause is taken for the first builder whose type its head
-  fits, in bullet order, so with several builders and several old bullets the suggestion may land
+* A bullet without a `returned from` clause is taken for the first builder whose type its head
+  fits, in bullet order, so with several builders and several such bullets the suggestion may land
   on another bullet than the one meant. Each bullet still gets a fitting replacement. Where the
   error's type is unknown, any head that documents nothing else is taken.
 * An [error factory](#what-builds-an-error) is read by its value only, through blocks, `if` and
@@ -4357,8 +4112,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   the call unmapped and returns `Error::A` directly, which needs a `Returned directly` bullet.
 * In an [`anyhow` fn](#anyhow-fns), a context on a call that returns an `Option` is a forward of the
   call, whose bullet stands for the `None` case, as [Contexts and `anyhow`
-  fns](#contexts-and-anyhow-fns) describes, and an ``[`anyhow::Error`]`` head left over from an
-  earlier version of the rule isn't reported as stale. Remove it by hand.
+  fns](#contexts-and-anyhow-fns) describes, and an ``[`anyhow::Error`]`` head that documents no
+  error the fn builds isn't reported as stale. Remove it by hand.
 * A closure written in place in `.map_err(..)` doesn't hide the fn's bindings of its parameters'
   names, as an [error factory](#what-builds-an-error) does. So `load().map_err(|e| Error::Wrap(e))?`
   after `let e = Error::A;` maps into `Error::A`, where `load().map_err(wrap)?` with
@@ -4395,10 +4150,8 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   impl a forward, and the call of a `Box<Client>` impl is an optional forward although it is
   recursion.
 * A function that takes a fallible closure, and whose result the fn returns, is assumed to pass the
-  closure's errors on unchanged, as [Closures passed to a call](#closures-passed-to-a-call) states.
-  When the function wraps, replaces or swallows them, suppress the findings of that call with a
-  statement-level `allow(errors-doc)` whose reason says what the function does, and document the
-  errors that really leave the fn.
+  closure's errors on unchanged. When it doesn't, suppress the call's findings as [Closures passed
+  to a call](#closures-passed-to-a-call) describes.
 * A closure passed to such a function whose value is a call that can't fail, but whose return type
   the file doesn't declare, such as the comparator of
   `items.binary_search_by(|item| item.id.cmp(&id)).map_err(..)` or the `|x| x.len()` of

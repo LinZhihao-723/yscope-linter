@@ -374,8 +374,7 @@ The command line sets `skip_tests` with `--skip-tests`, which takes an optional 
   `value_delimiter = ','`. Bare, it gives an empty list, which becomes `All`. With a value, it gives
   the list, which becomes `Listed`. `--skip-tests=` and an empty entry, as in `ORG001,`, are the
   empty selector, an unknown rule, so an empty list always means the bare flag.
-* `require_equals` keeps `--skip-tests ORG001` from taking `ORG001`. It stays a `TARGET`, as it
-  would be before the list existed.
+* `require_equals` keeps `--skip-tests ORG001` from taking `ORG001`, which stays a `TARGET`.
 * `--no-skip-tests` gives `Off`, and neither flag gives `None`. So the command line overrides a
   `skip-tests` setting in both directions.
 * `--skip-tests` overrides itself and `--no-skip-tests` with clap's `overrides_with_all`, so the
@@ -383,10 +382,8 @@ The command line sets `skip_tests` with `--skip-tests`, which takes an optional 
 * `LintOptions::warnings` warns about each deprecated rule in `--rule` or `--skip-tests`, with the
   flag that names it, and about each rule without a test-code mode that `--skip-tests` names by its
   name or code.
-* `--include-tests`, from when test code was skipped by default, is a hidden flag that has no
-  effect. `LintOptions::warnings` warns about it too.
-* The `include-tests` setting of the unreleased cargo integration isn't accepted. It is an unknown
-  key, whose error lists `skip-tests`.
+* `--include-tests` is a hidden flag that has no effect. `LintOptions::warnings` warns about it too.
+* `include-tests` isn't a setting. It is an unknown key, whose error lists `skip-tests`.
 
 The path mode never reads `Cargo.toml`. Both command lines turn their shared `SettingsOptions` into
 `Settings` with the same `From` impl, and `Cli::into_config` builds its `CheckConfig` through
@@ -427,8 +424,7 @@ Both records become one meta diagnostic each in `finish`, whatever the number of
 * `` can't tell whether this file is a `#[cfg(test)]` module: ...; errors-doc, symbol-order check it
   as non-test code ``, at line 1.
 
-The rules are listed in `RuleId::ALL` order, with `is`/`checks` for one rule. A run with only
-`errors-doc` keeps the messages it had before the other rules existed.
+The rules are listed in `RuleId::ALL` order, with `is`/`checks` for one rule.
 
 A file is parsed at most once, and not at all when no enabled rule needs the tree, no `allow-item`
 needs its items and no own-line `allow` precedes a line that isn't a comment. So a
@@ -610,8 +606,8 @@ follows it. Both rules use it, so a doc line plays the same role in `comment-gre
 * `link_definition`: `[label]:` with an indent of at most 3 and a non-blank label without brackets,
   where the `:` ends the line or is followed by whitespace.
 
-These accept any indent where a docstring section needs it, such as a nested bullet. They stay as
-they are, so the docstring rules don't change with the block-start classifier.
+These accept any indent where a docstring section needs it, such as a nested bullet. They are
+separate from the block-start classifier, so the docstring rules don't depend on it.
 
 ### Block starts
 
@@ -880,16 +876,13 @@ is written as bullets or as indented, preformatted lines (see [Rejected
 alternatives](#rejected-alternatives)).
 
 `BlockQuote`, `ThematicBreak`, `SetextUnderline`, `Html`, `+` and `N)` bullets and `~~~` fences have
-no use in the y-scope code bases. They stay because the block-start classifier follows CommonMark,
-and none of them misfires.
+no use in the y-scope code bases. They are recognized because the block-start classifier follows
+CommonMark, and none of them misfires.
 
 The paragraph machine and the fit test share one definition of where a block starts. The machine
 asks whether `N` opens a block after `L`, and the fit test asks whether the rest of `N` would, after
 the same `L`. So a line that the machine joins as continuation text is never made a block by a
-move, and a fill that the rule asks for never changes the rendered structure. Before the classifier,
-the fit test moved only the first word, and Spider's
-`components/spider-storage/src/state/test_utils.rs` had a false positive: moving `` `num_children ``
-up left ``- 1`, in order.``, a list item that splits the code span.
+move, and a fill that the rule asks for never changes the rendered structure.
 
 Classification is relative to the open list item, as in CommonMark. A list item indented by 4 or
 more columns from its container is indented text, not a nested item, and starts a `Preformatted`
@@ -913,14 +906,6 @@ The model has three parts:
 * The [comparison](#comparison) pairs the two sides with the [matching
   rules](#symbol-paths-and-matching), per subsection, and reports missing, stale and misplaced
   documentation and `as` clauses that don't fit the mapping.
-
-The format is phases A to C of
-[y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23). Phase B added the
-presence check of `Forwarded from values`, which [`errors-doc-opaque`](#errors-doc-opaque) runs, and
-dropped the relaxations of the reverse checks beside opaque sites and unresolved mappers. Phase C
-added the heuristic for [closures passed to calls](#closures-passed-to-calls), [spawned
-tasks](#spawned-tasks), and the constraints of [pass-through and error-building
-helpers](#helper-and-pass-through-resolution).
 
 ### Stages
 
@@ -982,8 +967,8 @@ type as one that can't carry an error: none, an empty tuple or `!`, after parent
 `impl Future` whose `Output` is one of these, recursively. `ErrorFreeReturn::Nothing` and
 `ErrorFreeReturn::Never` tell which. An `UnfailingFn` records the fn's name, attributes, ending,
 anchor and header, which `fn_lines` computes for both kinds of fn. `collect` and
-`collect_unfailing` run the same walk and keep one list each, so `FileIndex` and
-`errors-doc-opaque` are unchanged.
+`collect_unfailing` run the same walk and keep one list each, and `errors-doc-opaque` reads only
+`collect`'s.
 
 Each `FnItem` records:
 
@@ -1114,10 +1099,11 @@ meaning of its own: it is preamble prose like any other.
 gets a finding and is read as the title it resembles, or not at all; a wrong level, an order
 violation and a second subsection of a kind get findings, and the second's bullets join the first's;
 an empty `Returned directly` or `Forwarded from calls`, and a `Forwarded from values` without
-content, get findings. Preamble prose is kept in `preamble_prose` for the contract check. `Forwarded from values` content
-and the prose of every subsection aren't read. A header deeper than a `Forwarded from values` header
-that `split` takes for a subsection because its title resembles a known one, such as
-`### Forwarded From Calls`, is content of `Forwarded from values` unless its title is exact.
+content, get findings. Preamble prose is kept in `preamble_prose` for the contract check.
+`Forwarded from values` content and the prose of every subsection aren't read. A header deeper than
+a `Forwarded from values` header that `split` takes for a subsection because its title resembles a
+known one, such as `### Forwarded From Calls`, is content of `Forwarded from values` unless its
+title is exact.
 
 `read_direct_bullet` reads a `Returned directly` bullet into a `DirectBullet { head, as_targets,
 status, position }`:
@@ -1139,7 +1125,8 @@ status, position }`:
 `BuilderBullet`s are kept apart from `DirectBullet`s, in `ErrorsSection::builder_bullets`, so the
 twenty-odd readers of `direct_bullets` in the comparison, for coverage, stale heads, data heads,
 mapped heads and `anyhow` heads, never see them, and a builder bullet never documents a `Direct`
-error nor a plain head a `ReturnedFrom`, except as the old form that `check_builders` reports.
+error nor a plain head a `ReturnedFrom`, except as the plain direct bullet that `check_builders`
+takes for a builder and reports (see [Comparison](#comparison)).
 
 `read_call_bullet` reads a `Forwarded from calls` bullet into a
 `CallBullet { callee, as_targets, status, position }`: a link, or a one-segment code span, at the
@@ -1786,7 +1773,7 @@ An `Err(arg)` in a return position then records:
   spelling: a free fn in scope for one segment, an `impl` or trait fn of the fn's own type for a
   name of `Self`, one owned by `T` for an UpperCamelCase `T`, and a free fn anywhere in the file for
   a module qualifier). Local bindings, `let` closures and `let` fn paths are `CallForm::Local`,
-  type-parameter paths are `Generic`, and methods aren't paths, so all keep their old reading. It
+  type-parameter paths are `Generic`, and methods aren't paths, so none of them is a builder. It
   comes before `builds_own_error` and `classify_error`, so it records neither a `Direct` nor an
   opaque site, and after the `err_binding_calls` forms, so `Err(f(e))` given an `Err(e)` binding
   still maps the call's error.
@@ -1845,9 +1832,9 @@ then of each `return` value of its own (`ExitCollector` skips nested closures, a
 items). In `Builder` mode, only the leaves of its tail count. Diverging leaves are dropped. With one
 leaf left that the closure's error parameter names (`closure_error_parameter`) and that no
 enclosing `match` arm binds again (`OutcomeLeaf::is_rebound`), the leaf alone decides the
-conversion (`Mapper::Conversion`), the identity and a pass-through helper call, as before. So an
-early `return` of another value defeats those shortcuts, and `|e| { if c { return Error::A; }
-e.into() }` has two targets. Otherwise `outcome_errors` over the leaves goes through `into_mapper`.
+conversion (`Mapper::Conversion`), the identity and a pass-through helper call. So an early
+`return` of another value defeats those shortcuts, and `|e| { if c { return Error::A; } e.into() }`
+has two targets. Otherwise `outcome_errors` over the leaves goes through `into_mapper`.
 A path mapper's final step is `classify_constructor` and `into_mapper` too.
 
 `helper_fns` narrows the candidates by owner: an unqualified path calls the free fns that `free_fns`
@@ -1977,9 +1964,8 @@ An opaque site below is recorded in `opaque_sites`:
    binding holds while the closure is classified here, and, through its `ClosureContext`, while the
    visitor visits it as a nested scope. Here, the closure's parameters only get the origins of
    their values (`closure_param_origin`, "the error of" the receiver), and keep the other bindings
-   of their names, as the scan always did at this depth. `f = Err` passes the receiver's error on
-   too (`classify_passed_callable`), so `call().or_else(Err)` forwards `call`, and is an
-   error-shaped opaque site without a callee.
+   of their names. `f = Err` passes the receiver's error on too (`classify_passed_callable`), so
+   `call().or_else(Err)` forwards `call`, and is an error-shaped opaque site without a callee.
 10. Pass-through adaptors (`PASS_THROUGH_METHODS`): classify the receiver. A closure argument only
     adds mentions.
 11. Sinks, whose errors come from the items of an iterator or stream:
@@ -2267,7 +2253,7 @@ skip its value and `visit_expr_return` skip the `return` values of the innermost
 block, unless an in-place closure inside owns them. A `let` binding of such a closure
 (`record_closure_binding`) gives its tail callees `NotResult`, so a call of it inside another
 closure is no exit either. Error factories, mappers and adaptor closures read the closure's value
-as before.
+all the same.
 
 `unwrap_scope` sets `unwrapped_closure_can_annotate` for a closure passed to a call that declares no
 return type, whose body isn't an async block, and that shows no `Result` of its own
@@ -2307,21 +2293,21 @@ in place, is a traced spawn call or a variable whose `SpawnedTask` is traced, al
 only one of `recv.block_on(..)`, and takes the second argument of `timeout` or `timeout_at`. It
 peels no `.map(..)`, `?`, `.expect(..)` or `.unwrap()`, so each `?` level is counted once.
 `classify_inner_try` tries it before its looser `chain_root` lookup, which peels every method, so
-`block_on(timeout(d, f))??` is traced, and nothing that passed before changes. An awaited `X` is
-taken after peeling future wrappers (`peel_future_wrappers`), and so is the awaited spawn of
-`is_awaited_spawn`, so `Box::pin(tokio::spawn(run())).await??` is traced. `classify_fallible` checks
-it first, after peeling every error adaptor but the `.await` (`peel_join_adaptors`):
-`record_join_failure` records a `Direct` error of the head, at the `?` or at the start of the
-expression, mapped by the outermost adaptor (`bound_adaptor`): unchanged, `Converted` for a
-conversion, `Mapping::Into` for built errors, `Converted { target: None }` for an unknown mapper,
-and `context_mapping` for a context. No `From` conversion of the file respells the head. Then
-`joined_task` reads the task's result, a traced join under `?`, `.expect(..)` or `.unwrap()` after
-peeling adaptors, as the outer `?` of `handle.await.map_err(Error::Join)??` or a tail
-`handle.join().expect(..)` has it, or a name in `scope_result_bindings` (see [Bindings](#bindings)),
-and `classify_task` classifies it by its source, mapped by the outermost adaptor of the result: a
-scope is unwrapped, a call is the bound forward of its `CallBinding`, and an unknown source is an
-opaque site described as "the error that the task itself returns". The spawn call itself never
-reaches `callee_of` in these paths, so the spawn fn is never a callee.
+`block_on(timeout(d, f))??` is traced. An awaited `X` is taken after peeling future wrappers
+(`peel_future_wrappers`), and so is the awaited spawn of `is_awaited_spawn`, so
+`Box::pin(tokio::spawn(run())).await??` is traced. `classify_fallible` checks it first, after
+peeling every error adaptor but the `.await` (`peel_join_adaptors`): `record_join_failure` records a
+`Direct` error of the head, at the `?` or at the start of the expression, mapped by the outermost
+adaptor (`bound_adaptor`): unchanged, `Converted` for a conversion, `Mapping::Into` for built
+errors, `Converted { target: None }` for an unknown mapper, and `context_mapping` for a context. No
+`From` conversion of the file respells the head. Then `joined_task` reads the task's result, a
+traced join under `?`, `.expect(..)` or `.unwrap()` after peeling adaptors, as the outer `?` of
+`handle.await.map_err(Error::Join)??` or a tail `handle.join().expect(..)` has it, or a name in
+`scope_result_bindings` (see [Bindings](#bindings)), and `classify_task` classifies it by its
+source, mapped by the outermost adaptor of the result: a scope is unwrapped, a call is the bound
+forward of its `CallBinding`, and an unknown source is an opaque site described as "the error that
+the task itself returns". The spawn call itself never reaches `callee_of` in these paths, so the
+spawn fn is never a callee.
 
 #### Future wrappers
 
@@ -2415,7 +2401,7 @@ The same peeling is used wherever the scan meets a future:
 
 `?` converts an error into the fn's own error type with `From`, and so do `.into()` and `X::from` in
 an `Err(..)` argument. When the error's type has a conversion into the own error type in the file
-(`FileIndex::convert`), the error is respelled with the conversion's variants first and the old
+(`FileIndex::convert`), the error is respelled with the conversion's variants first and its own
 spellings after them. In a `Result<_, DecodeError>` fn with `impl From<ProtocolError> for
 DecodeError { fn from(e: ProtocolError) -> Self { Self::Invalid(e) } }`:
 
@@ -2789,7 +2775,7 @@ Messages quote a call bullet's reference as written, a link or a code span
 after the obligation loop, whose `ReturnedFrom` arm does nothing, and before the stale passes, so
 that the direct bullets it reports are in `reported_directs` when they run. Its own state is a
 `BuilderCheck`: the builder bullets that name a builder of the body (`named`), that document one
-(`used`) and that have a finding (`reported`), and the direct bullets taken in the old form
+(`used`) and that have a finding (`reported`), and the plain direct bullets taken for a builder
 (`adopted_directs`).
 
 * `names_builder` matches a bullet with an obligation's builder: a code span of the same name for a
@@ -2803,10 +2789,10 @@ that the direct bullets it reports are in `reported_directs` when they run. Its 
   name its builder, the first one that documents nothing and has no finding gets a head or an `as`
   finding (`builder_mismatch_finding`), and else the obligation is missing. Without them, it takes
   the first placed builder bullet that names no builder of the body or a nested one and whose head
-  fits, reported for its clause; else the first direct bullet in the old form (`old_builder_bullet`:
-  not adopted, paired, reported, nor in `mapped` or `callee_heads`, with a head that fits the
-  error's type, the fn's own error type or a variant of either, or anything for an unknown type),
-  reported with the clause to add if it is placed and silently taken otherwise; else it is missing.
+  fits, reported for its clause; else the first plain direct bullet (`old_builder_bullet`: not
+  adopted, paired, reported, nor in `mapped` or `callee_heads`, with a head that fits the error's
+  type, the fn's own error type or a variant of either, or anything for an unknown type), reported
+  with the clause to add if it is placed and silently taken otherwise; else it is missing.
 * `builder_bullet_findings` then reports the builder bullets without a finding: a misplaced one, a
   placed one that names no builder of the body nor a nested builder (`BodyFacts::nested_builders`)
   as stale, one that names a fn in a code span, told to link it, and one with an `as` clause in an
@@ -2847,9 +2833,8 @@ rule reuses the model of `errors-doc` and adds no analysis of its own:
    skipped.
 3. `body::scan` gives the fn's `opaque_sites`. Each one is a diagnostic at its position, with the
    description and, for a nested site, the scope's kind in its message.
-4. `presence_diagnostic` checks the `Forwarded from values` subsection, phase B of
-   [y-scope/yscope-linter#23](https://github.com/y-scope/yscope-linter/issues/23). The sites without
-   a `nested_scope` are at the fn's own depth, and `FileContext::is_confirmed` tells which of them a
+4. `presence_diagnostic` checks the `Forwarded from values` subsection. The sites without a
+   `nested_scope` are at the fn's own depth, and `FileContext::is_confirmed` tells which of them a
    statement-level `allow` of the rule confirms, by line. The subsection is the first header of
    `ErrorsSection::subsections` of kind `ForwardedFromValues`, which also holds titles that only
    resemble it, at any level. Without that header and with a confirmed site, the finding is at the
@@ -3073,8 +3058,8 @@ src/a.rs:41:5: ORG001 symbol-order: pub fn `new` should come before private fn `
 
 The anchor span runs from the first line of the earlier of the flagged and the reference item to the
 last line of the later one, so a change anywhere between them, such as an inserted item that makes
-an old one misplaced, reports it. The fn header is the flagged item's `ItemLines::header`, so an
-`allow(symbol-order)` right above the item, or between its doc and its signature, covers it.
+an existing one misplaced, reports it. The fn header is the flagged item's `ItemLines::header`, so
+an `allow(symbol-order)` right above the item, or between its doc and its signature, covers it.
 
 ## type-params-doc
 
@@ -3153,9 +3138,7 @@ Every diagnostic has the item's span as its anchor and the item's header as its 
 The rule checks the tuple convention of the y-scope Rust `coding-style.md`: a tuple return value is
 documented as a bulleted list of its elements, in order, after the intro `A tuple containing:`. For
 a `Result` of a tuple, the intro is `A tuple on success, containing:`, after the "on success"
-convention of `# Returns`. The rule was requested in
-[y-scope/yscope-linter#17](https://github.com/y-scope/yscope-linter/issues/17), after variants such
-as `On success, a tuple containing:` drifted across CLP.
+convention of `# Returns`.
 
 Checked items, from `doc_items::collect`: documented fns of every kind, with
 `DocItemKind::signature` giving their signature (free fns, nested ones too, inherent methods, trait
@@ -3310,8 +3293,8 @@ handles it after the `allow-item`s, before the statement units are extended:
   The syntax tree is parsed for this only when a rule confirmed per statement skips test code and
   the file may have a rejection.
 
-`Suppression::covers` needs no change for these rules: their diagnostics have no fn header, so only
-a `Unit` whose lines hold the site's line covers one, and rule ids keep the confirmations of
+`Suppression::covers` has no special case for these rules: their diagnostics have no fn header, so
+only a `Unit` whose lines hold the site's line covers one, and rule ids keep the confirmations of
 `errors-doc` and `errors-doc-opaque` apart.
 
 `FileContext::confine_units` runs the header rejection and then the statement extension below, both
@@ -3378,11 +3361,10 @@ internals](#suppression-internals) describes.
 
 `FileDiagnostic` pairs a diagnostic with its file path, as `source::discover` normalized it.
 `sort_and_dedup` sorts by path, line, column, rule or meta name and message, and removes the
-duplicates that would print the same line. Sorting by name rather than by code keeps the order the
-output had before codes existed. `render` prints the text format, `<path>:<line>:<column>: <code>
-<name>: <message>`, or a GitHub workflow command titled `<code> <name>`. In the GitHub format, `%`,
-`\r` and `\n` are percent-encoded everywhere, and `:` and `,` are also encoded in the property
-values.
+duplicates that would print the same line. It sorts by name rather than by code. `render` prints
+the text format, `<path>:<line>:<column>: <code> <name>: <message>`, or a GitHub workflow command
+titled `<code> <name>`. In the GitHub format, `%`, `\r` and `\n` are percent-encoded everywhere, and
+`:` and `,` are also encoded in the property values.
 
 ## Line ranges and the diff filter
 
@@ -3541,8 +3523,9 @@ Errors the scan can't attribute:
 * An `Err(..)` bound with `let` and returned later, or the `break Err(..)` value of a loop, isn't in
   a return position, so it records nothing.
 * `?` in closures and async blocks records no obligation, by design. Their callees are nested
-  callees, which only keep call bullets. A closure that a call in a return position runs in
-  place is the exception.
+  callees, which only keep call bullets. The exceptions are a closure that a call in a return
+  position runs in place, a closure or async block passed to such a call, and what a traced task
+  runs.
 * An in-place closure keeps its `?` sites and `return`s nested when its call isn't classified in a
   return position: when its result is bound and returned later (`let result = (|| ..)(); result?`),
   and when the call is under `.context(..)`, `.with_context(..)` or `.map_err(..)`, whose case only
@@ -3588,9 +3571,10 @@ Errors the scan can't attribute:
   derived, trait-provided or macro-generated `Type::default()` of a type of the file is a
   `ReturnedFrom`, and `module::f(..)` is a helper whenever the file has a free fn `f` anywhere. A
   method that builds an error, a `T::new()` of a type parameter, a `let f = Type::ctor;` binding and
-  a same-file helper or `let` closure that calls a builder of another file keep their old reading,
-  including the any-head `HelperError`. A builder bullet in a trait method declaration's contract
-  isn't compared, since `contract_findings` reads `direct_bullets` only.
+  a same-file helper or `let` closure that calls a builder of another file aren't `ReturnedFrom`s:
+  they are read as [Error expressions](#error-expressions) describes, including the any-head
+  `HelperError`. A builder bullet in a trait method declaration's contract isn't compared, since
+  `contract_findings` reads `direct_bullets` only.
 * `From` conversions declared in another file aren't resolved. A variant converted into a wrapper
   enum by `.into()` or `?` is the inner variant, and a forwarded call's converted error is a
   `Forward` of the callee.
@@ -3635,8 +3619,8 @@ Matching:
   (`let joined = timeout(d, h).await?;`), and a multi-argument spawn such as
   `Retry::spawn(strategy, || ..)` aren't. A custom one-argument `spawn` is traced as a task.
 * Two timeout recognizers coexist: the strict `timed_out_future`, for joins and `Ok(r)` patterns,
-  and the loose `chain_root` lookup of `classify_inner_try`, kept as its fallback so that nothing
-  that passed before changes. They differ for forms such as `timeout(d, f).await.map(g)??`.
+  and the loose `chain_root` lookup of `classify_inner_try`, its fallback. They differ for forms
+  such as `timeout(d, f).await.map(g)??`.
 * The `Ok(r)` of a timeout is read only directly on the timeout in a `match`, `if let` or
   `while let`: not a nested pattern (`Ok(Ok(v))`), a `let`-`else`, a `.map(..)` on the scrutinee, or
   a binding of the timeout's result.
@@ -3698,9 +3682,9 @@ What `symbol-order` checks:
   crate-local names.
 * An impl block whose self type is a qualified path, a type alias or a generic parameter is exempt,
   even if it is placed far from its type.
-* Lexicographically smallest kept items may flag an old item rather than the one a change inserted:
-  inserting a private fn between two `pub` fns flags the later `pub` fn. The anchor span still
-  covers the inserted lines.
+* Lexicographically smallest kept items may flag an existing item rather than the one a change
+  inserted: inserting a private fn between two `pub` fns flags the later `pub` fn. The anchor span
+  still covers the inserted lines.
 * Items generated by macros are invisible, and macro invocations are exempt.
 
 What `type-params-doc` and `trait-params-doc` check:
@@ -3722,7 +3706,7 @@ What `tuple-returns-doc` checks:
   at the bullet's indent or a line indented two spaces under `1. `, starts a prose paragraph in
   `DocSection::content`, although CommonMark continues the bullet. That raises `num_prose_before`
   for the later bullets, so they aren't counted and the fn may get a count finding it doesn't
-  deserve. The grouping is shared with `errors-doc`, so it isn't changed for this rule.
+  deserve. The grouping is shared with `errors-doc`, so this rule doesn't adjust it.
 
 Input:
 
@@ -3739,16 +3723,16 @@ Cargo mode:
 
 ## Rejected alternatives
 
-* Keeping a trailing-`:` boundary, everywhere or in plain `//` comments only. The boundary would
-  hide real misses, such as `// There should be 3 submissions:` followed by a short sentence in
-  `components/log-ingestor/tests/test_compression_listener.rs`. The only false positive it prevented
-  is a formula line after a colon, which `Formula` exempts on its own.
-* Keeping a hard-break `\` boundary. The only `\` line ending in the y-scope code is in an already
-  preformatted ASCII tree. An earlier `Html` line kind, matched on a leading `<`, misfired on
-  `<https://...>` autolinks. `Html` is back as the classifier's HTML block start conditions, which
-  autolinks don't meet.
+* A trailing-`:` boundary, everywhere or in plain `//` comments only. The boundary would hide real
+  misses, such as `// There should be 3 submissions:` followed by a short sentence in
+  `components/log-ingestor/tests/test_compression_listener.rs`. The only false positive it would
+  prevent is a formula line after a colon, which `Formula` exempts on its own.
+* A hard-break `\` boundary. The only `\` line ending in the y-scope code is in an already
+  preformatted ASCII tree.
+* An `Html` line kind matched on a leading `<`. It would misfire on `<https://...>` autolinks.
+  `Html` follows the classifier's HTML block start conditions, which autolinks don't meet.
 * Splitting the next line into words at whitespace everywhere, code spans and links included. The
-  rule then asked to pull up the first half of a code span, such as `` `AsyncFnOnce() `` from
+  rule would then ask to pull up the first half of a code span, such as `` `AsyncFnOnce() `` from
   `` `AsyncFnOnce() -> DbConnectorType` ``, which leaves the span split across lines: unreadable,
   and not found by a search for the whole span.
 * Tokenizing each line on its own. A code span or a link that already spans two lines would then be
@@ -3759,19 +3743,18 @@ Cargo mode:
 * Asking for the first word only, and leaving the Markdown check to the reader. A move that turns
   the rest of the line into a block can't be applied, so the rule would ask for a fill it then
   rejects, or worse, one that changes the docs.
-* Dropping the `#[cfg(test)]` skip. It is kept behind `--skip-tests`, and the inconsistency between
-  inline and out-of-line modules is fixed by the parent-file lookup instead. Integration test crates
-  under `tests/` are neither, so their helpers stay checked, which is why pattern-taking macros are
-  handled.
-* Keeping a bullet that lists several callees. One bullet per callee lets each carry its own `as`
-  clause.
+* No `#[cfg(test)]` skip at all. The skip is opt-in through `--skip-tests`, and the parent-file
+  lookup treats inline and out-of-line test modules alike. Integration test crates under `tests/`
+  are neither, so their helpers stay checked, which is why pattern-taking macros are handled.
+* A bullet that lists several callees. One bullet per callee lets each carry its own `as` clause.
 * Checking `as` targets against implicit `?` conversions. It needs the callee's error type and the
   `From` impls of other files, and a plain `call()?` may convert nothing, so an `as` the rule
   can't check would read as checked.
 * One bullet per mapping of a callee, or an `as` clause that lists every mapping's targets joined
   with `or` when a callee's errors leave in more than one way. The first documents one callee
   several times; the second reads as one mapper that builds several variants, and can't say which
-  forwards are unmapped. The maintainer chose no `as` clause, with free text for the mappings.
+  forwards are unmapped. A callee mapped more than one way takes no `as` clause, with free text for
+  the mappings.
 * Deciding second bullets by a shared pairing, two bullets that pair with a common obligation. A
   one-segment unresolved call pairs with any bullet of its name, so ``[`a::load`]`` and
   ``[`b::load`]`` would be duplicates beside `a::load()` and a glob-imported `load()`. Duplicates
@@ -3782,35 +3765,31 @@ Cargo mode:
   ``[`anyhow::Error`]``, or name a type the caller sees only through it.
 * An `as` clause that lists a mapper's targets joined with `or`, as in
   ``as [`Error::A`] or [`Error::B`]``, for a closure or a mapper fn with more than one target. It
-  can't name a passed-on or converted branch, so it read as true when it wasn't, and it is a second
-  format beside the free text of a callee mapped more than one way. The maintainer chose no `as`
-  clause for any mapping with more than one target, with free text for the targets.
+  can't name a passed-on or converted branch, so it would read as true when it isn't, and it would
+  be a second format beside the free text of a callee mapped more than one way. A mapping with more
+  than one target takes no `as` clause, with free text for the targets.
 * A finding per target, a `Forward` or an `Either` for each error a mapper builds. One callee would
   get several obligations of one mapping, and the group rule makes it mixed anyway.
 * Naming a conversion branch's target in the ways a finding lists, such as
   ``converted into [`Error`]``, beside the errors a mapper builds. A branch that passes the error on
   or calls an unresolved mapper has no nameable target, so the branches the rule can't name count
   as one target, ``mapped another way``, and a conversion is one of them.
-* Keeping an ``[`anyhow::Error`]`` head as the documentation of a context on a call in an `anyhow`
-  fn, since the receiver may be an `Option`. One head then stood for every context of the fn, also
-  for calls whose `Result` errors the fn forwards, while the head was written for a `bail!` or an
-  `ensure!`. A context on a call is a forward, whose bullet stands for the `None` case.
+* An ``[`anyhow::Error`]`` head as the documentation of a context on a call in an `anyhow` fn,
+  since the receiver may be an `Option`. One head would then stand for every context of the fn,
+  also for calls whose `Result` errors the fn forwards, while such a head is written for a `bail!`
+  or an `ensure!`. A context on a call is a forward, whose bullet stands for the `None` case.
 * Reading an error factory's `return` values as a mapper's are. It would change which errors a
-  factory builds in `Err(..)` and `.ok_or_else(..)`, which is out of the scope of the `as` rule, so
-  a factory's `return` stays unread, as a known limit.
+  factory builds in `Err(..)` and `.ok_or_else(..)`, so a factory's `return` stays unread, as a
+  known limit.
 * Treating a tail call as not forwarding. A tail call returns the callee's `Result`, so its errors
-  leave the fn as they do with `?`. The false positives of tail calls such as
-  `OnceCell::get_or_try_init(Self::init)` were the callee's own: `get_or_try_init` forwards the
+  leave the fn as they do with `?`. The apparent false positives of tail calls such as
+  `OnceCell::get_or_try_init(Self::init)` are the callee's own: `get_or_try_init` forwards the
   errors of `Self::init`, so its bullet documents the call.
 * Taking an argument passed by name, such as the `Self::init` of `get_or_try_init(Self::init)` or a
-  callable parameter, as another spelling of the call. One bullet for the argument then documented
-  the whole call, the callee was never required, and a predicate such as the `is_ok` of
-  `retry(3, grpc_call, is_ok)` documented `retry`. The callee's own docs cover what it does with
-  its arguments, and a closure passed in its place keeps the argument's errors documentable.
-* Requiring the calls inside a closure passed to a helper. `?` in a closure belongs to the closure,
-  unless the helper is one of the `IN_PLACE_FNS`, which return the closure's value. The closure's
-  built errors document the helper call instead, and its calls keep `Forwarded from calls` bullets
-  as nested callees.
+  callable parameter, as another spelling of the call. One bullet for the argument would then
+  document the whole call, the callee would never be required, and a predicate such as the `is_ok`
+  of `retry(3, grpc_call, is_ok)` would document `retry`. The callee's own docs cover what it does
+  with its arguments, and a closure passed in its place keeps the argument's errors documentable.
 * Skipping the nested-scope depth for every in-place closure in the visitor. A closure called on the
   spot and handled locally, `let r = (|| ..)(); if let Err(e) = r { warn!(..) }`, is the try-block
   idiom, and its `?` sites would then become obligations of the fn. The second visit is driven by
@@ -3823,11 +3802,11 @@ Cargo mode:
 * Resolving `From` conversions across files. It needs module resolution, which is a non-goal.
   Same-file conversions cover the false positives seen, and an explicit conversion's `as` clause
   accepts any variant of its target type.
-* Keeping bullets beside opaque sites, as the reverse checks did before phase B of #23: an
-  unresolved mapper kept every direct bullet, an opaque source kept the heads that name error types,
-  and a mentioned or file-called function kept its call bullet. The errors of an opaque site go
-  under `Forwarded from values` instead, whose presence `errors-doc-opaque` checks, so a bullet kept
-  for them would document them twice, in a subsection whose checks it escapes.
+* Exempting bullets from going stale beside opaque sites: every direct bullet beside an unresolved
+  mapper, the heads that name error types beside an opaque source, and the call bullet of a
+  mentioned or file-called function. The errors of an opaque site go under `Forwarded from values`
+  instead, whose presence `errors-doc-opaque` checks, so a bullet exempted for them would document
+  them twice, in a subsection whose checks it escapes.
 * Keying the presence of `Forwarded from values` on any opaque site at the fn's own depth. An
   unconfirmed site isn't reviewed yet, and a reviewer may rewrite it with a mapper rather than
   document it, so only a confirmed site requires the subsection.
@@ -3835,10 +3814,10 @@ Cargo mode:
   prefix. A header `allow`, an `allow-item`, a region or an `allow-file` confirms all sites at once,
   and a set prefix confirms them without naming the rule, which defeats a per-site review. Only a
   statement-level `allow` that names `errors-doc-opaque` confirms a site.
-* Pairing a converted foreign error with any unmatched own-type direct bullet. It accepted any
-  unrelated `Error::*` bullet and kept every such bullet from going stale, so one conversion
-  silenced the section.
-* Pairing any two qualified paths with the same last segment in the loose pass. It accepted a
+* Pairing a converted foreign error with any unmatched own-type direct bullet. It would accept any
+  unrelated `Error::*` bullet and keep every such bullet from going stale, so one conversion would
+  silence the section.
+* Pairing any two qualified paths with the same last segment in the loose pass. It would accept a
   call bullet that names the wrong function, such as `` [`Cache::load`] `` for
   `Storage::load()?`. The loose pass needs a trait or an alias to link the qualifiers.
 * Checking more `impl Future` shapes. `Output` is often an alias that doesn't end in `Result`, so
@@ -3854,16 +3833,16 @@ Cargo mode:
 * Positional targets in cargo mode, intersected with the packages' files. The path mode already
   lints given files, and the intersection would have to define which package's settings a file
   outside every package gets. `--diff` is the narrowing that CI needs.
-* Naming the package exclusion `--exclude`, as cargo does. It would change the meaning of the
-  existing `--exclude <PATH>` between the two binaries.
+* Naming the package exclusion `--exclude`, as cargo does. `--exclude <PATH>` would then mean
+  different things in the two binaries.
 * Warning, as cargo does, about an `--exclude-package` name that matches no member. A typo would
   then lint the package it meant to skip, with only a warning that CI doesn't fail on.
 * Overriding excludes by precedence, like the other settings. A package that excludes its generated
   module would then drop the workspace's excludes, which can point into any package.
 * Reading `Cargo.toml` settings in the path mode. A path target has no package, and a file's nearest
   `Cargo.toml` isn't necessarily its package's, so the path mode stays free of cargo.
-* Skipping test code by default, with `--include-tests` to check it. The y-scope guides apply to
-  test code too, and a skip that is on by default hides findings that nobody asked to hide.
+* Skipping test code by default, with a flag to check it. The y-scope guides apply to test code
+  too, and a skip that is on by default hides findings that nobody asked to hide.
 * One `--skip-tests[=<BOOL>]` flag with an optional value. `--no-skip-tests` beside it is the form
   clap and cargo users know for a boolean, and the optional value is the list of rules instead.
 * A separate repeatable flag for the list, such as `--skip-tests-for <RULE>`. It would be a fourth
@@ -3876,10 +3855,6 @@ Cargo mode:
 * Two per-rule `bool`s, whether a rule has a test-code mode and its default. A rule without a
   test-code mode would still declare a default that nothing reads. One `TestCodeMode` rules that
   combination out, and its exhaustive match still makes every rule, including a future one, decide.
-* Keeping `include-tests` as a deprecated setting. No release read it, so there is no `Cargo.toml`
-  to migrate, and a second key for one setting would need its own precedence rule.
-* Making `--include-tests` act as `--no-skip-tests`. No release read settings, so the flag had no
-  setting to override, and as a no-op it keeps the output of every released invocation.
 
 ## Open questions
 
