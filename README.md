@@ -147,12 +147,15 @@ its name or code.
 >   A `let` closure passed by name and an async block written in the call count too. The rule
 >   assumes that the function passes the closure's errors on unchanged; where it doesn't, suppress
 >   the call's findings with a statement-level `allow(errors-doc)` whose reason says what the
->   function does. Any call or macro that is the closure's value counts as an exit, whatever it
->   returns, so `run(|x| x.len())` in a return position requires ``[`len`]'s errors.``, and
->   `run(|| json!(x))` requires ``[`json!`]'s errors.``; suppress such a call the same way. A bullet for the call no longer stands in for the closure's errors, nor the other way
->   around, and the message "`f` forwards errors from `g`, whose closures return .." is gone. A
->   closure's value no longer spells the call, so ``[`Client::start_job`]'s errors.`` no longer
->   documents `call_with_retry(cfg, || client.start_job(..))`.
+>   function does. A call or macro that is the closure's value counts as an exit, unless the file
+>   declares the call to return something other than a `Result`, as
+>   [#35](https://github.com/y-scope/yscope-linter/issues/35) adds below, so `run(|x| x.len())` in
+>   a return position requires ``[`len`]'s errors.``, and `run(|| json!(x))` requires
+>   ``[`json!`]'s errors.``, or a declared return type of the closure. A bullet for the call no
+>   longer stands in for the closure's errors, nor the other way around, and the message "`f`
+>   forwards errors from `g`, whose closures return .." is gone. A closure's value no longer spells
+>   the call, so ``[`Client::start_job`]'s errors.`` no longer documents
+>   `call_with_retry(cfg, || client.start_job(..))`.
 > * A spawned task that the fn awaits or joins in a return position, spawned with one argument
 >   directly or through a `let`, is traced. Its join error needs the head
 >   ``[`tokio::task::JoinError`]``, or ``[`std::thread::Result`]`` for a joined thread, under
@@ -364,6 +367,38 @@ its name or code.
 > [Closures passed to a call](docs/rules/errors-doc.md#closures-passed-to-a-call),
 > [Helpers](docs/rules/errors-doc.md#helpers),
 > [The `as` clause](docs/rules/errors-doc.md#the-as-clause) and
+> [Migrating](docs/rules/errors-doc.md#migrating).
+
+> [!IMPORTANT]
+> [#35](https://github.com/y-scope/yscope-linter/issues/35) reads the declared return types of the
+> calls that are the values of closures passed to calls. A run that passed before may fail:
+>
+> * A call that is the value of a closure or an async block, which the file declares to return
+>   something other than a `Result`, is no exit, such as `|| self.hook_context(id)` with
+>   `fn hook_context(&self, id: u64) -> HookContext`, `|| make_context(id)`, `|| Self::job(id)` or
+>   a call of `build: impl FnOnce() -> HookContext`. So a bullet for it, such as
+>   ``[`hook_context`]'s errors.``, is reported as stale, also in a closure that the fn doesn't
+>   run, such as the `make_context` of `ids.iter().map(|id| make_context(*id))`, where it was
+>   accepted as a nested callee. An `Option<..>`, an `impl Trait`, a type parameter or an alias of
+>   the file still counts as a possible `Result`.
+> * A closure that declares a return type that isn't a `Result`, such as
+>   `|| -> HookContext { HookContext::job(job_id) }`, has no exits, so a bullet for its value call
+>   is reported as stale. One that declares an `Option<..>` is unchanged.
+> * A statement-level `allow(errors-doc)` written only because such a closure value can't fail, such
+>   as the one on `retry_with_backoff(|| self.hook_context(id))`, covers nothing now and is reported
+>   as unused (`LNT003`), and the findings of the outer call that it hid are reported once it is
+>   removed.
+> * The finding for a closure's value call whose return type the rule can't read, in a closure that
+>   declares none and doesn't visibly return a `Result`, now reads "can't tell whether `g` can
+>   fail: add "* [`g`]'s errors." if it can, or declare the closure's return type, as in
+>   `|..| -> T { .. }`, if it can't", in place of "`f` forwards errors from `g`, but ..".
+>
+> To migrate: remove the bullets and suppressions reported as stale or unused; for a closure whose
+> value calls a fn of another crate that can't fail, such as `|| HookContext::job(job_id)` or
+> `|channel| { XClient::new(channel) }`, declare the closure's return type, as in
+> `|| -> HookContext { HookContext::job(job_id) }`, or pass the fn path, as in
+> `ConnectionPool::connect(endpoint, XClient::new)`, in place of an `allow(errors-doc)`. See
+> [Closure values](docs/rules/errors-doc.md#closure-values) and
 > [Migrating](docs/rules/errors-doc.md#migrating).
 
 > [!IMPORTANT]

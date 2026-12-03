@@ -1,6 +1,8 @@
 //! The item walk: finds the fns whose `# Errors` section can be checked, with the impl or trait
 //! context their paths are matched in.
 
+use std::collections::HashMap;
+
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
@@ -44,6 +46,10 @@ pub struct FnItem<'ast> {
     /// as [`is_callable_type`] decides.
     pub callable_params: Vec<String>,
 
+    /// The outputs that the callable bounds of each of [`Self::callable_params`] declare, as
+    /// [`callable_outputs`] finds them, by the parameter's name.
+    pub callable_param_outputs: HashMap<String, Vec<CallableOutput<'ast>>>,
+
     pub scope: SymbolScope,
 
     /// The names of the inline modules around the fn, outermost first.
@@ -52,6 +58,11 @@ pub struct FnItem<'ast> {
     /// Whether the fn is an associated fn of an impl or a trait, so an unqualified call can't call
     /// it.
     pub is_associated: bool,
+
+    /// The last segment of the self type of the impl the fn is a method of, or [`None`] outside an
+    /// impl, for a self type that isn't a path, or for a self type that is a type parameter of the
+    /// impl.
+    pub impl_self_type: Option<String>,
 
     /// The last segment of the self type of the trait impl the fn is a method of, or [`None`]
     /// outside a trait impl, for a self type that isn't a path, or for a self type that is a type
@@ -70,6 +81,22 @@ pub struct FnItem<'ast> {
 
     /// The lines from the fn's first attribute or doc line through its `fn` keyword.
     pub header: LineSpan,
+}
+
+/// The output that a callable bound of a parameter declares.
+///
+/// # Type Parameters
+///
+/// * `'ast` - The lifetime of the syntax tree the fn is in.
+pub enum CallableOutput<'ast> {
+    /// A `Fn`, `FnMut` or `FnOnce` bound or a fn pointer, whose call returns `output`.
+    Call { output: &'ast syn::ReturnType },
+
+    /// An `AsyncFn`, `AsyncFnMut` or `AsyncFnOnce` bound, whose call returns a future of `output`.
+    AsyncCall { output: &'ast syn::ReturnType },
+
+    /// A `Future` or an `IntoFuture` bound, or a callable bound written without parentheses.
+    Unknown,
 }
 
 /// Collects every fn of `syntax_tree` that returns a `Result` or an `impl Future` of a `Result`:
@@ -199,9 +226,16 @@ impl<'ast> ItemWalker<'ast> {
             })
             .collect();
         let callable_type_params = callable_type_params(&sig.generics);
-        let callable_params = typed_params
+        let callable_inputs: Vec<&(String, &syn::Type)> = typed_params
             .iter()
             .filter(|(_, ty)| is_callable_type(ty, &callable_type_params))
+            .collect();
+        let callable_param_outputs = callable_inputs
+            .iter()
+            .map(|(name, ty)| (name.clone(), callable_outputs(ty, &sig.generics)))
+            .collect();
+        let callable_params = callable_inputs
+            .into_iter()
             .map(|(name, _)| name.clone())
             .collect();
         let param_names = typed_params.into_iter().map(|(name, _)| name).collect();
@@ -234,9 +268,11 @@ impl<'ast> ItemWalker<'ast> {
             param_names,
             pattern_param_names,
             callable_params,
+            callable_param_outputs,
             scope: SymbolScope::new(context.self_names, generic_params),
             module_path: self.module_path.clone(),
             is_associated: context.is_associated,
+            impl_self_type: context.impl_self_type,
             trait_impl_self_type: context.trait_impl_self_type,
             own_error_type,
             is_anyhow,
@@ -438,6 +474,127 @@ fn is_callable_type(ty: &syn::Type, callable_type_params: &[String]) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+/// Finds the outputs that the callable bounds of a parameter of type `ty` declare, where the type
+/// parameters of `generics` are bound inline or in the `where` clause:
+///
+/// * A fn pointer declares its output.
+/// * A `Fn*` or `AsyncFn*` bound of an `impl` or `dyn` type, or of a type parameter, declares its
+///   parenthesized output, and a `Future` or an `IntoFuture` bound an unknown one, as
+///   [`bound_output`] finds them.
+/// * A reference, `Box` or `Pin` declares the outputs of the types it holds.
+///
+/// # Type Parameters
+///
+/// * `'ast` - The lifetime of the syntax tree the fn is in.
+///
+/// # Returns
+///
+/// The outputs, one for each callable bound.
+fn callable_outputs<'ast>(
+    ty: &'ast syn::Type,
+    generics: &'ast syn::Generics,
+) -> Vec<CallableOutput<'ast>> {
+    match peel_type_parens(ty) {
+        syn::Type::FnPtr(type_fn_ptr) => vec![CallableOutput::Call {
+            output: &type_fn_ptr.output,
+        }],
+        syn::Type::ImplTrait(type_impl_trait) => type_impl_trait
+            .bounds
+            .iter()
+            .filter_map(bound_output)
+            .collect(),
+        syn::Type::TraitObject(type_trait_object) => type_trait_object
+            .bounds
+            .iter()
+            .filter_map(bound_output)
+            .collect(),
+        syn::Type::Reference(type_reference) => callable_outputs(&type_reference.elem, generics),
+        syn::Type::Path(type_path) => {
+            if let Some(ident) = type_path.path.get_ident() {
+                return type_param_bounds(ident, generics)
+                    .filter_map(bound_output)
+                    .collect();
+            }
+            let Some(last_segment) = type_path.path.segments.last() else {
+                return Vec::new();
+            };
+            let syn::PathArguments::AngleBracketed(arguments) = &last_segment.arguments else {
+                return Vec::new();
+            };
+            if last_segment.ident != "Box" && last_segment.ident != "Pin" {
+                return Vec::new();
+            }
+            arguments
+                .args
+                .iter()
+                .flat_map(|argument| match argument {
+                    syn::GenericArgument::Type(inner) => callable_outputs(inner, generics),
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// # Type Parameters
+///
+/// * `'ast` - The lifetime of the syntax tree the fn is in.
+///
+/// # Returns
+///
+/// The bounds of the type parameter `ident` of `generics`, inline and in the `where` clause.
+fn type_param_bounds<'ast>(
+    ident: &syn::Ident,
+    generics: &'ast syn::Generics,
+) -> impl Iterator<Item = &'ast syn::TypeParamBound> {
+    let inline = generics
+        .type_params()
+        .filter(move |type_param| type_param.ident == *ident)
+        .flat_map(|type_param| &type_param.bounds);
+    let in_where = generics
+        .where_clause
+        .iter()
+        .flat_map(|where_clause| &where_clause.predicates)
+        .filter_map(move |predicate| match predicate {
+            syn::WherePredicate::Type(predicate_type)
+                if matches!(
+                    &predicate_type.bounded_ty,
+                    syn::Type::Path(type_path) if type_path.path.is_ident(ident)
+                ) =>
+            {
+                Some(&predicate_type.bounds)
+            }
+            _ => None,
+        })
+        .flatten();
+    inline.chain(in_where)
+}
+
+/// # Returns
+///
+/// The output that `bound` declares if it is one of [`known_apis::CALLABLE_TRAITS`]: unknown for
+/// `Future` and `IntoFuture`, and the parenthesized output of a `Fn*` or `AsyncFn*` bound, or
+/// [`None`] for any other bound.
+fn bound_output(bound: &syn::TypeParamBound) -> Option<CallableOutput<'_>> {
+    if !is_callable_bound(bound) {
+        return None;
+    }
+    let syn::TypeParamBound::Trait(trait_bound) = bound else {
+        return None;
+    };
+    let last_segment = trait_bound.path.segments.last()?;
+    let syn::PathArguments::Parenthesized(arguments) = &last_segment.arguments else {
+        return Some(CallableOutput::Unknown);
+    };
+    let output = &arguments.output;
+    if last_segment.ident.to_string().starts_with("Async") {
+        Some(CallableOutput::AsyncCall { output })
+    } else {
+        Some(CallableOutput::Call { output })
     }
 }
 
@@ -857,5 +1014,54 @@ mod tests { use anyhow::Result; }"
             self_types,
             [Some("Server".to_owned()), None, None, None, None]
         );
+    }
+
+    #[test]
+    fn callable_param_outputs_are_found_in_every_callable_form() {
+        use quote::ToTokens;
+
+        let source_text = concat!(
+            "fn f<Make: FnOnce() -> Ctx, Build, Run: AsyncFn() -> Ctx>(\n",
+            "    make: Make,\n",
+            "    build: Build,\n",
+            "    run: Run,\n",
+            "    unit: impl FnOnce(),\n",
+            "    out: impl FnOnce() -> Ctx,\n",
+            "    ptr: fn(u8) -> Ctx,\n",
+            "    by_ref: &dyn Fn() -> Ctx,\n",
+            "    boxed: Box<dyn Fn() -> Ctx>,\n",
+            "    pinned: Pin<Box<dyn Future<Output = Ctx>>>,\n",
+            "    fut: impl Future<Output = Ctx>,\n",
+            "    plain: Ctx,\n",
+            ") -> Result<(), E> where Build: Fn(u8) -> Ctx + Clone { Ok(()) }\n",
+        );
+        let syntax_tree = syn::parse_file(source_text).expect("valid file");
+        let fn_items = collect(&syntax_tree, false);
+        let outputs = &fn_items[0].callable_param_outputs;
+        let described = |name: &str| -> Vec<String> {
+            outputs[name]
+                .iter()
+                .map(|callable_output| match callable_output {
+                    CallableOutput::Call { output } => {
+                        format!("call {}", output.to_token_stream())
+                    }
+                    CallableOutput::AsyncCall { output } => {
+                        format!("async {}", output.to_token_stream())
+                    }
+                    CallableOutput::Unknown => "unknown".to_owned(),
+                })
+                .collect()
+        };
+        assert_eq!(described("make"), ["call -> Ctx"]);
+        assert_eq!(described("build"), ["call -> Ctx"]);
+        assert_eq!(described("run"), ["async -> Ctx"]);
+        assert_eq!(described("unit"), ["call "]);
+        assert_eq!(described("out"), ["call -> Ctx"]);
+        assert_eq!(described("ptr"), ["call -> Ctx"]);
+        assert_eq!(described("by_ref"), ["call -> Ctx"]);
+        assert_eq!(described("boxed"), ["call -> Ctx"]);
+        assert_eq!(described("pinned"), ["unknown"]);
+        assert_eq!(described("fut"), ["unknown"]);
+        assert!(!outputs.contains_key("plain"));
     }
 }

@@ -127,7 +127,8 @@ Sites are reported at every depth of the fn's body:
   `block_on(..)` runs. So are the closures and async blocks passed to a call in a return position,
   as [Closures passed to a call](errors-doc.md#closures-passed-to-a-call) describes, and the closure
   or async block of a spawned task that the fn awaits or joins in a return position, as [Spawned
-  tasks](errors-doc.md#spawned-tasks) describes. Their errors leave the fn. So do the in-place
+  tasks](errors-doc.md#spawned-tasks) describes. Their errors leave the fn, unless the closure
+  declares a return type that isn't a `Result`, such as `|| -> Ctx { .. }`. So do the in-place
   scopes bound with `let`, such as `let r = async { .. }.await;`, `let r = (|| { .. })();` or
   `let r = inner(1);` of a `let` closure `inner`, when a later `r?`, `return r` or tail `r` passes
   the value on, under error adaptors such as `.context(..)` but not `.map_err(..)`, and for a `let`

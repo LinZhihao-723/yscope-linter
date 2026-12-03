@@ -990,9 +990,13 @@ Each `FnItem` records:
 * `callable_params`: those whose type is a fn pointer, an `impl` or `dyn` type bounded by a trait of
   `CALLABLE_TRAITS`, a type parameter with such a bound (inline or in the `where` clause), or a
   reference, `Box` or `Pin` of one of these.
+* `callable_param_outputs`: the outputs that each callable parameter's bounds declare, which
+  [Closure values](#closure-values) reads.
 * `scope`: the `SymbolScope` built from the context's self names and the generic type parameters of
-  the context and the fn.
-* `is_associated` and `trait_impl_self_type`, used by the [recursion rule](#callees).
+  the context and the fn. `is_generic_param` tells whether a name is one of them.
+* `is_associated` and `trait_impl_self_type`, used by the [recursion rule](#callees), and
+  `impl_self_type`, which tells whether `Self` in a closure's declared return type may be a
+  `Result`.
 * `anchor` and `header`: the line spans of the diagnostics.
 
 ### Out-of-line test modules
@@ -1183,8 +1187,12 @@ call bullets. So the callers never align parallel vectors by index.
   that name, with its signature, its body, its owner (the last segment of its impl's self type, its
   trait's name, or none for a free fn) and its `HelperKind` (`Free`, `Inherent`, `TraitImpl` or
   `Trait`), which the location rule of [pass-through and error-building
-  helpers](#helper-and-pass-through-resolution) reads, and the index of the inline module it is
-  declared in, among the `module_paths` that `visit_item_mod` records (the root is 0).
+  helpers](#helper-and-pass-through-resolution) reads, the generics of its impl or trait, and the
+  index of the inline module it is declared in, among the `module_paths` that `visit_item_mod`
+  records (the root is 0).
+* `declared_return(helper_fn, is_future)` and `is_alias_name(name)`: what a fn's declared return
+  type tells, with the file's `type` aliases and `use .. as ..` renames as opaque names, which
+  [Closure values](#closure-values) reads.
 * `free_fns_in_scope(name, module_path)`: the `HelperKind::Free` fns named `name` whose module path
   is a prefix of `module_path`, only those of the longest such prefix. So a fn of the calling fn's
   own module wins over one of a module around it, and a fn of a nested or sibling module, such as a
@@ -1918,8 +1926,10 @@ recursive call records no obligation and unwraps nothing.
 `unwrap_scope` visits the scope as `classify_in_place_closure` and `classify_in_place_async` do: the
 body at the current depth, with the closure's parameters hiding the outer bindings of their names,
 and the value and `return` values classified at the call's site (`in_place_return_site`). A closure
-whose body is an async block is visited through the block. A closure that returns an `Option` isn't
-unwrapped. The scope's own calls don't take the `binding_mapping` of the call it is passed to.
+whose body is an async block is visited through the block. A closure that returns an `Option`, or
+that declares a return type that isn't a `Result` (`closure_declares_no_result`, as [Closure
+values](#closure-values) describes), isn't unwrapped. The scope's own calls don't take the
+`binding_mapping` of the call it is passed to.
 Three things differ:
 
 * The closure's value may be a plain value, such as the `1` of `retry(|| 1)`, which the call turns
@@ -1943,6 +1953,76 @@ Three things differ:
   `EitherUnknown` and a `Direct` error `Converted { target: None }`; and a context makes a callee a
   `Context` forward and a `Direct` error what `context_mapping` gives. A `HelperError` stays as it
   is.
+
+#### Closure values
+
+`syntax::types::declared_type` classifies a type as written into a `DeclaredReturn`: `Result` for a
+path whose last segment ends with `Result` (`is_result_path`); `Unknown` for an `Option`, also
+behind references, and for a type that mentions anywhere an `impl Trait`, a `_`, a type macro, a
+`Result` path, a qualified self type or a path whose first segment the caller's `is_opaque_name`
+holds for (`OpaqueTypeFinder`); and `NotResult` for anything else. `declared_return` reads a
+`ReturnType`, whose `Default` is `()` and so `NotResult`. Nothing is resolved: an alias is opaque,
+not followed.
+
+The callee of a call carries `Callee::declared_return`, which only `path_callee` and the `self.`
+branch of `callee_in` resolve; every other `Callee`, such as a macro's or a callable parameter's
+value, is `Unknown`. `path_return` reads the path as written, so `T::new` of a generic `T` stays
+`Unknown`:
+
+* A callable parameter that no local binding shadows combines the outputs of its callable bounds
+  (`callable_param_return`), which `items::callable_outputs` collects into
+  `FnItem::callable_param_outputs` from the forms that `is_callable_type` accepts: a fn pointer and
+  a `Fn*` bound give `CallableOutput::Call`, an `AsyncFn*` bound `AsyncCall`, and a `Future` or
+  `IntoFuture` bound `Unknown`.
+* Any other one-segment path combines the free fns of the file in scope (`free_fns`), which a local
+  binding hides.
+* `Q::name`, where `Q` isn't a generic parameter (`SymbolScope::is_generic_param`), and
+  `self.name(..)` (`self_method_return`) combine the inherent fns named `name` of the file's impls
+  of `Q`, or of the scanned fn's own type when `Q` is a self name, and only those with a `self`
+  receiver for a method call (`inherent_fn_return`). Trait and trait impl fns are never candidates,
+  since an inherent fn of another file may be the one called.
+
+`combine_declared_returns` gives what all candidates agree on, and `Unknown` for none or a mix.
+`FileIndex::declared_return` classifies one `HelperFn` with the type parameters of the fn and of its
+owner (`HelperFn::owner_generics`), the file's `type` aliases and `use .. as ..` renames
+(`is_alias_name`), and `Self` in a trait or in an impl of a type whose name ends with `Result`, as
+opaque names. For a call whose value is a future that the fn runs (`is_future`), the declared type
+is the future, not its output, so a fn that isn't `async` is `Unknown` unless it returns
+`impl Future<Output = ..>`, whose output is classified, and a `Fn*` parameter is `Unknown` while an
+`AsyncFn*` one is read by its output.
+
+`record_forward` uses `declared_return` only at a plain value site (`is_plain_value_site`): the
+value site of a closure or an async block being unwrapped (`unwrapped_value_site`), or a tail site
+inside a nested scope, and only for an unmapped forward. A `NotResult` callee there records nothing:
+no obligation, no nested callee and no unwrapping of its own passed scopes. The fn's own tail and
+`?` sites, whose values are `Result`s, ignore it, so a mis-resolution can't drop an obligation of
+the fn itself, and so do mapped and context forwards, since an adaptor on a non-`Result` doesn't
+compile.
+
+A closure that declares a return type that `declared_return` classifies as `NotResult`, with the
+fn's generic parameters, the file's aliases and an opaque `Self` (`is_opaque_type_name`), has no
+exits (`closure_declares_no_result`). `unwrap_scope` and `called_let_closure` skip it, so it is
+visited only as a nested scope, where `NestedScope::declares_no_result` makes `visit_expr_closure`
+skip its value and `visit_expr_return` skip the `return` values of the innermost closure or async
+block, unless an in-place closure inside owns them. A `let` binding of such a closure
+(`record_closure_binding`) gives its tail callees `NotResult`, so a call of it inside another
+closure is no exit either. Error factories, mappers and adaptor closures read the closure's value
+as before.
+
+`unwrap_scope` sets `unwrapped_closure_can_annotate` for a closure passed to a call that declares no
+return type, whose body isn't an async block, and that shows no `Result` of its own
+(`closure_has_result_evidence`): no `?` outside nested scopes, and no value or `return` value with
+an `Ok(..)` or `Err(..)` branch or a branch under `.map_err(..)`, `.context(..)`,
+`.with_context(..)`, `.and_then(..)`, `.or_else(..)`, `.ok_or(..)` or `.ok_or_else(..)`
+(`is_result_value`). It is saved and restored with `unwrapped_value_site`. `record_forward` passes
+`Obligation::is_unresolved_closure_value` to `record_call` and `record` for an unmapped forward of
+an `Unknown` callee at the value site of such a closure; every other obligation has it unset. The
+flag survives `map_exit`, so the outer call's adaptor still shapes the suggested bullet. At the end
+of `scan`, an obligation loses the flag when an unflagged obligation has an equal kind, so a callee
+that is also an ordinary exit keeps the ordinary message whatever the order. `missing_call_finding`
+words a flagged obligation as "can't tell whether `g` can fail", with the suggested bullet and the
+annotation, at the same position; a bullet paired with the obligation settles it as it settles any
+call.
 
 #### Spawned tasks
 
@@ -3159,9 +3239,13 @@ Matching:
   that keep their position, so its calls are nested callees.
 * The heuristic of [Closures passed to calls](#closures-passed-to-calls) assumes that a function
   passes the errors of the closure it is given on unchanged. A function that wraps, replaces or
-  swallows them, or a closure whose value is a non-`Result` value of a call, such as the predicate
-  of `retry_if(.., |e| e.is_transient())`, gives wrong obligations, which a statement-level
-  `allow(errors-doc)` suppresses.
+  swallows them gives wrong obligations, which a statement-level `allow(errors-doc)` suppresses. A
+  closure whose value is a non-`Result` value of a call that the file doesn't declare, such as the
+  predicate of `retry_if(.., |e| e.is_transient())`, is asked for a bullet or a declared return
+  type, as [Closure values](#closure-values) describes. Return types are read by syntax, file-wide
+  and without following aliases, so an imported alias of `Result` whose name doesn't end with
+  `Result` reads as no `Result`, and an inherent fn of an unrelated type with the same last segment
+  is a candidate.
 * The opaque sites are found syntactically, so their limits are those of the body scan. A closure
   or async block whose value is a plain `Result` variable records no site, a nested scope's
   `Option` type is known only from a written return type, a `Some(..)` or `None` value or the

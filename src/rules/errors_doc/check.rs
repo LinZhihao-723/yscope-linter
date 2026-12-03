@@ -1430,12 +1430,27 @@ impl FnCheck<'_, '_> {
     /// # Returns
     ///
     /// The finding of a call obligation that no call bullet documents, at the obligation, or
-    /// [`None`] for an obligation without a callee.
+    /// [`None`] for an obligation without a callee. The finding of a call that is the value of a
+    /// closure, whose return type the scan can't resolve, as
+    /// [`Obligation::is_unresolved_closure_value`] tells, offers to declare the closure's return
+    /// type instead.
     fn missing_call_finding(&self, obligation: &Obligation) -> Option<Finding> {
         let (callee, requirement) = obligation
             .kind
             .callee()
             .zip(self.call_requirement(&obligation.kind))?;
+        if obligation.is_unresolved_closure_value {
+            return Some(Finding {
+                position: obligation.position,
+                message: format!(
+                    "can't tell whether `{}` can fail: add \"{}\"{} if it can, or declare the \
+                     closure's return type, as in `|..| -> T {{ .. }}`, if it can't",
+                    callee.primary(),
+                    self.call_suggestion(callee.primary(), &requirement),
+                    placeholder_hint(&requirement)
+                ),
+            });
+        }
         let option_hint = match &obligation.kind {
             ObligationKind::Forward {
                 mapping: Mapping::Context,
@@ -6524,6 +6539,725 @@ mod tests {
                 "13:16: `check` returns [`String`] directly, wrapped in [`WireError::Overflow`], \
                  but `Returned directly` has no bullet for it; add \"* [`String`], as \
                  [`WireError::Overflow`], if ...\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn closure_value_of_a_same_file_method_returning_no_result_needs_no_bullet() {
+        let source_text = concat!(
+            "impl Jcb {\n",
+            "    fn hook_context(&self, id: u64) -> HookContext {\n",
+            "        HookContext::task(id)\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    async fn hit(&self, id: u64) -> Result<(), Error> {\n",
+            "        Ok(self.hooks.hit(|| self.hook_context(id)).await?)\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bullet_for_a_same_file_fn_returning_no_result_as_a_closure_value_is_stale() {
+        let source_text = concat!(
+            "/// Hits the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "/// * [`make_context`]'s errors.\n",
+            "fn hit(hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    hooks.hit(|| make_context(id))\n",
+            "}\n",
+            "\n",
+            "fn make_context(id: u64) -> HookContext {\n",
+            "    HookContext::task(id)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: \"[`make_context`]'s errors\" names a function whose errors `hit` never \
+                 forwards",
+            ]
+        );
+    }
+
+    #[test]
+    fn inherent_fns_returning_self_need_no_bullet_through_self_or_the_type_name() {
+        let source_text = concat!(
+            "impl HookContext {\n",
+            "    fn job(job_id: u64) -> Self {\n",
+            "        Self { job_id }\n",
+            "    }\n",
+            "\n",
+            "    /// Registers the job.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    async fn register(hooks: &Hooks, job_id: u64) -> Result<(), Error> {\n",
+            "        hooks.hit(|| Self::job(job_id)).await?;\n",
+            "        hooks.hit(|| HookContext::job(job_id)).await\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn callable_parameters_declaring_no_result_output_need_no_bullet() {
+        let source_text = concat!(
+            "/// Runs the hooks.\n",
+            "///\n",
+            "/// # Type Parameters\n",
+            "///\n",
+            "/// * `Output` - The type of the loaded value.\n",
+            "/// * `Make` - The type of the context factory.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`helper`]'s errors.\n",
+            "fn run<Output, Make>(\n",
+            "    make: Make,\n",
+            "    build: impl FnOnce() -> HookContext,\n",
+            "    notify: &dyn Fn(u64),\n",
+            "    load: impl Fn() -> Output,\n",
+            ") -> Result<(), Error>\n",
+            "where\n",
+            "    Make: FnOnce() -> HookContext, {\n",
+            "    helper(|| make())?;\n",
+            "    helper(|| build())?;\n",
+            "    helper(|| notify(1))?;\n",
+            "    helper(|| load())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "24:15: can't tell whether `load` can fail: add \"* `load`'s errors.\" if it can, \
+                 or declare the closure's return type, as in `|..| -> T { .. }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn same_file_return_types_that_may_be_results_still_ask_for_a_bullet() {
+        let source_text = concat!(
+            "type Outcome = Result<HookContext, Error>;\n",
+            "\n",
+            "struct Cache<Value> {\n",
+            "    value: Value,\n",
+            "}\n",
+            "\n",
+            "impl<Value: Clone> Cache<Value> {\n",
+            "    fn get(&self) -> Value {\n",
+            "        self.value.clone()\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`hit`]'s errors.\n",
+            "    fn hit_all(&self, id: u64) -> Result<(), Error> {\n",
+            "        hit(|| find_context(id))?;\n",
+            "        hit(|| context_name(id))?;\n",
+            "        hit(|| load_context(id))?;\n",
+            "        hit(|| self.get())\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "fn find_context(id: u64) -> Option<HookContext> {\n",
+            "    CONTEXTS.get(id)\n",
+            "}\n",
+            "\n",
+            "fn context_name(id: u64) -> impl std::fmt::Display {\n",
+            "    id\n",
+            "}\n",
+            "\n",
+            "fn load_context(id: u64) -> Outcome {\n",
+            "    HookContext::load(id)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "20:33: can't tell whether `find_context` can fail: add \"* [`find_context`]'s \
+                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
+                 }`, if it can't",
+                "21:33: can't tell whether `context_name` can fail: add \"* [`context_name`]'s \
+                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
+                 }`, if it can't",
+                "22:33: can't tell whether `load_context` can fail: add \"* [`load_context`]'s \
+                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
+                 }`, if it can't",
+                "23:21: can't tell whether `get` can fail: add \"* [`get`]'s errors.\" if it can, \
+                 or declare the closure's return type, as in `|..| -> T { .. }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn unresolved_closure_value_offers_a_bullet_or_a_declared_return_type() {
+        let source_text = concat!(
+            "/// Registers the job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "async fn register(hooks: &Hooks, job_id: u64) -> Result<(), Error> {\n",
+            "    Ok(hooks.hit(|| HookContext::job(job_id)).await?)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:52: can't tell whether `HookContext::job` can fail: add \"* \
+                 [`HookContext::job`]'s errors.\" if it can, or declare the closure's return \
+                 type, as in `|..| -> T { .. }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn bullet_for_an_unresolved_closure_value_settles_it() {
+        let source_text = concat!(
+            "/// Registers the job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "/// * [`HookContext::job`]'s errors.\n",
+            "async fn register(hooks: &Hooks, job_id: u64) -> Result<(), Error> {\n",
+            "    Ok(hooks.hit(|| HookContext::job(job_id)).await?)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn constructor_names_are_ordinary_unresolved_calls() {
+        let source_text = concat!(
+            "/// Hits the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "fn hit(hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    hooks.hit(|| HookContext::new(id))?;\n",
+            "    hooks.hit(|| HookContext::default())\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:39: can't tell whether `HookContext::new` can fail: add \"* \
+                 [`HookContext::new`]'s errors.\" if it can, or declare the closure's return \
+                 type, as in `|..| -> T { .. }`, if it can't",
+                "10:31: can't tell whether `HookContext::default` can fail: add \"* \
+                 [`HookContext::default`]'s errors.\" if it can, or declare the closure's return \
+                 type, as in `|..| -> T { .. }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn closure_of_a_constructor_asks_for_a_bullet_and_its_fn_path_for_none() {
+        let source_text = concat!(
+            "/// Connects.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`ConnectionPool::connect`]'s errors.\n",
+            "async fn connect(endpoint: &Endpoint) -> Result<XClient, Error> {\n",
+            "    ConnectionPool::connect(endpoint, |channel| { XClient::new(channel) }).await\n",
+            "}\n",
+            "\n",
+            "/// Connects.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`ConnectionPool::connect`]'s errors.\n",
+            "async fn connect_by_path(endpoint: &Endpoint) -> Result<XClient, Error> {\n",
+            "    ConnectionPool::connect(endpoint, XClient::new).await\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:60: can't tell whether `XClient::new` can fail: add \"* [`XClient::new`]'s \
+                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
+                 }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn outer_adaptor_shapes_the_suggested_bullet_of_an_unresolved_closure_value() {
+        let source_text = concat!(
+            "/// Connects the client.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`retry`]'s errors, as [`Error::Retry`].\n",
+            "fn connect(addr: Addr) -> Result<XClient, Error> {\n",
+            "    let client = retry(|| XClient::new(addr)).map_err(Error::Retry)?;\n",
+            "    Ok(client)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:68: can't tell whether `XClient::new` can fail: add \"* [`XClient::new`]'s \
+                 errors, as [`Error::Retry`].\" if it can, or declare the closure's return type, \
+                 as in `|..| -> T { .. }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn closure_declaring_a_non_result_return_type_has_no_exits() {
+        let source_text = concat!(
+            "/// Registers the job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "async fn register(hooks: &Hooks, job_id: u64) -> Result<(), Error> {\n",
+            "    Ok(hooks.hit(|| -> HookContext { HookContext::job(job_id) }).await?)\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bullet_for_the_value_of_a_closure_declaring_no_result_is_stale() {
+        let source_text = concat!(
+            "/// Registers the job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "/// * [`HookContext::job`]'s errors.\n",
+            "async fn register(hooks: &Hooks, job_id: u64) -> Result<(), Error> {\n",
+            "    Ok(hooks.hit(|| -> HookContext { HookContext::job(job_id) }).await?)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: \"[`HookContext::job`]'s errors\" names a function whose errors `register` \
+                 never forwards",
+            ]
+        );
+    }
+
+    #[test]
+    fn closure_declaring_a_result_keeps_its_exits() {
+        let source_text = concat!(
+            "/// Registers the job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "async fn register(hooks: &Hooks, job_id: u64) -> Result<(), Error> {\n",
+            "    Ok(hooks.hit(|| -> Result<HookContext, Error> { HookContext::load(job_id)",
+            " }).await?)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:87: `register` forwards errors from `HookContext::load`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`HookContext::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn same_file_fn_returning_a_result_keeps_the_ordinary_message() {
+        let source_text = concat!(
+            "fn load_context(id: u64) -> Result<HookContext, Error> {\n",
+            "    CONTEXTS.load(id)\n",
+            "}\n",
+            "\n",
+            "/// Runs the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "async fn run_hook(hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    Ok(hooks.hit(|| load_context(id)).await?)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "13:44: `run_hook` forwards errors from `load_context`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`load_context`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn methods_on_receivers_other_than_self_are_not_resolved_by_name() {
+        let source_text = concat!(
+            "impl Jcb {\n",
+            "    fn hook_context(&self, id: u64) -> HookContext {\n",
+            "        HookContext::task(id)\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    fn hit_other(&self, other: &Remote, id: u64) -> Result<(), Error> {\n",
+            "        self.hooks.hit(|| other.hook_context(id))\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "14:33: can't tell whether `hook_context` can fail: add \"* [`hook_context`]'s \
+                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
+                 }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn closure_parameters_shadow_same_file_fns_for_return_types() {
+        let source_text = concat!(
+            "/// Hits the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "fn hit(hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    hooks.hit(|make_context| make_context(id))\n",
+            "}\n",
+            "\n",
+            "fn make_context(id: u64) -> HookContext {\n",
+            "    HookContext::task(id)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:30: can't tell whether `make_context` can fail: add \"* [`make_context`]'s \
+                 errors.\" if it can, or declare the closure's return type, as in `|..| -> T { .. \
+                 }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn closure_with_its_own_try_keeps_the_ordinary_message() {
+        let source_text = concat!(
+            "/// Hits the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "/// * [`check`]'s errors.\n",
+            "fn hit(hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    hooks.hit(|| {\n",
+            "        check(id)?;\n",
+            "        HookContext::load(id)\n",
+            "    })\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "12:22: `hit` forwards errors from `HookContext::load`, but `Forwarded from \
+                 calls` has no bullet for it; add \"* [`HookContext::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn closures_returning_errors_keep_the_ordinary_messages() {
+        let source_text = concat!(
+            "/// Starts the job.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`retry`]'s errors.\n",
+            "fn start(&self, job: Job) -> Result<JobId, Error> {\n",
+            "    retry(3, || {\n",
+            "        if self.is_closed() {\n",
+            "            return Err(Error::Closed);\n",
+            "        }\n",
+            "        self.client.start_job(&job).map_err(Error::Start)\n",
+            "    })\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "11:20: `start` returns [`Error::Closed`] directly, but `Returned directly` has \
+                 no bullet for it; add \"* [`Error::Closed`] if ...\"",
+                "13:21: `start` maps errors from `start_job` into [`Error::Start`], but \
+                 `Forwarded from calls` has no bullet for it; add \"* [`start_job`]'s errors, as \
+                 [`Error::Start`].\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn async_blocks_passed_to_calls_keep_the_ordinary_message() {
+        let source_text = concat!(
+            "/// Hits the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "async fn hit(hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    hooks.hit(async move { HookContext::job(id) }).await\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:41: `hit` forwards errors from `HookContext::job`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`HookContext::job`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn same_file_fn_returning_no_result_is_no_nested_callee() {
+        let source_text = concat!(
+            "/// Hits the hooks.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit_all`]'s errors.\n",
+            "/// * [`make_context`]'s errors.\n",
+            "fn hit_all(hooks: &Hooks, ids: &[u64]) -> Result<(), Error> {\n",
+            "    let contexts: Vec<HookContext> = ids.iter().map(|id|",
+            " make_context(*id)).collect();\n",
+            "    hooks.hit_all(contexts)\n",
+            "}\n",
+            "\n",
+            "fn make_context(id: u64) -> HookContext {\n",
+            "    HookContext::task(id)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "8:1: \"[`make_context`]'s errors\" names a function whose errors `hit_all` never \
+                 forwards",
+            ]
+        );
+    }
+
+    #[test]
+    fn let_closures_passed_by_name_follow_the_closure_value_rules() {
+        let source_text = concat!(
+            "impl Jcb {\n",
+            "    fn hook_context(&self, id: u64) -> HookContext {\n",
+            "        HookContext::task(id)\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    fn hit(&self, id: u64) -> Result<(), Error> {\n",
+            "        let build = || self.hook_context(id);\n",
+            "        self.hooks.hit(build)?;\n",
+            "        let make = || HookContext::job(id);\n",
+            "        self.hooks.hit(make)?;\n",
+            "        let make_task = || -> HookContext { HookContext::task(id) };\n",
+            "        self.hooks.hit(make_task)\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "17:29: can't tell whether `HookContext::job` can fail: add \"* \
+                 [`HookContext::job`]'s errors.\" if it can, or declare the closure's return \
+                 type, as in `|..| -> T { .. }`, if it can't",
+            ]
+        );
+    }
+
+    #[test]
+    fn callee_that_is_also_a_try_exit_keeps_the_ordinary_message() {
+        let source_text = concat!(
+            "/// Hits the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "fn hit(hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    let context = HookContext::load(id)?;\n",
+            "    hooks.hit(|| HookContext::load(id))\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:40: `hit` forwards errors from `HookContext::load`, but `Forwarded from calls` \
+                 has no bullet for it; add \"* [`HookContext::load`]'s errors.\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_values_and_handled_closures_ask_for_no_return_type() {
+        let source_text = concat!(
+            "/// Runs the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "/// * [`flush`]'s errors.\n",
+            "fn run_hook(&self, hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    hooks.hit(|| self.cached.clone())?;\n",
+            "    hooks.hit(|| Ok(1))?;\n",
+            "    hooks.hit(|| HookContext::from(id))?;\n",
+            "    let outcome = hooks.hit(|| HookContext::job(id));\n",
+            "    if outcome.is_err() {\n",
+            "        warn(id);\n",
+            "    }\n",
+            "    flush()\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn async_fns_returning_no_result_are_no_exits_in_async_forms() {
+        let source_text = concat!(
+            "impl Jcb {\n",
+            "    async fn hook_context(&self, id: u64) -> HookContext {\n",
+            "        HookContext::task(id)\n",
+            "    }\n",
+            "\n",
+            "    /// Hits the hook.\n",
+            "    ///\n",
+            "    /// # Errors\n",
+            "    ///\n",
+            "    /// ## Forwarded from calls\n",
+            "    ///\n",
+            "    /// * [`Hooks::hit`]'s errors.\n",
+            "    async fn hit(&self, id: u64) -> Result<(), Error> {\n",
+            "        self.hooks.hit(|| async move { self.hook_context(id).await }).await?;\n",
+            "        self.hooks.hit(Box::new(|| Box::pin(self.hook_context(id)))).await?;\n",
+            "        self.hooks.hit(async move { Self::hook_context(self, id).await }).await\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn closure_declaring_an_option_is_unchanged() {
+        let source_text = concat!(
+            "/// Hits the hook.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`Hooks::hit`]'s errors.\n",
+            "/// * [`HookContext::find`]'s errors.\n",
+            "fn hit(hooks: &Hooks, id: u64) -> Result<(), Error> {\n",
+            "    hooks.hit(|| -> Option<HookContext> { HookContext::find(id) })\n",
+            "}\n",
+        );
+        assert_eq!(checked(source_text), Vec::<String>::new());
+        assert_eq!(
+            checked(&source_text.replace("/// * [`HookContext::find`]'s errors.\n", "")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn unknown_mapper_leaves_a_placeholder_in_the_suggested_bullet_of_a_closure_value() {
+        let source_text = concat!(
+            "/// Connects the client.\n",
+            "///\n",
+            "/// # Errors\n",
+            "///\n",
+            "/// ## Forwarded from calls\n",
+            "///\n",
+            "/// * [`retry`]'s errors, as [`Error::Connect`].\n",
+            "fn connect(addr: Addr) -> Result<XClient, Error> {\n",
+            "    let client = retry(|| XClient::new(addr)).map_err(to_error)?;\n",
+            "    Ok(client)\n",
+            "}\n",
+        );
+        assert_eq!(
+            checked(source_text),
+            [
+                "9:64: can't tell whether `XClient::new` can fail: add \"* [`XClient::new`]'s \
+                 errors, as [..].\", naming what the errors become in place of `[..]` if it can, \
+                 or declare the closure's return type, as in `|..| -> T { .. }`, if it can't",
             ]
         );
     }

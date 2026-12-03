@@ -1454,7 +1454,9 @@ wrapper](#future-wrappers), as in `|| Box::pin(async { .. })`, doesn't run its b
 called, so its call forwards only the callee of the closure's value, as before. So does a call that
 the rule can't unwrap: a call inside a closure that runs elsewhere, such as
 `std::thread::spawn(move || inner(1))`, an untraced `tokio::spawn(..)` or `.for_each(|x| inner(x))`,
-and a call of a closure that returns an `Option` or is defined in a macro body.
+and a call of a closure that returns an `Option` or is defined in a macro body. A call of a closure
+that declares a return type that isn't a `Result`, such as `let make = || -> Ctx { .. };`, forwards
+nothing, as [Closure values](#closure-values) describes.
 
 Only closures pass through a `let`. A `let` that binds a fn path, such as `let fetch = Self::load;`,
 isn't followed to the fn it binds: each call of the binding is reported, with the path to call
@@ -1507,12 +1509,13 @@ hold:
 
 1. **The closure returns errors:** its body has at least one exit: a `?`, an `Err(..)` or a
    `return Err(..)` that leaves the closure, an anyhow macro, or a value that is a fallible call or
-   a binding of one. The rule reads syntax, not types, so any call that is the closure's value
-   counts as a fallible call, whatever it returns, such as the `cmp` of `|a, b| a.cmp(b)` or the
-   `len` of `|x| x.len()`, except a method that returns its receiver's value, such as `.clone()` or
+   a binding of one. A call that is the closure's value counts as a fallible call unless the file
+   declares it to return something other than a `Result`, as [Closure values](#closure-values)
+   describes, or it is a method that returns its receiver's value, such as `.clone()` or
    `.unwrap_or(..)`. A macro that is the closure's value counts too, as a callee like a fn, such as
    the `json!(..)` of `|| json!(x)`. A closure whose value is `Ok(..)` or a plain value, such as
-   `|| 1` or `|| self.cached.clone()`, adds nothing.
+   `|| 1` or `|| self.cached.clone()`, adds nothing, and so does a closure that declares a return
+   type that isn't a `Result`, such as `|| -> HookContext { .. }`.
 2. **The call's result leaves the fn:** the call is in a return position, after peeling `.await` and
    error adaptors, also through a binding that is returned later or a `match` or `if let` arm that
    passes its error on. A call whose result the fn handles itself, such as
@@ -1730,6 +1733,130 @@ These calls keep rules of their own and don't unwrap their closures:
 These adaptors, sinks and spawn fns have no errors of their own, so they still forward a fn named to
 them: `load().and_then(parse)?` and `items.map(parse).collect::<Result<_, _>>()?` forward `parse`,
 and a traced `spawn_blocking(compute).await??` forwards `compute`.
+
+### Closure values
+
+The value of a closure passed to a call is often a call that can't fail, such as a constructor or a
+getter. The rule reads syntax, not types, so it reads the return type that the file declares for
+the called fn, and a call whose declared return type isn't a `Result` is no exit of the closure:
+
+* a free fn of the file called by its name, such as `|| make_context(id)`;
+* an inherent fn of the file called through `Self::`, a name of `Self` or its type's name, such as
+  `|| Self::job(id)` or `|| HookContext::job(id)` inside the file's `impl HookContext`, and a
+  method with a `self` receiver called as `self.name(..)`, such as `|| self.hook_context(id)`;
+* a callable parameter whose `Fn`, `FnMut` or `FnOnce` bound, or fn pointer type, declares such an
+  output, such as `build: impl FnOnce() -> HookContext`, `F: FnOnce() -> HookContext`, inline or in
+  the `where` clause, or `notify: &dyn Fn(u64)`, also behind `&`, `Box` or `Pin`.
+
+A closure value is the value of a closure or an async block, through blocks, `if` and `match`, or a
+`return` value in the closure. An `async fn` of the file or an `AsyncFn*` parameter that the value
+awaits, also behind a [future wrapper](#future-wrappers), is read by its declared output, as in
+`|| async move { self.hook().await }` or `|| Box::pin(self.hook())`. A bullet for such a call is
+stale, also in a closure that the fn doesn't run, such as the `make_context` of
+`ids.iter().map(|id| make_context(*id))`. The fn's own tail and `?` sites aren't closure values, so
+a call there is forwarded whatever the file declares, and so is a call under an error adaptor.
+
+A return type that may be a `Result` keeps the call an exit: a path whose last segment ends with
+`Result`, an `Option<..>`, an `impl Trait`, a type parameter, as in `fn get(&self) -> V` of
+`impl<V> Cache<V>` or `load: impl Fn() -> Output`, an alias that the file declares with `type` or
+imports with `use .. as ..`, a type that mentions a `Result` anywhere, such as
+`BoxFuture<'_, Result<..>>`, `_`, a qualified path such as `T::Output`, and `Self` in a trait or in
+an impl of a type whose name ends with `Result`. So is a call whose value the closure awaits, unless
+it calls an `async fn`, an `AsyncFn*` parameter or a fn that returns `impl Future<Output = ..>`. A
+call that may call several fns of the file, such as two `#[cfg(..)]` variants of a fn, keeps being
+an exit unless all of them are declared to return no `Result`. Trait methods and trait impl
+methods are never read this way, since an inherent fn of another file may be the one called. A
+call of a fn of another file, a method on another receiver, such as `other.hook_context(id)`, and
+a macro can't be read at all. The rule assumes no naming convention: `Type::new(..)`,
+`Type::default()` and other constructors are calls like any other.
+
+A closure that declares a return type that isn't a `Result`, such as
+`|| -> HookContext { HookContext::job(job_id) }`, has no exits, so it isn't unwrapped, and a bullet
+for its value call or a `return` value is stale. The same holds for such a `let` closure passed or
+called by name. Rustfmt keeps the form, and clippy, with `-D clippy::all`, `-D clippy::pedantic`
+and `-D clippy::nursery`, accepts it. A closure that declares a `Result`, a type that may be one, as
+above, or `_` keeps its exits, and one that declares an `Option<..>` isn't unwrapped, as before.
+
+When the value of an unwrapped closure is a call whose return type the rule can't read, the closure
+may or may not fail, and the finding offers both remedies, at the call:
+
+```rust
+impl Jcb {
+    fn hook_context(&self, id: u64) -> HookContext {
+        HookContext::task(id)
+    }
+
+    /// Hits the hook.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Hooks::hit`]'s errors.
+    async fn hit(&self, id: u64) -> Result<(), Error> {
+        Ok(self.hooks.hit(|| self.hook_context(id)).await?)
+    }
+
+    /// Registers the job.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Hooks::hit`]'s errors.
+    async fn register(&self, job_id: u64) -> Result<(), Error> {
+        Ok(self.hooks.hit(|| HookContext::job(job_id)).await?)
+    }
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:25:61: DOC002 errors-doc: can't tell whether `HookContext::job` can fail: add "* [`HookContext::job`]'s errors." if it can, or declare the closure's return type, as in `|..| -> T { .. }`, if it can't
+```
+
+`hit` needs no bullet for `hook_context`, which the file declares to return a `HookContext`.
+`HookContext::job` is declared in another crate, so `register` either documents it with
+``* [`HookContext::job`]'s errors.`` or declares the closure's return type, after which a bullet
+for the call is stale:
+
+```rust
+/// Registers the job.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`Hooks::hit`]'s errors.
+/// * [`HookContext::job`]'s errors.
+async fn register(hooks: &Hooks, job_id: u64) -> Result<(), Error> {
+    hooks
+        .hit(|| -> HookContext { HookContext::job(job_id) })
+        .await
+}
+```
+
+```console
+$ yscope-linter example.rs
+example.rs:8:1: DOC002 errors-doc: "[`HookContext::job`]'s errors" names a function whose errors `register` never forwards
+```
+
+The finding asks for the annotation only when all of these hold: the closure is unwrapped, its
+value is a call or a macro whose return type the rule can't read, no bullet documents that call,
+and the closure declares no return type. A bullet for the call settles it without the annotation,
+as it settles any call. The suggested bullet takes the `as` clause of the outer call's adaptor, as
+in ``* [`XClient::new`]'s errors, as [`Error::Retry`].`` for
+`retry(|| XClient::new(addr)).map_err(Error::Retry)?`. A closure that visibly returns a `Result`,
+through a `?` of its own, an `Ok(..)` or `Err(..)` branch, or a value under an error adaptor such as
+`.map_err(..)`, `.context(..)`, `.and_then(..)` or `.ok_or(..)`, gets the ordinary finding, as do an
+async block and a closure whose body is one, which can't declare the return type of their value,
+and a call that is also an exit of the fn elsewhere.
+
+A closure that only calls a fn path with its own arguments, such as
+`|channel| { XClient::new(channel) }`, can also be passed as the path itself,
+`ConnectionPool::connect(endpoint, XClient::new)`, as clippy's `redundant_closure` suggests. A fn
+path passed by name is no callee, so it needs no bullet, as
+[Closures passed to a call](#closures-passed-to-a-call) describes.
 
 ### Spawned tasks
 
@@ -2355,6 +2482,11 @@ A bullet is kept in these cases:
 A function that the body only mentions is stale even beside an opaque site, and its errors go under
 [`Forwarded from values`](#forwarded-from-values). This includes:
 
+* A call that is the value of a closure or an async block, which the file declares to return
+  something other than a `Result`, and the value call of a closure that declares a return type
+  that isn't a `Result`, also in a closure that the fn doesn't run, as
+  [Closure values](#closure-values) describes.
+
 * A fn path or a callable parameter passed by name to a call, such as the `grpc_call` and `is_ok` of
   `retry(3, grpc_call, is_ok)`, as [Closures passed to a call](#closures-passed-to-a-call)
   describes, and a callable parameter that the body stores, as in `self.hooks.push(hook)`.
@@ -2442,6 +2574,7 @@ documented.
 | `` `f` converts errors from `g` into [`E`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`E`]." `` | The body converts `g`'s error explicitly. | Add the bullet with its `as` clause. |
 | `` `f` wraps errors from `g` in an [`anyhow::Error`], but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [`anyhow::Error`]." `` | `.context(..)` on `g`'s error outside an `anyhow` fn. | Add the bullet with its `as` clause. |
 | `` `f` maps errors from `g` with `m`, which `errors-doc` can't resolve, but `Forwarded from calls` has no bullet for it; add "* [`g`]'s errors, as [..].", naming what the errors become in place of `[..]` `` | The mapper `m` can't be resolved. | Add the bullet, with an `as` clause that links what `m` builds. |
+| `` can't tell whether `g` can fail: add "* [`g`]'s errors." if it can, or declare the closure's return type, as in `\|..\| -> T { .. }`, if it can't `` | The value of a closure passed to a call whose error leaves the fn is a call of `g`, whose return type the rule can't read, as [Closure values](#closure-values) describes. The bullet takes the `as` clause of the outer call's adaptor. | Add the bullet if `g` can fail, or declare the closure's return type, such as `\|\| -> T { g(..) }`, or pass `g`'s path in place of the closure. |
 | `` `f` returns the [`E`] that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds, or "* [`E`] if ..." `` | `Err(h(..))` returns an error that the helper `h` builds, and the scan can't resolve which. `E` is `h`'s return type. | Add a bullet for the error `h` builds. |
 | `` `f` returns an error that `h` builds, but `Returned directly` has no bullet for it; add a bullet for the variant `h` builds `` | The same, when `h`'s return type isn't known, such as for a helper in another file. | Add a bullet for the error `h` builds. |
 | `` `f` can fail, but its `# Errors` section has no subsection; document its errors under `## Returned directly` and `## Forwarded from calls` `` | A section without subsections, in a fn whose body has an error source. | Add the subsections. |
@@ -2694,6 +2827,22 @@ of unqualified names and from the `as` targets of variant mappers:
   in the variant's arguments, such as ``[`Detail`]``, ``[`String`]`` or an inner variant, with the
   variant, ``[`WireError::Overflow`]``, as the finding suggests.
 
+A section may also get new findings from the reading of [closure values](#closure-values):
+
+* Remove the bullets now reported as stale: one for a call that is a closure's value and that the
+  file declares to return something other than a `Result`, such as ``[`hook_context`]'s errors.``
+  for `|| self.hook_context(id)`, also in a closure that the fn doesn't run, such as
+  `.map(|id| make_context(*id))`, and one for the value call of a closure that declares a return
+  type that isn't a `Result`.
+* Remove a statement-level `allow(errors-doc)` written only because a closure's value can't fail,
+  such as the one on `retry_with_backoff(|| self.hook_context(id))`, which is now reported as unused
+  (`LNT003`). The findings of the outer call that it hid are then reported.
+* For a closure whose value calls a fn of another file that can't fail, such as
+  `|| HookContext::job(job_id)` or `|channel| { XClient::new(channel) }`, declare the closure's
+  return type, as in `|| -> HookContext { HookContext::job(job_id) }`, or pass the fn path, as in
+  `ConnectionPool::connect(endpoint, XClient::new)`, in place of an `allow(errors-doc)`. Keep the
+  call's bullet if it can fail.
+
 ## Known limits and when to suppress
 
 The rule reads syntax, not types. These cases are known to be wrong or incomplete:
@@ -2858,11 +3007,26 @@ The rule reads syntax, not types. These cases are known to be wrong or incomplet
   When the function wraps, replaces or swallows them, suppress the findings of that call with a
   statement-level `allow(errors-doc)` whose reason says what the function does, and document the
   errors that really leave the fn.
-* A closure passed to such a function whose value is a call that can't fail, such as the comparator
-  of `items.binary_search_by(|item| item.id.cmp(&id)).map_err(..)` or the `|x| x.len()` of
-  `run(|x| x.len())`, is unwrapped all the same, so a bullet for the call, such as
-  ``[`cmp`]'s errors``, is required. Suppress the call's findings with a statement-level
-  `allow(errors-doc)` whose reason says that the closure can't fail.
+* A closure passed to such a function whose value is a call that can't fail, but whose return type
+  the file doesn't declare, such as the comparator of
+  `items.binary_search_by(|item| item.id.cmp(&id)).map_err(..)` or the `|x| x.len()` of
+  `run(|x| x.len())`, is unwrapped all the same, so the rule asks for a bullet for the call, such as
+  ``[`cmp`]'s errors``, or for the closure's return type. Declare it, as in
+  `|item| -> Ordering { item.id.cmp(&id) }`, as [Closure values](#closure-values) describes.
+* Return types are read from the file's syntax only. A method on a receiver other than `self`, a
+  trait method, a fn of another file and a macro have none, so a closure value that calls one is an
+  exit. An inherent fn is matched by the last segment of its impl's type, so a same-named type in
+  an inline module counts too, and `self.name(..)` is read as the file's inherent method of that
+  name, although a trait method may be the one called. A `Result` alias that another file declares
+  under a name that doesn't end with `Result`, such as an imported `Outcome`, is read as no
+  `Result`, so a closure value declared to return it is no exit. Import it under a rename, as in
+  `use crate::Outcome as LoadOutcome;`, which the rule reads as a type that may be a `Result`.
+* An async block passed to a call, and a closure whose body is one, can't declare the return type
+  of their value, so the value call needs a bullet when the rule can't read its return type.
+* `X::from(v)` as a closure's value is a [conversion](#conversions) of `v`, not a call, so
+  `|| HookContext::from(id)` adds nothing.
+* The finding of a closure value is at its call in the closure, so a statement-level
+  `allow(errors-doc)` that covers it covers the outer call's findings too.
 
 When the rule is wrong for a fn, suppress it with a reason, rather than bending the docstring. A
 user-facing facade over private items, such as a public fn that forwards a crate-private client

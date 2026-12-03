@@ -1793,3 +1793,64 @@ fn traced_spawns_leave_their_confirmations_and_values_subsection_unused() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout_lines(&output), Vec::<String>::new());
 }
+
+#[test]
+fn suppressions_of_infallible_closure_values_are_unused_and_unresolved_ones_are_covered() {
+    let directory = test_directory(
+        "suppressions_of_infallible_closure_values_are_unused_and_unresolved_ones_are_covered",
+    );
+    let source_text = concat!(
+        "impl Jcb {\n",
+        "    fn hook_context(&self, id: u64) -> HookContext {\n",
+        "        HookContext::task(id)\n",
+        "    }\n",
+        "\n",
+        "    /// Hits the hook.\n",
+        "    ///\n",
+        "    /// # Errors\n",
+        "    ///\n",
+        "    /// ## Forwarded from calls\n",
+        "    ///\n",
+        "    /// * [`Hooks::hit`]'s errors.\n",
+        "    async fn hit(&self, id: u64) -> Result<(), Error> {\n",
+        "        // yscope-linter: allow(errors-doc): the closure can't fail\n",
+        "        Ok(self.hooks.hit(|| self.hook_context(id)).await?)\n",
+        "    }\n",
+        "\n",
+        "    /// Registers the job.\n",
+        "    ///\n",
+        "    /// # Errors\n",
+        "    ///\n",
+        "    /// ## Forwarded from calls\n",
+        "    ///\n",
+        "    /// * [`Hooks::hit`]'s errors.\n",
+        "    async fn register(&self, job_id: u64) -> Result<(), Error> {\n",
+        "        // yscope-linter: allow(errors-doc): `HookContext::job` can't fail\n",
+        "        Ok(self.hooks.hit(|| HookContext::job(job_id)).await?)\n",
+        "    }\n",
+        "}\n",
+    );
+    write_file(&directory, "a.rs", source_text);
+    let output = run(&directory, &["--rule", "errors-doc", "a.rs"], "");
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:14:9: LNT003 unused-suppression: this suppression of errors-doc covers no \
+             finding on line 15; remove it"
+        ]
+    );
+    let unsuppressed: String = source_text
+        .split_inclusive('\n')
+        .filter(|line| !line.contains("yscope-linter: allow"))
+        .collect();
+    write_file(&directory, "a.rs", &unsuppressed);
+    let output = run(&directory, &["--rule", "errors-doc", "a.rs"], "");
+    assert_eq!(
+        stdout_lines(&output),
+        [
+            "a.rs:25:61: DOC002 errors-doc: can't tell whether `HookContext::job` can fail: add \
+             \"* [`HookContext::job`]'s errors.\" if it can, or declare the closure's return \
+             type, as in `|..| -> T { .. }`, if it can't"
+        ]
+    );
+}
